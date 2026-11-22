@@ -1,12 +1,16 @@
 //! Best-effort token accounting. opencode doesn't reliably print token counts
 //! in its run output, but it persists each message (with a `tokens` object)
 //! in a table of `opencode*.db` under its data directory: `message` in older
-//! releases, `session_message` as of 2.3. Each turn runs in a fresh session,
-//! so summing the token objects recorded since the turn started attributes
-//! usage to the turn. Anything unexpected degrades to None rather than
-//! failing the turn.
+//! releases, `session_message` as of 2.3. A turn's cost is the token objects
+//! recorded since the turn started by the sessions opened in its clone: the
+//! `session` table records the directory each session runs in, and the
+//! subagent sessions a turn spawns inherit it. The time window alone isn't
+//! enough, because the database is shared by every opencode under the same
+//! `$HOME` — a person driving opencode by hand on the runner's host, or
+//! another turn running beside this one. Anything unexpected degrades to None
+//! rather than failing the turn.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -76,10 +80,13 @@ pub struct Sampler {
     /// row up to which has been read at least once. None until a source
     /// holding this turn's messages is found — see [`read`](Self::read).
     cursor: Option<(Source, i64)>,
+    /// Which sessions the turn's messages may come from.
+    sessions: Sessions,
 }
 
 impl Sampler {
-    pub fn new(since: SystemTime) -> Sampler {
+    /// A sampler for the turn started at `since` in the clone at `dir`.
+    pub fn new(since: SystemTime, dir: &Path) -> Sampler {
         Sampler {
             since_ms: since
                 .duration_since(UNIX_EPOCH)
@@ -87,6 +94,7 @@ impl Sampler {
             settled: None,
             unsettled: BTreeMap::new(),
             cursor: None,
+            sessions: Sessions::new(dir),
         }
     }
 
@@ -142,8 +150,9 @@ impl Sampler {
     }
 
     /// Find where the turn's messages start in `source` and read them from
-    /// there. False when it holds nothing of this turn's — or isn't a table
-    /// this database has — which leaves the sampler looking.
+    /// there. False when it holds nothing of this turn's — another session's
+    /// messages in the window don't make it the turn's — or isn't a table
+    /// this database has, which leaves the sampler looking.
     fn open_window(&mut self, source: &Source) -> bool {
         let Some(db) = open(&source.path) else {
             return false;
@@ -152,10 +161,12 @@ impl Sampler {
         // Descending rowid is a reverse walk of the table's own b-tree, not
         // a sort: rowid *is* the key, so nothing is materialized and the
         // walk can be abandoned as soon as it reads past the window. Only
-        // the stamps are read on the way back; the records are read once,
-        // forwards, by `advance`.
+        // the stamps and sessions are read on the way back; the records are
+        // read once, forwards, by `advance`. A join against `session` is
+        // deliberately not used: the planner could drive it from `session`
+        // and give up the rowid order this walk depends on.
         let walk = format!(
-            "SELECT rowid, time_created FROM {} ORDER BY rowid DESC",
+            "SELECT rowid, time_created, session_id FROM {} ORDER BY rowid DESC",
             source.table
         );
         let (mut found, mut before) = (false, 0);
@@ -175,7 +186,10 @@ impl Sampler {
                     before = rowid;
                     break;
                 }
-                found |= created >= self.since_ms;
+                if !found && created >= self.since_ms {
+                    let session = row.get_ref(2).ok().and_then(|id| id.as_str().ok());
+                    found = session.is_some_and(|id| self.sessions.ours(&db, id));
+                }
             }
         }
         if !found {
@@ -198,12 +212,16 @@ impl Sampler {
     /// the clock stepping back, never the edge of the window.
     fn advance(&mut self, db: &rusqlite::Connection, source: &Source, from: i64) {
         let select = format!(
-            "SELECT rowid, time_created, {}, data FROM {}",
+            "SELECT rowid, time_created, session_id, {}, data FROM {}",
             source.kind, source.table
         );
         let pending: Vec<i64> = self.unsettled.keys().copied().collect();
-        let (since_ms, settled, unsettled) =
-            (self.since_ms, &mut self.settled, &mut self.unsettled);
+        let (since_ms, settled, unsettled, sessions) = (
+            self.since_ms,
+            &mut self.settled,
+            &mut self.unsettled,
+            &mut self.sessions,
+        );
         let mut reached = from;
         let mut file = |rowid: i64, created: i64, reading: Reading| {
             reached = reached.max(rowid);
@@ -222,12 +240,13 @@ impl Sampler {
         for rowid in pending {
             // A row that has since gone, or a query that fails, leaves what
             // the answer last said standing.
-            scan(db, &one, rowid, &mut file);
+            scan(db, &one, rowid, sessions, &mut file);
         }
         scan(
             db,
             &format!("{select} WHERE rowid > ?1 ORDER BY rowid"),
             from,
+            sessions,
             &mut file,
         );
         self.cursor = Some((source.clone(), reached));
@@ -241,9 +260,18 @@ fn open(path: &Path) -> Option<rusqlite::Connection> {
 }
 
 /// Hand `each` the rows `sql` selects for `param` (`rowid, time_created,
-/// kind, data`): the rowid, the stamp, and what the record says. A query
-/// that can't run, or a row without a rowid or a stamp, is passed over.
-fn scan(db: &rusqlite::Connection, sql: &str, param: i64, mut each: impl FnMut(i64, i64, Reading)) {
+/// session_id, kind, data`): the rowid, the stamp, and what the record says.
+/// A row recorded by a session that isn't one of the turn's says nothing,
+/// and is told so before its record is parsed: another session's messages
+/// cost a lookup the first time and nothing after. A query that can't run,
+/// or a row without a rowid or a stamp, is passed over.
+fn scan(
+    db: &rusqlite::Connection,
+    sql: &str,
+    param: i64,
+    sessions: &mut Sessions,
+    mut each: impl FnMut(i64, i64, Reading),
+) {
     let Ok(mut query) = db.prepare(sql) else {
         return;
     };
@@ -254,12 +282,61 @@ fn scan(db: &rusqlite::Connection, sql: &str, param: i64, mut each: impl FnMut(i
         let (Ok(rowid), Ok(created)) = (row.get::<_, i64>(0), row.get::<_, i64>(1)) else {
             continue;
         };
-        let kind = row.get_ref(2).ok().and_then(|kind| kind.as_str().ok());
-        let reading = match row.get_ref(3) {
+        let session = row.get_ref(2).ok().and_then(|id| id.as_str().ok());
+        if !session.is_some_and(|id| sessions.ours(db, id)) {
+            each(rowid, created, Reading::default());
+            continue;
+        }
+        let kind = row.get_ref(3).ok().and_then(|kind| kind.as_str().ok());
+        let reading = match row.get_ref(4) {
             Ok(rusqlite::types::ValueRef::Text(data)) => reading(kind, data),
             _ => Reading::default(),
         };
         each(rowid, created, reading);
+    }
+}
+
+/// Which of opencode's sessions belong to the turn: those whose `directory`
+/// is the turn's clone. That covers the subagent sessions it spawns too,
+/// which opencode opens in their parent's directory.
+///
+/// A session's directory is fixed when it is created, so each answer is
+/// memoized for the rest of the turn: a sample asks once per session it
+/// meets rather than once per message.
+struct Sessions {
+    /// The clone as opencode records it: the working directory it was started
+    /// in, which the kernel reports resolved, so the comparison is against
+    /// the canonical form.
+    dir: String,
+    known: HashMap<String, bool>,
+}
+
+impl Sessions {
+    fn new(dir: &Path) -> Sessions {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+        Sessions {
+            dir: dir.to_string_lossy().into_owned(),
+            known: HashMap::new(),
+        }
+    }
+
+    /// Whether `id` is one of the turn's sessions. A lookup that fails says
+    /// no without being remembered, so a later row of that session asks
+    /// again.
+    fn ours(&mut self, db: &rusqlite::Connection, id: &str) -> bool {
+        if let Some(&ours) = self.known.get(id) {
+            return ours;
+        }
+        let Ok(directory) =
+            db.query_row("SELECT directory FROM session WHERE id = ?1", [id], |row| {
+                row.get::<_, String>(0)
+            })
+        else {
+            return false;
+        };
+        let ours = directory == self.dir;
+        self.known.insert(id.to_owned(), ours);
+        ours
     }
 }
 
@@ -426,29 +503,54 @@ mod tests {
 
     const SINCE_MS: i64 = 1_700_000_000_000;
 
+    /// The turn's clone. It doesn't exist, so it is compared as written.
+    const CLONE: &str = "/workspace/gitea/owner/repo";
+
     fn at(ms: i64) -> SystemTime {
         UNIX_EPOCH + Duration::from_millis(ms as u64)
     }
 
-    /// An empty database with the `message` table opencode's sqlite
-    /// migration produces, plus a hand for appending rows to it.
+    /// A sampler for the turn started at `ms` in [`CLONE`].
+    fn turn(ms: i64) -> Sampler {
+        Sampler::new(at(ms), Path::new(CLONE))
+    }
+
+    /// An empty database with the `session` and `message` tables opencode's
+    /// sqlite migration produces (down to the columns read here), holding
+    /// the turn's own session, `ses`, plus a hand for appending rows to it.
     fn message_table(path: &Path) -> rusqlite::Connection {
         let db = rusqlite::Connection::open(path).unwrap();
         db.execute_batch(
-            "CREATE TABLE message (
+            "CREATE TABLE session (
+                id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL
+            );
+            CREATE TABLE message (
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
                 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
                 data TEXT NOT NULL
             );",
         )
         .unwrap();
+        session(&db, "ses", None, CLONE);
         db
     }
 
-    fn record(db: &rusqlite::Connection, id: &str, at: i64, data: &str) {
+    fn session(db: &rusqlite::Connection, id: &str, parent: Option<&str>, dir: &str) {
         db.execute(
-            "INSERT INTO message VALUES (?1, 'ses', ?2, ?2, ?3)",
-            rusqlite::params![id, at, data],
+            "INSERT INTO session VALUES (?1, ?2, ?3)",
+            rusqlite::params![id, parent, dir],
+        )
+        .unwrap();
+    }
+
+    fn record(db: &rusqlite::Connection, id: &str, at: i64, data: &str) {
+        record_in(db, "ses", id, at, data);
+    }
+
+    fn record_in(db: &rusqlite::Connection, session: &str, id: &str, at: i64, data: &str) {
+        db.execute(
+            "INSERT INTO message VALUES (?1, ?2, ?3, ?3, ?4)",
+            rusqlite::params![id, session, at, data],
         )
         .unwrap();
     }
@@ -482,7 +584,7 @@ mod tests {
         );
         drop(db);
 
-        let sum = Sampler::new(at(SINCE_MS)).read(dir.path()).unwrap();
+        let sum = turn(SINCE_MS).read(dir.path()).unwrap();
         assert_eq!(sum.input, 110);
         assert_eq!(sum.output, 25);
         assert_eq!(sum.reasoning, 7);
@@ -493,13 +595,44 @@ mod tests {
         // None and not a cost of zero: the page shows a turn opencode hasn't
         // accounted for yet as unknown, and "unknown" is also what a turn
         // that died before its first message is recorded with.
-        assert!(
-            Sampler::new(at(SINCE_MS + 60_000))
-                .read(dir.path())
-                .is_none()
-        );
+        assert!(turn(SINCE_MS + 60_000).read(dir.path()).is_none());
         let empty = tempfile::tempdir().unwrap();
-        assert!(Sampler::new(at(SINCE_MS)).read(empty.path()).is_none());
+        assert!(turn(SINCE_MS).read(empty.path()).is_none());
+    }
+
+    /// The database is shared by every opencode under the same `$HOME`, so
+    /// the window alone would bill the turn for whatever else ran in it: a
+    /// session someone opened by hand, or another turn in another clone.
+    /// Only the sessions opened in the turn's clone count — its subagents
+    /// among them — on the first sample and on every resample alike.
+    #[test]
+    fn only_the_sessions_opened_in_the_clone_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = message_table(&dir.path().join("opencode.db"));
+        session(&db, "sub", Some("ses"), CLONE);
+        session(&db, "other", None, "/workspace/gitea/owner/elsewhere");
+        // A clone nested under this one's path is still not this clone.
+        session(&db, "nested", None, &format!("{CLONE}/sub"));
+        record(&db, "mine", SINCE_MS + 1_000, &answer(100));
+        record_in(&db, "sub", "sub1", SINCE_MS + 2_000, &answer(20));
+        record_in(&db, "other", "theirs", SINCE_MS + 3_000, &answer(999));
+        record_in(&db, "nested", "nest", SINCE_MS + 3_500, &answer(999));
+        // A message whose session can't be found isn't anyone's to bill.
+        record_in(&db, "gone", "orphan", SINCE_MS + 4_000, &answer(999));
+
+        let mut live = turn(SINCE_MS);
+        assert_eq!(live.read(dir.path()).map(|t| t.input), Some(120));
+
+        record_in(&db, "other", "theirs2", SINCE_MS + 5_000, &answer(999));
+        record_in(&db, "sub", "sub2", SINCE_MS + 6_000, &answer(3));
+        assert_eq!(live.read(dir.path()).map(|t| t.input), Some(123));
+
+        // A turn whose clone has no sessions in the window has nothing
+        // recorded for it, however busy the database is, and isn't settled
+        // on it either: the turn's messages may yet turn up in another.
+        let mut idle = Sampler::new(at(SINCE_MS), Path::new("/workspace/gitea/owner/idle"));
+        assert!(idle.read(dir.path()).is_none());
+        assert!(idle.cursor.is_none());
     }
 
     /// The first sample walks the table backwards and ends on the first row
@@ -513,7 +646,7 @@ mod tests {
         let path = dir.path().join("opencode.db");
         let db = message_table(&path);
         let slack_ms = CLOCK_SLACK.as_millis() as i64;
-        let fresh = || Sampler::new(at(SINCE_MS)).read(dir.path()).unwrap().input;
+        let fresh = || turn(SINCE_MS).read(dir.path()).unwrap().input;
 
         // Recorded in order, but the clock stepped back between the first
         // message and the second, putting a pre-turn stamp on a mid-turn row.
@@ -542,9 +675,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("opencode.db");
         let db = message_table(&path);
-        let fresh = || Sampler::new(at(SINCE_MS)).read(dir.path()).map(|t| t.input);
+        let fresh = || turn(SINCE_MS).read(dir.path()).map(|t| t.input);
 
-        let mut live = Sampler::new(at(SINCE_MS));
+        let mut live = turn(SINCE_MS);
         // Sampled before opencode has recorded anything: nothing to report,
         // and nothing remembered either, so the next sample still looks.
         assert!(live.read(dir.path()).is_none());
@@ -597,7 +730,7 @@ mod tests {
         record(&live_db, "first", SINCE_MS + 1_000, &answer(100));
 
         // `databases` sorts, so the stale `-dev` file is the one tried first.
-        let mut sampler = Sampler::new(at(SINCE_MS));
+        let mut sampler = turn(SINCE_MS);
         assert_eq!(sampler.read(dir.path()).map(|t| t.input), Some(100));
         let settled_on = sampler.cursor.as_ref().map(|(source, _)| &source.path);
         assert_eq!(settled_on, Some(&live));
@@ -647,8 +780,8 @@ mod tests {
     fn an_answer_sampled_mid_flight_is_counted_once_it_completes() {
         let dir = tempfile::tempdir().unwrap();
         let db = message_table(&dir.path().join("opencode.db"));
-        let fresh = || Sampler::new(at(SINCE_MS)).read(dir.path()).map(|t| t.input);
-        let mut live = Sampler::new(at(SINCE_MS));
+        let fresh = || turn(SINCE_MS).read(dir.path()).map(|t| t.input);
+        let mut live = turn(SINCE_MS);
         let mut sample = || live.read(dir.path()).map(|t| t.input);
 
         record(
@@ -724,7 +857,7 @@ mod tests {
                 "tokens": { "input": input, "cache": { "read": 10 * input } },
             })
         };
-        let mut live = Sampler::new(at(SINCE_MS));
+        let mut live = turn(SINCE_MS);
         assert!(live.read(dir.path()).is_none());
 
         let text = serde_json::json!({ "time": { "created": 1 }, "text": "go" });
