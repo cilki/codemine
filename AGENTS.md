@@ -31,18 +31,25 @@ token counts approximate.
 - The rate limit (_N_ tasks per rolling _W_ ≤ 24 hours) applies to all turns,
   but only turns that make real changes count; skipped, failed, timed-out and
   cancelled ones don't.
-- Pause lets the running turn finish and blocks every other turn, queued ones
-  included. It isn't persisted across restarts.
+- Pause lets the turns already running finish and blocks every other turn,
+  queued ones included. It isn't persisted across restarts.
 - The open-PR budget (1–20) holds back tasks that would open another PR.
   `respond`, `rebase`, `review`, `triage` and `feature` are exempt, as is any custom task
   marked `<!-- delivers: issue -->` under its heading.
+- Turns run one at a time unless **Turns at once** is raised (1–4). Each turn
+  then runs on a repository of its own: a repository with a turn under way is
+  left out of the draw, and anything queued for it waits until that turn is
+  over. Running turns count against the rate limit as if they had already
+  completed, so turns started side by side never add up to more than it allows.
+  A usage-limit notice from any turn holds every new start, but leaves the
+  turns already running alone.
 
 ### Queued turns
 
-- A queued turn runs next, after the running turn and once the rate limit has
-  room, but ignores the schedule, the skip cache and the open-PR budget. A
-  gated task with nothing to act on (e.g. `rebase` with no conflicting PR) is
-  dropped with a warning.
+- A queued turn runs next, as soon as a slot is free, the rate limit has room
+  and any turn already running on its repository is over, but ignores the
+  schedule, the skip cache and the open-PR budget. A gated task with nothing to
+  act on (e.g. `rebase` with no conflicting PR) is dropped with a warning.
 - `POST /api/run` with `{"task": "docs", "repo": "owner/name"}` queues a turn
   even if the task is off for that repository.
 - `codemine --once --task docs --repo owner/name` runs exactly that turn and
