@@ -19,9 +19,7 @@ use crate::ledger::Ledger;
 use crate::precheck;
 use crate::probe;
 use crate::scan::{Verdict, last_lines};
-use crate::status::{
-    Activity, Outcome, Savings, Shared, Status, TokenUsage, TurnRecord, epoch_now,
-};
+use crate::status::{Outcome, Running, Savings, Shared, Status, TokenUsage, TurnRecord, epoch_now};
 use crate::workspace;
 
 /// What a pass may pick from. A turn asked for by name always goes first;
@@ -58,24 +56,80 @@ pub enum Idle {
     ChooserFailed,
 }
 
-/// How a pass went: the draw took no turn, and why, or a turn ran —
-/// whatever became of it.
-pub enum Report {
+/// How a finished turn went, which the main loop acts on.
+pub struct Ran {
+    /// What the turn's log said about it: a usage notice holds the next
+    /// turn, a proxy auth failure briefly gates turns, and a refused model
+    /// blocks them until another is picked. A turn that died preparing its
+    /// clone never wrote a log to read, and says nothing.
+    pub verdict: Verdict,
+    /// What the turn amounted to, as its record shows it: a completed one
+    /// counts toward the rate limit, and after a cancelled one the main loop
+    /// skips the between-turn sleep.
+    pub outcome: Outcome,
+    /// What the chooser answered, asked while the turn ran, about the turn
+    /// after it; None when it wasn't asked. The main loop keeps it for the
+    /// next pass — see `chooser::keep`.
+    pub next: Option<Result<chooser::Answer>>,
+}
+
+/// What a pass came to: no turn, and why, or one ready to be run.
+pub enum Drawn {
     Idle(Idle),
-    Ran {
-        /// What the turn's log said about it, which the main loop acts on: a
-        /// usage notice holds the next turn, a proxy auth failure briefly
-        /// gates turns, and a refused model blocks them until another is
-        /// picked. A turn that died preparing its clone never wrote a log to
-        /// read, and says nothing.
-        verdict: Verdict,
-        /// What the turn amounted to, as its record shows it: a completed
-        /// one counts toward the rate limit, and after a cancelled one the
-        /// main loop skips the between-turn sleep.
-        outcome: Outcome,
-        /// The `provider/model` ID the turn ran on.
-        model: String,
-    },
+    Turn(Box<Started>),
+}
+
+/// A picked turn, already shown as running and holding its repository, that
+/// has yet to prepare its clone and start the agent. Owned, so it can be
+/// handed to the thread that runs it.
+pub struct Started {
+    task: String,
+    repo: String,
+    /// What the forge comment that asked for this turn wants it to look at.
+    focus: Option<crate::events::Focus>,
+    /// The unread notification threads the chooser picked the turn for, as
+    /// they stood when it was picked: what it is shown, and what is marked
+    /// read once it answers.
+    threads: Vec<crate::events::Thread>,
+    /// The rest of the pool as the pass listed it: the repositories the
+    /// turn's change may be carried into — see `Turn::others`.
+    others: Vec<String>,
+    log_path: PathBuf,
+    log: File,
+    id: u64,
+    wall: SystemTime,
+    clock: Instant,
+    /// What the repository showed when the turn was picked, which a skipped
+    /// turn passes on — see `Started::run`.
+    shown: Vec<String>,
+    /// The `provider/model` ID the turn runs on: the lesser one when the
+    /// chooser said so, the greater one otherwise.
+    model: String,
+    /// Whether to ask the chooser for the next turn while this one runs.
+    ahead: bool,
+}
+
+impl Started {
+    /// The repository the turn runs on, which no other turn may take while
+    /// this one is under way.
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    /// The task the turn runs.
+    pub fn task(&self) -> &str {
+        &self.task
+    }
+
+    /// The `provider/model` ID the turn runs on.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// The id the turn is shown and recorded under.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
 }
 
 /// One turn's identity, as everything that reports on it spells it: the pair
@@ -90,11 +144,10 @@ struct Turn<'a> {
     forge: &'a Forge,
     repo: &'a str,
     /// What the forge comment that asked for this turn wants it to look at.
-    focus: Option<crate::events::Focus>,
-    /// The unread notification threads the chooser picked the turn for, as
-    /// they stood when it started: what it is shown, and what is marked
-    /// read once it answers.
-    threads: Vec<crate::events::Thread>,
+    focus: Option<&'a crate::events::Focus>,
+    /// The unread notification threads the chooser picked the turn for: see
+    /// `Started::threads`.
+    threads: &'a [crate::events::Thread],
     /// The repository's persistent clone: the agent's working directory.
     dir: PathBuf,
     /// The rest of the pool: the repositories a change that can't be made
@@ -134,8 +187,8 @@ impl Turn<'_> {
     }
 
     /// What the page shows while the turn runs.
-    fn activity(&self) -> Activity {
-        Activity::Running {
+    fn running(&self) -> Running {
+        Running {
             task: self.task.to_owned(),
             repo: self.repo.to_owned(),
             forge: self.forge_name().into(),
@@ -198,6 +251,7 @@ impl Turn<'_> {
         };
         Status::update(status, |s| {
             s.log_tail = last_lines(tail, 100).to_owned();
+            s.running.retain(|running| running.id != self.id);
             s.record_turn(record, spent.rtk.as_ref());
         });
         own
@@ -235,32 +289,34 @@ impl Turn<'_> {
     }
 }
 
-/// Run one opencode turn against the repository's workspace clone and report
-/// how it went. The clone survives across turns, and so does the turn's log
-/// under `<workspace>/logs`, for as long as the process runs. `opencode` is
-/// the version the agent is started with, which settles its flags, and
-/// `draw` is what the pass may pick from — see `Draw`. `marks` is what each
-/// pair has already passed on, which the chooser is shown, and `weights`
-/// each pair's history; `ledger` is where what the turn delivered is kept.
-/// `plan` is what the chooser said that this pass and the next act on.
-/// `in_use` is where the turn marks its directories as not to be cleared.
+/// Pick the next turn, with every repository in `busy` — the ones a turn is
+/// already running on — left out: two turns in one clone would reset and
+/// branch each other's working tree. A run-now request or queued activity
+/// for a busy repository stays queued for a later pass instead of being
+/// dropped, and so does whatever was picked if the runner is paused while
+/// the pass is under way. A picked turn is shown as running from here on,
+/// and its log is open. `opencode` is the version the chooser is started
+/// with, `draw` is what the pass may pick from — see `Draw`. `marks` is what
+/// each pair has already passed on, which the chooser is shown, and
+/// `weights` each pair's history. `plan` is what the chooser said that this
+/// pass and the next act on.
 ///
-/// A turn asked for by name runs first. Otherwise the chooser picks the
-/// pair — see `chooser` — and is asked again while the turn runs, for the
-/// next one. Without an answer from it the pass takes no turn.
+/// A turn asked for by name on a free repository runs first. Otherwise the
+/// chooser picks the pair from the free repositories — see `chooser` — and
+/// the picked turn asks it again while it runs, for the one after it.
+/// Without an answer from it the pass takes no turn.
 #[allow(clippy::too_many_arguments)]
-pub fn run(
+pub fn draw(
     cfg: &Config,
     opencode: &crate::opencode::Version,
     status: &Shared,
     pending: &crate::events::Pending,
     marks: &probe::Marks,
-    ledger: &Deliveries,
     weights: &Ledger,
-    in_use: &crate::disk::InUse,
     draw: Draw,
+    busy: &BTreeSet<String>,
     plan: &mut chooser::Plan,
-) -> Result<Report> {
+) -> Result<Drawn> {
     let forge = &cfg.forge;
     let pool = pool(forge)?;
     if pool.is_empty() {
@@ -268,12 +324,22 @@ pub fn run(
         // what does is an enabled repository the forge no longer lists —
         // renamed, deleted, or out of the token's reach. The caller reports
         // it, since it is the one that knows how to show a blocker.
-        return Ok(Report::Idle(Idle::NoListedRepos));
+        return Ok(Drawn::Idle(Idle::NoListedRepos));
     }
+    let free: Vec<String> = pool
+        .iter()
+        .filter(|repo| !busy.contains(*repo))
+        .cloned()
+        .collect();
     let now = epoch_now();
     // Taken first: the user named the pair.
-    let requested = requested(forge, &pool, pending);
-    let woken = !pending.activity().is_empty();
+    let requested = requested(forge, &pool, &free, pending);
+    // Activity waiting on a busy repository can't be answered yet, so it
+    // doesn't wake the chooser.
+    let woken = pending
+        .activity()
+        .iter()
+        .any(|(kind, repo)| *kind == forge.kind && free.contains(repo));
     let consulted = match (&requested, draw) {
         (Some(_), _) | (None, Draw::Named) => None,
         // Off hours only forge activity is worth asking about, and an
@@ -283,12 +349,12 @@ pub fn run(
             plan,
             woken,
             now,
-            |chosen| resolve(forge, &pool, chosen).is_some(),
+            |chosen| resolve(forge, &free, chosen).is_some(),
             || {
                 let probe = probe::Probe::new(marks, forge);
                 let situation = situation(
                     cfg,
-                    &pool,
+                    &free,
                     &probe,
                     weights,
                     None,
@@ -303,16 +369,16 @@ pub fn run(
         // The activity that woke the chooser has had its answer, whatever
         // it was: left queued it would cut every sleep short and ask again
         // at once.
-        while pending.pop().is_some() {}
+        answered(pending, forge.kind, &pool, &free);
     }
     let (task, repo, focus, chosen) = match (&requested, consulted) {
         (Some((request, repo)), _) => (request.task, *repo, request.focus.clone(), None),
-        (None, Some(Consulted::Turn(chosen))) => match resolve(forge, &pool, &chosen) {
+        (None, Some(Consulted::Turn(chosen))) => match resolve(forge, &free, &chosen) {
             Some((task, repo)) => (task, repo, None, Some(chosen)),
-            None => return Ok(Report::Idle(Idle::ChooserFailed)),
+            None => return Ok(Drawn::Idle(Idle::ChooserFailed)),
         },
-        (None, Some(Consulted::Failed)) => return Ok(Report::Idle(Idle::ChooserFailed)),
-        (None, Some(Consulted::Nothing) | None) => return Ok(Report::Idle(Idle::NothingToDo)),
+        (None, Some(Consulted::Failed)) => return Ok(Drawn::Idle(Idle::ChooserFailed)),
+        (None, Some(Consulted::Nothing) | None) => return Ok(Drawn::Idle(Idle::NothingToDo)),
     };
     // The main loop asks before every pass, but a pass spends a while on the
     // forge — the listing, then the chooser's reading of it — before it has
@@ -329,7 +395,7 @@ pub fn run(
                 }
             }
         }
-        return Ok(Report::Idle(Idle::Paused));
+        return Ok(Drawn::Idle(Idle::Paused));
     }
     let model = match chosen.as_ref().is_some_and(|chosen| chosen.lesser) {
         true => cfg.models.lesser.clone(),
@@ -337,7 +403,7 @@ pub fn run(
     };
 
     let id = next_id();
-    let (log_path, mut log) = open_log(&cfg.workspace.join("logs"), id)?;
+    let (log_path, log) = open_log(&cfg.workspace.join("logs"), id)?;
     // What the repository shows as the turn starts, read before the agent
     // can move it: what it passes on if it comes up empty, and the threads
     // the chooser picked it for as they stand now, before any is answered.
@@ -351,175 +417,273 @@ pub fn run(
             .collect(),
         None => Vec::new(),
     };
-    let turn = Turn {
-        task,
-        forge,
-        repo,
+    let started = Started {
+        task: task.to_owned(),
+        repo: repo.to_owned(),
         focus,
         threads,
-        dir: workspace::repo_dir(&cfg.workspace, forge.kind.name(), repo),
         others: pool
             .iter()
-            .map(String::as_str)
-            .filter(|other| *other != repo)
+            .filter(|other| other.as_str() != repo)
+            .cloned()
             .collect(),
-        scratch: workspace::scratch_dir(&cfg.workspace, id),
-        notes: workspace::notes_path(&cfg.workspace, forge.kind.name(), repo, task),
         log_path,
+        log,
         id,
         wall: SystemTime::now(),
         clock: Instant::now(),
+        shown,
+        model: model.clone(),
+        // Off hours there is no next automatic turn to pick.
+        ahead: plan.ahead && draw == Draw::Any,
     };
+    let turn = started.turn(cfg);
     info!(
         "new task: {} ({task} on {} {repo}, on {model})",
         turn.dir.display(),
         turn.forge_name()
     );
-    Status::update(status, |s| s.activity = turn.activity());
+    Status::update(status, |s| s.running.push(turn.running()));
+    Ok(Drawn::Turn(Box::new(started)))
+}
 
-    // Before the clone is touched, and until the turn is over: the disk
-    // monitor clears whatever isn't leased.
-    let _lease = in_use.lease(vec![turn.dir.clone(), turn.scratch.clone()]);
-    // Until the turn is over too: whoever is waiting on it sees it started.
-    let _working = crate::eyes::Working::on(forge, repo, &turn.threads, turn.focus.as_ref());
-    // A failed preparation (deleted repository, network blip, ...) fails the
-    // turn, not the runner.
-    let prepared = workspace::prepare(&cfg.workspace, forge, repo, &turn.dir, &log);
-    if let Err(err) = &prepared {
+impl Started {
+    fn turn<'a>(&'a self, cfg: &'a Config) -> Turn<'a> {
+        Turn {
+            task: &self.task,
+            forge: &cfg.forge,
+            repo: &self.repo,
+            focus: self.focus.as_ref(),
+            threads: &self.threads,
+            dir: workspace::repo_dir(&cfg.workspace, cfg.forge.kind.name(), &self.repo),
+            others: self.others.iter().map(String::as_str).collect(),
+            scratch: workspace::scratch_dir(&cfg.workspace, self.id),
+            notes: workspace::notes_path(
+                &cfg.workspace,
+                cfg.forge.kind.name(),
+                &self.repo,
+                &self.task,
+            ),
+            log_path: self.log_path.clone(),
+            id: self.id,
+            wall: self.wall,
+            clock: self.clock,
+        }
+    }
+
+    /// Run the picked turn against the repository's workspace clone and
+    /// report how it went. The clone survives across turns, and so does the
+    /// turn's log under `<workspace>/logs`, for as long as the process runs.
+    /// `opencode` is the version the agent is started with, which settles
+    /// its flags, `ledger` is where what the turn delivered is kept, and
+    /// `in_use` is where it marks its directories as not to be cleared.
+    /// However it ends, the turn is off the page's running list when this
+    /// returns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        self,
+        cfg: &Config,
+        opencode: &crate::opencode::Version,
+        status: &Shared,
+        marks: &probe::Marks,
+        ledger: &Deliveries,
+        weights: &Ledger,
+        in_use: &crate::disk::InUse,
+    ) -> Result<Ran> {
+        let id = self.id;
+        let ran = self.run_inner(cfg, opencode, status, marks, ledger, weights, in_use);
+        // `finish` already took it off on every path that records the turn;
+        // this is for the ones that fail before it can, which would leave the
+        // repository shown as busy for good.
+        if ran.is_err() {
+            Status::update(status, |s| s.running.retain(|running| running.id != id));
+        }
+        ran
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_inner(
+        &self,
+        cfg: &Config,
+        opencode: &crate::opencode::Version,
+        status: &Shared,
+        marks: &probe::Marks,
+        ledger: &Deliveries,
+        weights: &Ledger,
+        in_use: &crate::disk::InUse,
+    ) -> Result<Ran> {
+        let mut log = self.log.try_clone()?;
+        let turn = self.turn(cfg);
+        let (forge, task, repo) = (&cfg.forge, turn.task, turn.repo);
+
+        // Before the clone is touched, and until the turn is over: the disk
+        // monitor clears whatever isn't leased.
+        let _lease = in_use.lease(vec![turn.dir.clone(), turn.scratch.clone()]);
+        // Until the turn is over too: whoever is waiting on it sees it started.
+        let _working = crate::eyes::Working::on(forge, repo, turn.threads, turn.focus);
+        // A failed preparation (deleted repository, network blip, ...) fails
+        // the turn, not the runner.
+        let prepared = workspace::prepare(&cfg.workspace, forge, repo, &turn.dir, &log);
+        if let Err(err) = &prepared {
+            let elapsed = turn.elapsed();
+            // The log is all the web UI shows of the turn, and git's own
+            // output stops wherever git was stopped — a timed-out clone ends
+            // at `Cloning into ...` — so the reason goes in after it.
+            if let Err(write) = note(
+                &mut log,
+                &format!("failed to prepare {repo} after {elapsed}s: {err:#}"),
+            ) {
+                warn!("failed to write to the turn log: {write:#}");
+            }
+            let tail = read_tail(&mut log, 64 * 1024)?;
+            warn!(
+                "failed to prepare {repo} in {elapsed}s: {err:#}\n{}",
+                last_lines(&tail, 20)
+            );
+            let spent = Spent::default();
+            let failed = Outcome::Failed;
+            turn.finish(status, ledger, weights, &tail, failed, spent, Vec::new());
+            return Ok(Ran {
+                verdict: Verdict::default(),
+                outcome: Outcome::Failed,
+                next: None,
+            });
+        }
+        // Whether the clone has a codegraph index, which is whether the
+        // prompt recommends exploring it.
+        let indexed = prepared.unwrap_or(false);
+
+        // Notes are a convenience: a turn whose notes directory can't be made
+        // still runs, it just has nowhere to leave them.
+        // The task's own file and the two every task shares: the repository's
+        // next to it, the runner's at the top of the notes directory.
+        let notes = [
+            turn.notes.clone(),
+            workspace::repo_notes_path(&cfg.workspace, forge.kind.name(), repo),
+            workspace::runner_notes_path(&cfg.workspace),
+        ];
+        for path in &notes {
+            if let Err(err) = workspace::prepare_notes(path) {
+                warn!("{err:#}");
+            }
+        }
+        // Likewise the scratch directory, which only a turn whose change
+        // spans repositories ever clones into: without it that turn has to
+        // make the directory itself.
+        if let Err(err) = workspace::private_dir(&turn.scratch) {
+            warn!("{err:#}");
+        }
+        let mut child = spawn_agent(cfg, opencode, &self.model, &turn, indexed, &log)?;
+        // The chooser is asked for the next turn while this one runs, so its
+        // answer is waiting when this one ends.
+        let (supervised, next) = std::thread::scope(|scope| {
+            let next = self.ahead.then(|| {
+                scope.spawn(|| {
+                    // A probe of its own: one holds its readings for one thread.
+                    let probe = probe::Probe::new(marks, forge);
+                    let now = epoch_now();
+                    // The repositories another turn is running on can't be
+                    // picked next; this turn's own will be free by then.
+                    let busy: BTreeSet<String> = status
+                        .lock()
+                        .running
+                        .iter()
+                        .filter(|running| running.id != self.id)
+                        .map(|running| running.repo.clone())
+                        .collect();
+                    let pool: Vec<String> = std::iter::once(&self.repo)
+                        .chain(&self.others)
+                        .filter(|repo| !busy.contains(*repo))
+                        .cloned()
+                        .collect();
+                    let running = Some((task, repo));
+                    ask_chooser(
+                        cfg,
+                        opencode,
+                        status,
+                        situation(cfg, &pool, &probe, weights, running, false, now),
+                    )
+                })
+            });
+            let supervised = supervise(cfg, status, &turn, &mut child);
+            let next = next.map(|asking| {
+                asking
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow!("the chooser's thread panicked")))
+            });
+            (supervised, next)
+        });
+        let (exit, canceled, spent) = supervised?;
         let elapsed = turn.elapsed();
-        // The log is all the web UI shows of the turn, and git's own output
-        // stops wherever git was stopped — a timed-out clone ends at
-        // `Cloning into ...` — so the reason goes in after it.
-        if let Err(write) = note(
-            &mut log,
-            &format!("failed to prepare {repo} after {elapsed}s: {err:#}"),
-        ) {
-            warn!("failed to write to the turn log: {write:#}");
+        // The clones in it were the turn's alone, and whatever it meant to
+        // keep of them it pushed: left behind they are a build tree per turn.
+        if let Err(err) = std::fs::remove_dir_all(&turn.scratch)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!("failed to remove {}: {err}", turn.scratch.display());
         }
+        for path in &notes {
+            if let Err(err) = workspace::cap_notes(path, workspace::NOTES_CAP) {
+                warn!("{err:#}");
+            }
+        }
+
         let tail = read_tail(&mut log, 64 * 1024)?;
-        warn!(
-            "failed to prepare {repo} in {elapsed}s: {err:#}\n{}",
-            last_lines(&tail, 20)
+        let verdict = Verdict::read(&tail);
+        let outcome = outcome_of(exit, canceled, &verdict, elapsed, &tail);
+
+        // A turn that came up empty has passed on everything its repository
+        // showed, and the chooser is told so until it moves. A completed turn
+        // passes on nothing: what it handled has left the forge's listings by
+        // itself. A turn that failed, timed out, or was cancelled never got to
+        // answer, and leaves what was passed on before as it was.
+        match outcome {
+            Outcome::Skipped => marks.pass(task, forge.kind, repo, &self.shown),
+            Outcome::Completed => marks.pass(task, forge.kind, repo, &[]),
+            Outcome::Failed | Outcome::Timeout | Outcome::Canceled => {}
+        }
+        // Either answer covers the threads the turn was picked for, so the
+        // runner marks them read rather than trusting the agent to.
+        if matches!(outcome, Outcome::Completed | Outcome::Skipped) {
+            crate::events::mark_shown_read(forge, repo, turn.threads);
+        }
+
+        let opened = match outcome {
+            Outcome::Completed => delivered(&turn),
+            _ => Vec::new(),
+        };
+        let own = turn.finish(
+            status,
+            ledger,
+            weights,
+            &tail,
+            outcome,
+            spent.clone(),
+            opened,
         );
-        let spent = Spent::default();
-        let failed = Outcome::Failed;
-        turn.finish(status, ledger, weights, &tail, failed, spent, Vec::new());
-        return Ok(Report::Ran {
-            verdict: Verdict::default(),
-            outcome: Outcome::Failed,
-            model,
-        });
-    }
-    // Whether the clone has a codegraph index, which is whether the prompt
-    // recommends exploring it.
-    let indexed = prepared.unwrap_or(false);
+        turn.post_receipts(&self.model, &spent, &own);
 
-    // Notes are a convenience: a turn whose notes directory can't be made
-    // still runs, it just has nowhere to leave them.
-    // The task's own file and the two every task shares: the repository's
-    // next to it, the runner's at the top of the notes directory.
-    let notes = [
-        turn.notes.clone(),
-        workspace::repo_notes_path(&cfg.workspace, forge.kind.name(), repo),
-        workspace::runner_notes_path(&cfg.workspace),
-    ];
-    for path in &notes {
-        if let Err(err) = workspace::prepare_notes(path) {
-            warn!("{err:#}");
+        Ok(Ran {
+            verdict,
+            outcome,
+            next,
+        })
+    }
+}
+
+/// Take the queued activity the chooser has just answered for off the
+/// queue: the entries on `free` repositories, which it was shown. Entries on
+/// a repository a turn is running on go back, ahead of anything queued
+/// since, for a pass once that turn is over; the rest (another forge, a
+/// repository no longer enabled) are dropped.
+fn answered(pending: &crate::events::Pending, kind: ForgeKind, pool: &[String], free: &[String]) {
+    let mut deferred = crate::events::Deferred::default();
+    while let Some((queued, repo)) = pending.pop() {
+        if queued == kind && pool.contains(&repo) && !free.contains(&repo) {
+            deferred.activity.push((queued, repo));
         }
     }
-    // Likewise the scratch directory, which only a turn whose change spans
-    // repositories ever clones into: without it that turn has to make the
-    // directory itself.
-    if let Err(err) = workspace::private_dir(&turn.scratch) {
-        warn!("{err:#}");
-    }
-    let mut child = spawn_agent(cfg, opencode, &model, &turn, indexed, &log)?;
-    // The chooser is asked for the next turn while this one runs, so its
-    // answer is waiting when this one ends. Off hours there is no next
-    // automatic turn to pick.
-    let ahead = plan.ahead && draw == Draw::Any;
-    let (supervised, next) = std::thread::scope(|scope| {
-        let next = ahead.then(|| {
-            scope.spawn(|| {
-                // A probe of its own: one holds its readings for one thread.
-                let probe = probe::Probe::new(marks, forge);
-                let now = epoch_now();
-                let running = Some((task, repo));
-                ask_chooser(
-                    cfg,
-                    opencode,
-                    status,
-                    situation(cfg, &pool, &probe, weights, running, false, now),
-                )
-            })
-        });
-        let supervised = supervise(cfg, status, &turn, &mut child);
-        let next = next.map(|asking| {
-            asking
-                .join()
-                .unwrap_or_else(|_| Err(anyhow!("the chooser's thread panicked")))
-        });
-        (supervised, next)
-    });
-    let (exit, canceled, spent) = supervised?;
-    if let Some(next) = next {
-        chooser::keep(plan, next, (task, repo), epoch_now());
-    }
-    let elapsed = turn.elapsed();
-    // The clones in it were the turn's alone, and whatever it meant to keep
-    // of them it pushed: left behind they are a build tree per turn.
-    if let Err(err) = std::fs::remove_dir_all(&turn.scratch)
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        warn!("failed to remove {}: {err}", turn.scratch.display());
-    }
-    for path in &notes {
-        if let Err(err) = workspace::cap_notes(path, workspace::NOTES_CAP) {
-            warn!("{err:#}");
-        }
-    }
-
-    let tail = read_tail(&mut log, 64 * 1024)?;
-    let verdict = Verdict::read(&tail);
-    let outcome = outcome_of(exit, canceled, &verdict, elapsed, &tail);
-
-    // A turn that came up empty has passed on everything its repository
-    // showed, and the chooser is told so until it moves. A completed turn
-    // passes on nothing: what it handled has left the forge's listings by
-    // itself. A turn that failed, timed out, or was cancelled never got to
-    // answer, and leaves what was passed on before as it was.
-    match outcome {
-        Outcome::Skipped => marks.pass(task, forge.kind, repo, &shown),
-        Outcome::Completed => marks.pass(task, forge.kind, repo, &[]),
-        Outcome::Failed | Outcome::Timeout | Outcome::Canceled => {}
-    }
-    // Either answer covers the threads the turn was picked for, so the
-    // runner marks them read rather than trusting the agent to.
-    if matches!(outcome, Outcome::Completed | Outcome::Skipped) {
-        crate::events::mark_shown_read(forge, repo, &turn.threads);
-    }
-
-    let opened = match outcome {
-        Outcome::Completed => delivered(&turn),
-        _ => Vec::new(),
-    };
-    let own = turn.finish(
-        status,
-        ledger,
-        weights,
-        &tail,
-        outcome,
-        spent.clone(),
-        opened,
-    );
-    turn.post_receipts(&model, &spent, &own);
-
-    Ok(Report::Ran {
-        verdict,
-        outcome,
-        model,
-    })
+    pending.defer(deferred);
 }
 
 /// What a completed turn delivered: the PRs and issues the bot opened since
@@ -659,16 +823,39 @@ fn pool(forge: &Forge) -> Result<Vec<String>> {
 /// repository. A request for a repository outside the pool, or on another
 /// forge, is dropped with a warning. A request that came from a forge
 /// comment carries what the comment asked the turn to look at.
+///
+/// `free` is the part of `pool` no turn is running on, and the only part a
+/// request is taken for. One for a repository in the pool but not free is
+/// neither taken nor dropped: it goes back on the queue, in the order it
+/// came off, for the pass after that turn is over.
 fn requested<'a>(
     forge: &Forge,
-    pool: &'a [String],
+    pool: &[String],
+    free: &'a [String],
     pending: &crate::events::Pending,
+) -> Option<(crate::events::Request, &'a str)> {
+    let mut deferred = crate::events::Deferred::default();
+    let taken = take_request(forge, pool, free, pending, &mut deferred);
+    pending.defer(deferred);
+    taken
+}
+
+fn take_request<'a>(
+    forge: &Forge,
+    pool: &[String],
+    free: &'a [String],
+    pending: &crate::events::Pending,
+    deferred: &mut crate::events::Deferred,
 ) -> Option<(crate::events::Request, &'a str)> {
     while let Some(request) = pending.pop_request() {
         if request.kind != forge.kind {
             continue;
         }
-        let Some(repo) = pool.iter().find(|name| **name == request.repo) else {
+        let Some(repo) = free.iter().find(|name| **name == request.repo) else {
+            if pool.contains(&request.repo) {
+                deferred.requests.push(request);
+                continue;
+            }
             warn!(
                 "run now: {} is not an enabled repository {} lists; dropping {} on it",
                 request.repo,
@@ -766,10 +953,10 @@ fn spawn_agent(
                 repos: &turn.others,
                 scratch: &turn.scratch,
                 notes_dir: &workspace::notes_dir(&cfg.workspace),
-                threads: &turn.threads,
+                threads: turn.threads,
             },
             indexed,
-            turn.focus.as_ref(),
+            turn.focus,
         ))
         // Own process group, so the timeout can take down the whole tree.
         .process_group(0)
@@ -844,13 +1031,11 @@ fn supervise(
     let mut canceled = false;
     let exit = loop {
         // Checked first so a cancel clicked during preparation lands too.
-        if matches!(
-            status.lock().activity,
-            Activity::Running {
-                cancel_requested: true,
-                ..
-            }
-        ) {
+        if status
+            .lock()
+            .running_mut(Some(turn.id))
+            .is_some_and(|running| running.cancel_requested)
+        {
             canceled = true;
             break None;
         }
@@ -864,9 +1049,9 @@ fn supervise(
         let next = resample(&spent);
         if next != spent {
             Status::update(status, |s| {
-                if let Activity::Running { tokens, rtk, .. } = &mut s.activity {
-                    *tokens = next.tokens.clone();
-                    *rtk = next.rtk.clone();
+                if let Some(running) = s.running_mut(Some(turn.id)) {
+                    running.tokens = next.tokens.clone();
+                    running.rtk = next.rtk.clone();
                 }
             });
             spent = next;
@@ -1082,7 +1267,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ExitStatus, Outcome, PAGE_SIZE, Verdict, listed_repo, next_id, note, open_log,
+        ExitStatus, Outcome, PAGE_SIZE, Verdict, answered, listed_repo, next_id, note, open_log,
         opened_across, outcome_of, paginate, read_tail, requested, resolve, resume_ids_after,
         safe_repo_path,
     };
@@ -1142,14 +1327,14 @@ mod tests {
         let pending = Pending::new();
         pending.push(ForgeKind::Github, "me/one".into());
         pending.request(request("me/two", "docs"));
-        let (picked, repo) = requested(&forge, &pool, &pending).unwrap();
+        let (picked, repo) = requested(&forge, &pool, &pool, &pending).unwrap();
         assert_eq!((picked.task, repo), ("docs", "me/two"));
         assert_eq!(picked, request("me/two", "docs"));
         assert_eq!(
             pending.activity(),
             [(ForgeKind::Github, "me/one".to_owned())]
         );
-        assert!(requested(&forge, &pool, &pending).is_none());
+        assert!(requested(&forge, &pool, &pool, &pending).is_none());
     }
 
     /// A request from a forge comment hands its focus on with the pair, so
@@ -1167,7 +1352,7 @@ mod tests {
             focus: Some(focus.clone()),
             ..request("me/repo", "docs")
         });
-        let (picked, _) = requested(&forge, &pool, &pending).unwrap();
+        let (picked, _) = requested(&forge, &pool, &pool, &pending).unwrap();
         assert_eq!(picked.focus, Some(focus));
     }
 
@@ -1183,9 +1368,52 @@ mod tests {
             ..request("me/repo", "docs")
         });
         pending.request(request("me/repo", "rebase"));
-        let (picked, repo) = requested(&forge, &pool, &pending).unwrap();
+        let (picked, repo) = requested(&forge, &pool, &pool, &pending).unwrap();
         assert_eq!((picked.task, repo), ("rebase", "me/repo"));
         assert!(pending.is_empty());
+    }
+
+    /// A request for a repository a turn is already running on is neither
+    /// taken nor dropped: it waits on the queue, in its place, for the pass
+    /// after that turn, and the next request on a free repository is taken.
+    #[test]
+    fn a_request_for_a_busy_repository_waits_its_turn() {
+        let (forge, pool) = Forge::sweep(&["me/busy", "me/free"], &["review", "respond"]);
+        let free: Vec<String> = vec!["me/free".into()];
+        let pending = Pending::new();
+        pending.request(request("me/busy", "docs"));
+        pending.request(request("me/free", "docs"));
+        pending.request(request("me/busy", "bump"));
+        let (picked, repo) = requested(&forge, &pool, &free, &pending).unwrap();
+        assert_eq!((picked.task, repo), ("docs", "me/free"));
+        assert_eq!(
+            pending.requests(),
+            [request("me/busy", "docs"), request("me/busy", "bump")]
+        );
+        let busy_too = Pending::new();
+        busy_too.request(request("me/busy", "docs"));
+        assert!(requested(&forge, &pool, &free, &busy_too).is_none());
+        assert_eq!(busy_too.requests(), [request("me/busy", "docs")]);
+    }
+
+    /// The chooser answers for the activity on the repositories it was
+    /// shown, the free ones. What waits on a busy repository stays queued
+    /// for a pass once that turn is over; another forge's entries and a
+    /// repository no longer enabled are dropped.
+    #[test]
+    fn the_chooser_answers_for_free_repositories_only() {
+        let pool = ["me/free".to_owned(), "me/busy".to_owned()];
+        let free = ["me/free".to_owned()];
+        let pending = Pending::new();
+        pending.push(ForgeKind::Github, "me/free".into());
+        pending.push(ForgeKind::Github, "me/busy".into());
+        pending.push(ForgeKind::Gitlab, "me/busy".into());
+        pending.push(ForgeKind::Github, "me/gone".into());
+        answered(&pending, ForgeKind::Github, &pool, &free);
+        assert_eq!(
+            pending.activity(),
+            vec![(ForgeKind::Github, "me/busy".to_owned())]
+        );
     }
 
     fn verdict(completed: bool, died: bool) -> Verdict {
@@ -1405,7 +1633,7 @@ mod tests {
                 forge: &forge,
                 repo: "me/repo",
                 focus: None,
-                threads: Vec::new(),
+                threads: &[],
                 dir: path("clone"),
                 others: Vec::new(),
                 scratch: path("scratch"),

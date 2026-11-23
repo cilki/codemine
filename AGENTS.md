@@ -30,10 +30,11 @@ thread clears what turns leave behind, during turns too:
 
 Both figures are fixed, not settings. A running turn's clone and scratch
 directory are left alone, and so is anything in the temporary directories that
-changed since it began; a tool an earlier turn left there can go while it runs
-if space is low. An entry with something mounted in it is never removed, nor
-is the codegraph index of an enabled repository. The temporary directories are
-shared with any other opencode the same user runs on the host.
+changed since it began (since the longest-running one did, with several); a
+tool an earlier turn left there can go while it runs if space is low. An entry
+with something mounted in it is never removed, nor is the codegraph index of an
+enabled repository. The temporary directories are shared with any other
+opencode the same user runs on the host.
 
 Each clone is indexed with codegraph before its turn, unless it has more than
 20,000 tracked files: past that the index costs more than it saves. A sync that
@@ -75,14 +76,22 @@ token counts approximate.
 - The rate limit (_N_ tasks per rolling _W_ ≤ 24 hours) applies to all turns,
   but only turns that make real changes count; skipped, failed, timed-out and
   cancelled ones don't.
-- Pause lets the running turn finish and blocks every other turn, queued ones
-  included. It isn't persisted across restarts.
+- Pause lets the turns already running finish and blocks every other turn,
+  queued ones included. It isn't persisted across restarts.
+- Turns run one at a time unless **Turns at once** is raised (1–4). Each turn
+  then runs on a repository of its own: a repository with a turn under way is
+  left out of the pick, and anything queued for it waits until that turn is
+  over. Running turns count against the rate limit as if they had already
+  completed, so turns started side by side never add up to more than it allows.
+  A usage-limit notice from any turn holds every new start, but leaves the
+  turns already running alone.
 
 ### Queued turns
 
-- A queued turn runs next, after the running turn and once the rate limit has
-  room, but ignores the schedule, the chooser and what the task has already
-  passed on: it always runs.
+- A queued turn runs next, as soon as a slot is free, the rate limit has room
+  and any turn already running on its repository is over, but ignores the
+  schedule, the chooser and what the task has already passed on: it always
+  runs.
 - `POST /api/run` with `{"task": "docs", "repo": "owner/name"}` queues a turn
   even if the task is off for that repository.
 - A queued turn can be cancelled from its row, like the running one. One asked
@@ -218,6 +227,11 @@ prompt tells it to rank waiting people first.
 - While its model runs, the page's turns list is topped by a `choosing` row
   with the time it has taken, and between turns the runner tile says so too.
   `/api/status` has the epoch it started at as `choosing`, else `null`.
+- With **Turns at once** above 1 it is shown only the repositories no other
+  turn is running on, and a pick on a repository that has become busy since
+  is asked again rather than started. Queued activity on a busy repository
+  neither wakes it nor is answered by it: it waits for that turn to end. Its
+  model runs once at a time: a second ask waits for the first to finish.
 - An answer of nothing stands for 30 minutes, cut short by forge activity.
 - No usable answer (an error, 3 minutes without one, a line that isn't JSON, a
   pair that doesn't run) takes no turn; the next pass asks again, backing off
