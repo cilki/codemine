@@ -45,6 +45,11 @@ pub struct AuthHealth {
     /// The management query itself failed (rejected key, unexpected shape);
     /// account fields fall back to assumptions while this is set.
     pub error: Option<String>,
+    /// The proxy's own handle on the live credential, which is what a
+    /// management `api-call` names to be made with it; see [`usage`]. Of no
+    /// use to the page.
+    #[serde(skip)]
+    pub auth_index: Option<String>,
 }
 
 /// What blocks turns from running, tied to the field that fixes it; None
@@ -124,14 +129,19 @@ const PROBE_TTL: Duration = Duration::from_secs(10);
 /// against, and what it found.
 type Cached<T> = Mutex<Option<(Instant, String, T)>>;
 
-/// The standing answer in `slot`, asking `probe` for a fresh one when it has
-/// expired or the settings behind it moved — `key` spells out whatever of
-/// the settings the answer depends on, so a just-saved URL or key is probed
-/// at once rather than waiting out the old answer's TTL.
-fn cached<T: Clone>(slot: &Cached<T>, key: String, probe: impl FnOnce() -> T) -> T {
+/// The standing answer in `slot`, asking `probe` for a fresh one when it is
+/// older than `ttl` or the settings behind it moved — `key` spells out
+/// whatever of the settings the answer depends on, so a just-saved URL or key
+/// is probed at once rather than waiting out the old answer's TTL.
+fn cached<T: Clone>(
+    slot: &Cached<T>,
+    ttl: Duration,
+    key: String,
+    probe: impl FnOnce() -> T,
+) -> T {
     let mut cached = crate::sync::lock(slot);
     if let Some((at, for_key, answer)) = &*cached
-        && at.elapsed() < PROBE_TTL
+        && at.elapsed() < ttl
         && *for_key == key
     {
         return answer.clone();
@@ -147,7 +157,7 @@ static HEALTH: Cached<AuthHealth> = Mutex::new(None);
 /// configured and by plain reachability otherwise; cached briefly.
 pub fn health(proxy: &ProxySettings) -> AuthHealth {
     let key = format!("{}|{}", proxy.base_url, proxy.management_key);
-    cached(&HEALTH, key, || probe(proxy))
+    cached(&HEALTH, PROBE_TTL, key, || probe(proxy))
 }
 
 /// How long the proxy has to answer a probe. It is normally a loopback
@@ -164,7 +174,7 @@ static SERVED: Cached<Option<BTreeSet<String>>> = Mutex::new(None);
 /// a working model unservable.
 pub fn served_models(proxy: &ProxySettings) -> Option<BTreeSet<String>> {
     let key = format!("{}|{}", proxy.base_url, proxy.api_key);
-    cached(&SERVED, key, || probe_served(proxy))
+    cached(&SERVED, PROBE_TTL, key, || probe_served(proxy))
 }
 
 fn probe_served(proxy: &ProxySettings) -> Option<BTreeSet<String>> {
@@ -232,6 +242,7 @@ fn unmanaged(proxy_up: bool, error: Option<&str>) -> AuthHealth {
         success: None,
         failed: None,
         error: error.filter(|_| proxy_up).map(str::to_owned),
+        auth_index: None,
     }
 }
 
@@ -270,7 +281,128 @@ fn health_from(files: &serde_json::Value) -> AuthHealth {
         success: live.and_then(|entry| entry["success"].as_u64()),
         failed: live.and_then(|entry| entry["failed"].as_u64()),
         error: None,
+        auth_index: live.and_then(|entry| entry["auth_index"].as_str().map(String::from)),
     }
+}
+
+/// One of the subscription's usage windows: how much of it is spent, and
+/// when it starts over.
+#[derive(Clone, PartialEq, Debug, Serialize)]
+pub struct UsageWindow {
+    /// Percent of the window's allowance used, as Anthropic reports it.
+    pub utilization: f64,
+    /// RFC 3339, as Anthropic writes it; None while the window hasn't been
+    /// drawn on and so has no reset to name.
+    pub resets_at: Option<String>,
+}
+
+/// The subscription's rolling usage windows, for the bars on the proxy card.
+#[derive(Clone, PartialEq, Debug, Serialize)]
+pub struct Usage {
+    pub five_hour: Option<UsageWindow>,
+    pub seven_day: Option<UsageWindow>,
+}
+
+/// What the page's proxy card shows: the account's health, and with a
+/// management key, how much of the subscription's usage windows is spent.
+#[derive(Serialize)]
+pub struct Card {
+    #[serde(flatten)]
+    pub health: AuthHealth,
+    pub usage: Option<Usage>,
+}
+
+/// The proxy card's reading. The usage windows are asked for only once the
+/// health says there is a logged-in account to ask about.
+pub fn card(proxy: &ProxySettings) -> Card {
+    let health = health(proxy);
+    let usage = match &health.auth_index {
+        Some(auth_index) if health.connected => usage(proxy, auth_index),
+        _ => None,
+    };
+    Card { health, usage }
+}
+
+/// How long a usage reading stands. The windows are hours and days wide, and
+/// each reading is a request to Anthropic made with the subscription's own
+/// credential, so it is asked for far less often than the proxy's health —
+/// and a failed one is not retried any sooner.
+const USAGE_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// How long the proxy has to relay the usage request to Anthropic and back.
+const USAGE_TIMEOUT_SECS: u64 = 10;
+
+/// Where the subscription reports its usage windows, and the beta header the
+/// OAuth endpoints are served under.
+const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const OAUTH_BETA: &str = "oauth-2025-04-20";
+
+static USAGE: Cached<Option<Usage>> = Mutex::new(None);
+
+/// The subscription's usage windows, or None when they can't be read.
+///
+/// The proxy has no reading of its own for them; Anthropic does, for whoever
+/// holds the account's OAuth token. That token never leaves the proxy, so
+/// the proxy is asked to make the request itself: its management `api-call`
+/// sends one with a credential it holds, named by `auth_index`, filled in
+/// where the header says `$TOKEN$`.
+fn usage(proxy: &ProxySettings, auth_index: &str) -> Option<Usage> {
+    let key = format!(
+        "{}|{}|{auth_index}",
+        proxy.base_url, proxy.management_key
+    );
+    cached(&USAGE, USAGE_TTL, key, || probe_usage(proxy, auth_index))
+}
+
+fn probe_usage(proxy: &ProxySettings, auth_index: &str) -> Option<Usage> {
+    let url = format!("{}/v0/management/api-call", proxy.base_url);
+    let header = ("X-Management-Key", proxy.management_key.as_str());
+    let call = serde_json::json!({
+        "auth_index": auth_index,
+        "method": "GET",
+        "url": USAGE_URL,
+        "header": {
+            "Authorization": "Bearer $TOKEN$",
+            "anthropic-beta": OAUTH_BETA,
+        },
+    });
+    let answer = crate::http::send(
+        reqwest::Method::POST,
+        &url,
+        Some(header),
+        Some(&call),
+        USAGE_TIMEOUT_SECS,
+    );
+    match answer {
+        Ok((200, body)) => usage_from(&body),
+        _ => None,
+    }
+}
+
+/// The usage windows out of the proxy's answer to the `api-call`: an
+/// envelope carrying Anthropic's status and its body as a string. Kept pure
+/// for tests. None for anything but a 200 from Anthropic naming at least one
+/// of the two windows, so the page shows no bars rather than empty ones.
+fn usage_from(answer: &str) -> Option<Usage> {
+    let envelope: serde_json::Value = serde_json::from_str(answer).ok()?;
+    if envelope["status_code"].as_u64() != Some(200) {
+        return None;
+    }
+    let body: serde_json::Value = match &envelope["body"] {
+        serde_json::Value::String(text) => serde_json::from_str(text).ok()?,
+        body => body.clone(),
+    };
+    let window = |name: &str| {
+        Some(UsageWindow {
+            utilization: body[name]["utilization"].as_f64()?,
+            resets_at: body[name]["resets_at"].as_str().map(String::from),
+        })
+    };
+    let usage = Usage {
+        five_hour: window("five_hour"),
+        seven_day: window("seven_day"),
+    };
+    (usage.five_hour.is_some() || usage.seven_day.is_some()).then_some(usage)
 }
 
 /// Whether an auth-files entry belongs to the Claude provider. The listing
@@ -307,14 +439,90 @@ mod tests {
             answer
         };
 
-        assert_eq!(cached(&SLOT, "a".into(), || probe(1)), 1);
+        assert_eq!(cached(&SLOT, PROBE_TTL, "a".into(), || probe(1)), 1);
         // The same settings inside the TTL: the stored answer, unasked.
-        assert_eq!(cached(&SLOT, "a".into(), || probe(2)), 1);
+        assert_eq!(cached(&SLOT, PROBE_TTL, "a".into(), || probe(2)), 1);
         assert_eq!(probes.get(), 1);
         // Edited settings: asked again however fresh the old answer is.
-        assert_eq!(cached(&SLOT, "b".into(), || probe(3)), 3);
-        assert_eq!(cached(&SLOT, "b".into(), || probe(4)), 3);
+        assert_eq!(cached(&SLOT, PROBE_TTL, "b".into(), || probe(3)), 3);
+        assert_eq!(cached(&SLOT, PROBE_TTL, "b".into(), || probe(4)), 3);
         assert_eq!(probes.get(), 2);
+        // And an answer that has outlived its TTL is asked for again.
+        assert_eq!(cached(&SLOT, Duration::ZERO, "b".into(), || probe(5)), 5);
+        assert_eq!(probes.get(), 3);
+    }
+
+    /// The usage windows come back inside the proxy's `api-call` envelope,
+    /// with Anthropic's own answer as a string in it.
+    #[test]
+    fn usage_is_read_out_of_the_api_call_envelope() {
+        let anthropic = serde_json::json!({
+            "five_hour": { "utilization": 42.0, "resets_at": "2026-11-28T19:00:00+00:00" },
+            "seven_day": { "utilization": 7, "resets_at": null },
+            "seven_day_opus": null,
+        });
+        let envelope = |status: u64, body: serde_json::Value| {
+            serde_json::json!({ "status_code": status, "header": {}, "body": body }).to_string()
+        };
+        let usage = usage_from(&envelope(200, anthropic.to_string().into())).unwrap();
+        assert_eq!(
+            usage.five_hour,
+            Some(UsageWindow {
+                utilization: 42.0,
+                resets_at: Some("2026-11-28T19:00:00+00:00".into()),
+            })
+        );
+        // A window that hasn't been drawn on has nothing to reset.
+        assert_eq!(
+            usage.seven_day,
+            Some(UsageWindow {
+                utilization: 7.0,
+                resets_at: None,
+            })
+        );
+        // A body handed over as JSON rather than as a string reads the same.
+        assert_eq!(usage_from(&envelope(200, anthropic.clone())), Some(usage));
+
+        // One window alone is still worth a bar.
+        let partial = serde_json::json!({ "five_hour": { "utilization": 1.5 } });
+        let usage = usage_from(&envelope(200, partial)).unwrap();
+        assert!(usage.five_hour.is_some() && usage.seven_day.is_none());
+
+        // Anthropic refusing, an answer that names neither window, and
+        // anything that isn't the envelope at all are all no reading.
+        assert_eq!(usage_from(&envelope(401, anthropic)), None);
+        assert_eq!(usage_from(&envelope(200, serde_json::json!({}))), None);
+        assert_eq!(usage_from(&envelope(200, "not json".into())), None);
+        assert_eq!(usage_from("<html>"), None);
+    }
+
+    /// The card is the health with the usage beside it, flat, so the page
+    /// reads the account's fields where it always has; the proxy's handle on
+    /// the credential stays on the server.
+    #[test]
+    fn the_card_carries_the_health_flat_and_keeps_the_auth_index_back() {
+        let files = serde_json::json!({ "files": [{
+            "id": "claude-user@example.com.json",
+            "auth_index": "a1b2c3d4e5f67890",
+            "status": "active",
+        }]});
+        let health = health_from(&files);
+        assert_eq!(health.auth_index.as_deref(), Some("a1b2c3d4e5f67890"));
+        let card = serde_json::to_value(Card {
+            health,
+            usage: Some(Usage {
+                five_hour: None,
+                seven_day: Some(UsageWindow {
+                    utilization: 12.5,
+                    resets_at: None,
+                }),
+            }),
+        })
+        .unwrap();
+        assert_eq!(card["connected"], true);
+        assert_eq!(card["usage"]["seven_day"]["utilization"], 12.5);
+        assert!(card["usage"]["five_hour"].is_null());
+        assert!(card.get("auth_index").is_none());
     }
 
     #[test]
@@ -462,6 +670,7 @@ mod tests {
             success: None,
             failed: None,
             error: None,
+            auth_index: None,
         };
         let served: BTreeSet<String> = ["claude-sonnet-4-5-20250929"].map(String::from).into();
 

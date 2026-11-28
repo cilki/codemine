@@ -48,6 +48,9 @@ pub enum Idle {
     /// archived, or out of the token's reach — so there is nothing to draw
     /// from.
     NoListedRepos,
+    /// The runner was paused from the web UI while the draw was under way.
+    /// Whatever the draw took off a queue has been put back on it.
+    Paused,
 }
 
 /// How a pass went: the draw took no turn, and why, or a turn ran —
@@ -120,10 +123,6 @@ impl Turn<'_> {
             repo: self.repo.to_owned(),
             forge: self.forge_name().into(),
             log_path: self.log_path.clone(),
-            // 0 until the agent's process group exists; `run` fills it in the
-            // moment it does, which is what arms the pause button.
-            pgid: 0,
-            paused: false,
             cancel_requested: false,
             id: self.id,
             started: self.started(),
@@ -139,10 +138,10 @@ impl Turn<'_> {
     /// never got past preparing its clone — a pair whose clone won't prepare
     /// has had its turn too, and shouldn't be the very next draw.
     ///
-    /// The turn is counted against its task in `ledger` too, with whatever
-    /// it `opened`, which is what the page's per-task summary adds up. What
-    /// comes back is the part of `opened` that is this turn's alone: the
-    /// rest an earlier turn already recorded inside the clock slack.
+    /// Whatever it `opened` is kept in `ledger` too, which follows it until
+    /// it is merged or closed. What comes back is the part of `opened` that
+    /// is this turn's alone: the rest an earlier turn already recorded inside
+    /// the clock slack.
     #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
@@ -166,7 +165,6 @@ impl Turn<'_> {
             self.repo,
             self.task,
             self.started(),
-            spent.tokens.as_ref(),
             &opened,
         );
         let record = TurnRecord {
@@ -222,7 +220,7 @@ impl Turn<'_> {
 /// `draw` is whether the random draw is on the table or only what the forge
 /// queued — see `Draw`. `cache` holds the draw back from pairs that have
 /// already answered for the current state, and `weights` weighs the rest;
-/// `ledger` is where what the turn delivered is counted.
+/// `ledger` is where what the turn delivered is kept.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     cfg: &Config,
@@ -247,6 +245,9 @@ pub fn run(
     // lookups across everything this draw asks about.
     let probe = cache::Probe::new(cache, forge).with_pr_budget(cfg.max_open_prs);
     let now = epoch_now();
+    // What was waiting before the pick takes its choice off the queues, so a
+    // pause that lands while it is probing can hand the choice back.
+    let (asked, active) = (pending.requests(), pending.activity());
     let picked = pick(
         forge,
         &pool,
@@ -262,6 +263,13 @@ pub fn run(
     let Some((task, repo, focus)) = picked else {
         return Ok(Report::Idle(Idle::NothingToDo));
     };
+    // The main loop asks before every pass, but a pass spends a while on the
+    // forge — the listing, then a probe per pair — before it has a turn to
+    // start, and a pause clicked meanwhile must not be answered with one.
+    if status.lock().paused {
+        put_back(pending, &asked, &active, forge.kind, task, repo, focus);
+        return Ok(Report::Idle(Idle::Paused));
+    }
 
     let id = next_id();
     let (log_path, mut log) = open_log(&cfg.workspace.join("logs"), id)?;
@@ -324,12 +332,6 @@ pub fn run(
         warn!("{err:#}");
     }
     let mut child = spawn_agent(cfg, opencode, &turn, &log)?;
-    // Now that the group exists, let the web UI pause and resume it.
-    Status::update(status, |s| {
-        if let Activity::Running { pgid, .. } = &mut s.activity {
-            *pgid = child.id() as i32;
-        }
-    });
     let (exit, canceled, spent) = supervise(cfg, status, &turn, &mut child)?;
     let elapsed = turn.elapsed();
     if let Err(err) = workspace::cap_notes(&turn.notes, workspace::NOTES_CAP) {
@@ -367,8 +369,8 @@ pub fn run(
 /// What a completed turn delivered: the PRs and issues the bot opened on the
 /// repository since the turn started. Only a completed turn is asked about,
 /// since only one of those claims to have changed anything on the forge.
-/// Best-effort: a forge that can't answer costs the turn its links and the
-/// summary its count, not the turn.
+/// Best-effort: a forge that can't answer costs the turn its links, not the
+/// turn.
 fn delivered(turn: &Turn) -> Vec<Opened> {
     let since = turn.started().saturating_sub(CLOCK_SLACK_SECS);
     precheck::opened_since(turn.forge, turn.repo, since).unwrap_or_else(|err| {
@@ -470,6 +472,32 @@ fn pick<'a>(
             precheck::draw(forge, pool, check, weigh).map(|(task, repo)| (task, repo, None))
         }
         Draw::QueuedOnly => None,
+    }
+}
+
+/// Return a pick that isn't going to run to the queue it came off. `asked`
+/// and `active` are the queues as they stood before the pick: a pair that was
+/// asked for by name goes back to the front of the requests, and one on a
+/// repository with fresh activity goes back on the activity queue. A pair off
+/// the random draw came off no queue, and is simply drawn again.
+fn put_back(
+    pending: &crate::events::Pending,
+    asked: &[crate::events::Request],
+    active: &[(ForgeKind, String)],
+    kind: ForgeKind,
+    task: &str,
+    repo: &str,
+    focus: Option<crate::events::Focus>,
+) {
+    let request = asked
+        .iter()
+        .find(|r| r.kind == kind && r.task == task && r.repo == repo && r.focus == focus);
+    if let Some(request) = request {
+        pending.return_request(request.clone());
+    } else if crate::events::QUEUED_TASKS.contains(&task)
+        && active.iter().any(|(k, r)| *k == kind && r == repo)
+    {
+        pending.push(kind, repo.to_owned());
     }
 }
 
@@ -854,7 +882,7 @@ mod tests {
 
     use super::{
         Draw, ExitStatus, Outcome, PAGE_SIZE, Verdict, listed_repo, note, open_log, outcome_of,
-        paginate, pick, read_tail, safe_repo_path,
+        paginate, pick, put_back, read_tail, safe_repo_path,
     };
     use crate::config::{Forge, ForgeKind};
     use crate::events::Pending;
@@ -1060,6 +1088,55 @@ mod tests {
             alike,
         );
         assert_eq!(picked, Some(("review", "me/repo", None)));
+        assert!(pending.is_empty());
+    }
+
+    /// A pause that lands while the pick is probing hands the pick back to
+    /// the queue it came off, so resuming runs it: a request to the front of
+    /// the requests, activity to the activity queue, and a pair off the
+    /// random draw to neither.
+    #[test]
+    fn a_pick_that_will_not_run_goes_back_on_its_queue() {
+        let (forge, pool) = Forge::sweep(&["me/one", "me/two"], &["review", "respond", "docs"]);
+        let pending = Pending::new();
+        pending.request(request("me/two", "docs"));
+        pending.request(request("me/one", "docs"));
+        pending.push(ForgeKind::Github, "me/one".into());
+        let take = || {
+            let (asked, active) = (pending.requests(), pending.activity());
+            let (task, repo, focus) = pick(
+                &forge,
+                &pool,
+                &pending,
+                Draw::Any,
+                |_, _| true,
+                |_, _| true,
+                alike,
+            )
+            .unwrap();
+            put_back(&pending, &asked, &active, forge.kind, task, repo, focus);
+            (task, repo)
+        };
+
+        // The request comes back first in line, however often it is taken.
+        assert_eq!(take(), ("docs", "me/two"));
+        assert_eq!(take(), ("docs", "me/two"));
+        assert_eq!(
+            pending.requests(),
+            [request("me/two", "docs"), request("me/one", "docs")]
+        );
+
+        // With the requests gone the activity is what is picked and returned.
+        while pending.pop_request().is_some() {}
+        assert_eq!(take(), ("review", "me/one"));
+        assert_eq!(
+            pending.activity(),
+            [(ForgeKind::Github, "me/one".to_owned())]
+        );
+
+        // A pair off the draw was on no queue, and is put on none.
+        pending.pop();
+        take();
         assert!(pending.is_empty());
     }
 

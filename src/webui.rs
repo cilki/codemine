@@ -45,9 +45,10 @@ static INDEX_HTML: &str = include_str!("webui.html");
 struct AppState {
     status: Shared,
     settings: SharedSettings,
-    /// Where a run-now request is queued for the turn runner.
+    /// Where a requested turn is queued for the turn runner, and what the
+    /// page's queued rows are read from.
     pending: SharedPending,
-    /// What turns delivered, for the turn rows' links and the summary.
+    /// What turns delivered, for the turn rows' links.
     deliveries: Arc<Deliveries>,
     /// The workspace root: the disk figures in the host details describe the
     /// filesystem it sits on, and the commit signing key lives under it.
@@ -101,7 +102,6 @@ async fn serve(listener: std::net::TcpListener, state: AppState) -> Result<()> {
         .route("/favicon.svg", get(favicon))
         .route("/api/status", get(api_status))
         .route("/api/turns/{id}/log", get(api_turn_log))
-        .route("/api/deliveries", get(api_deliveries))
         .route("/api/events", get(api_events))
         .route("/api/settings", get(api_settings).put(api_put_settings))
         .route("/api/paused", axum::routing::put(api_put_paused))
@@ -169,19 +169,14 @@ async fn api_turn_log(State(state): State<AppState>, Path(id): Path<u64>) -> Res
     }
 }
 
-/// What turns delivered: each delivery's state by the key the page builds
-/// from a turn row (`forge:repo:kind:number`), and one summary line per task.
-async fn api_deliveries(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(state.deliveries.view())
-}
-
 /// Push state to the page so it never has to poll: a `status` event on every
 /// change to the shared state, a `turns` event whenever a turn joins or
-/// leaves the history, a `log` or `log-append` event whenever the tail
-/// moves, and `proxy`, `forge` and `host` events as those readings drift.
-/// All carry JSON,
-/// which keeps a log line's own newlines and carriage returns out of the SSE
-/// framing.
+/// leaves the history, a `deliveries` event when what became of a turn's PRs
+/// and issues moves (each one's state, by the `forge:repo:kind:number` key
+/// the page builds from a turn row), a `log` or `log-append` event whenever
+/// the tail moves, and `proxy`, `forge` and `host` events as those readings
+/// drift. All carry JSON, which keeps a log line's own newlines and carriage
+/// returns out of the SSE framing.
 async fn api_events(State(state): State<AppState>) -> impl IntoResponse {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     tokio::spawn(pump(state, tx));
@@ -217,8 +212,8 @@ async fn pump(state: AppState, tx: Events) -> Option<()> {
             .unwrap_or_else(|_| "{}".into());
         // Re-derived each tick, like the host snapshot: the main loop is
         // inside a turn for hours at a time, so proxy health can't ride
-        // the status it owns. The probe makes a blocking request (behind
-        // a short cache), so it runs off this current-thread runtime.
+        // the status it owns. The probes make blocking requests (behind
+        // their caches), so they run off this current-thread runtime.
         let settings = state.settings.snapshot().0;
         // The forge's reachability, for the dot on its card. Never
         // blocks: the probe runs on a thread of its own.
@@ -226,7 +221,7 @@ async fn pump(state: AppState, tx: Events) -> Option<()> {
             .unwrap_or_else(|_| "{}".into());
         let proxy_settings = settings.proxy;
         let proxy = tokio::task::spawn_blocking(move || {
-            serde_json::to_string(&crate::proxy::health(&proxy_settings))
+            serde_json::to_string(&crate::proxy::card(&proxy_settings))
                 .unwrap_or_else(|_| "null".into())
         })
         .await
@@ -290,13 +285,26 @@ async fn send(tx: &Events, name: &str, data: &str) -> Option<()> {
 /// The status as JSON, which is what both its readers start from: the event
 /// stream compares it to tell a real change from the clock ticking, and
 /// `stamped` turns it into what the page consumes. The finished-turn list is
-/// not in it — see [`turns_json`]. The run-now requests still waiting are,
-/// read straight off the queue the turn runner takes them from, so the page
-/// can say what is coming next.
+/// not in it — see [`turns_json`]. What is waiting for a turn is, read
+/// straight off the queues the turn runner takes it from, so the page can
+/// list what is coming next: `requested` is the pairs asked for by name, from
+/// the page or a forge comment, and `notified` the repositories the watcher
+/// saw a notification land on, whose task is settled only when the turn
+/// starts.
 fn status_json(status: &Shared, pending: &Pending) -> String {
     let json = serde_json::to_string(&*status.lock()).unwrap_or_else(|_| "{}".into());
     let requested = serde_json::to_string(&pending.requests()).unwrap_or_else(|_| "[]".into());
-    with_member(&json, "requested", &requested)
+    let notified: Vec<_> = pending
+        .activity()
+        .into_iter()
+        .map(|(kind, repo)| json!({ "forge": kind, "repo": repo }))
+        .collect();
+    let notified = serde_json::Value::from(notified).to_string();
+    with_member(
+        &with_member(&json, "notified", &notified),
+        "requested",
+        &requested,
+    )
 }
 
 /// The finished turns as JSON, serialized apart from the status they live in.
@@ -320,8 +328,8 @@ fn stamped(status: &str) -> String {
 }
 
 /// One more member spliced onto the front of a serialized object's own, the
-/// way the server stamp, the run-now queue and the turn list reach the page's
-/// view of a status.
+/// way the server stamp, the queues and the turn list reach the page's view
+/// of a status.
 ///
 /// Spliced rather than serialized alongside the status, because both of its
 /// callers want the status more than one way — the event stream with the
@@ -550,34 +558,28 @@ struct Paused {
     paused: bool,
 }
 
-/// Pause or resume the running turn by SIGSTOPping or SIGCONTing the agent's
-/// whole process group. Only meaningful while a turn is running; the state is
-/// not persisted, so a restart always starts running.
+/// Pause or resume the runner. Paused, the running turn (if any) is left to
+/// finish and no turn starts after it — drawn, queued from the page, or asked
+/// for from the forge — until it is resumed; the queues keep what arrives
+/// meanwhile. The main loop reads the flag before every pass and within a
+/// second of it changing. The state is not persisted, so a restart always
+/// starts running.
 async fn api_put_paused(State(state): State<AppState>, Json(incoming): Json<Paused>) -> Response {
-    let pgid = match &state.status.lock().activity {
-        Activity::Running { pgid, .. } => *pgid,
-        _ => 0,
-    };
-    if pgid <= 0 {
-        return error(StatusCode::CONFLICT, "no turn is running");
+    let was = Status::update(&state.status, |s| {
+        std::mem::replace(&mut s.paused, incoming.paused)
+    });
+    match (was, incoming.paused) {
+        (false, true) => tracing::info!("paused from the web UI; no new turns will start"),
+        (true, false) => tracing::info!("resumed from the web UI"),
+        _ => {}
     }
-    match crate::workspace::pause_group(pgid, incoming.paused) {
-        Ok(()) => {
-            Status::update(&state.status, |s| {
-                if let Activity::Running { paused, .. } = &mut s.activity {
-                    *paused = incoming.paused;
-                }
-            });
-            Json(json!({ "paused": incoming.paused })).into_response()
-        }
-        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")),
-    }
+    Json(json!({ "paused": incoming.paused })).into_response()
 }
 
 /// Cancel the running turn and move on to the next: the flag is picked up at
 /// the turn runner's next wait hop (within seconds), which kills the agent's
 /// process tree, records the turn as canceled, and skips the between-turn
-/// sleep. A paused tree is killable too — the kill SIGCONTs it on the way.
+/// sleep.
 async fn api_post_cancel(State(state): State<AppState>) -> Response {
     let mut status = state.status.lock();
     let Activity::Running {
@@ -596,7 +598,8 @@ struct RunNow {
     repo: String,
 }
 
-/// Queue one named (task, repository) pair as the next turn. The task must
+/// Queue one named (task, repository) pair as the next turn; the page's
+/// tasks dialog asks through here. The task must
 /// be one the runner defines and the repository one the settings enable on
 /// the configured forge; the task needn't be ticked for it, so a new task
 /// can be tried before it is turned on. Nothing is probed here: whether the
@@ -738,14 +741,12 @@ mod tests {
     }
 
     /// A turn under way, as the runner would show it, writing `log_path`.
-    fn running(log_path: &std::path::Path, pgid: i32) -> Activity {
+    fn running(log_path: &std::path::Path) -> Activity {
         Activity::Running {
             task: "simplify".into(),
             repo: "o/r".into(),
             forge: "github".into(),
             log_path: log_path.to_path_buf(),
-            pgid,
-            paused: false,
             cancel_requested: false,
             id: 1,
             started: 0,
@@ -851,64 +852,36 @@ mod tests {
         assert_eq!(body_json(&response)["forge"]["token_set"], false);
     }
 
-    /// The scheduler state letter from /proc/pid/stat, polled until it
-    /// matches so signal delivery timing can't flake the test.
-    fn await_state(pid: u32, expected: &str) -> String {
-        let mut state = String::new();
-        for _ in 0..100 {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-            state = stat
-                .rsplit(") ")
-                .next()
-                .and_then(|rest| rest.split_whitespace().next())
-                .unwrap_or_default()
-                .to_owned();
-            if state == expected {
-                return state;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        state
-    }
-
+    /// Pausing is the runner's, not the running turn's: the flag goes on the
+    /// status for the main loop and the page to read, with or without a turn
+    /// under way, and the turn that is running is left to finish.
     #[test]
-    fn pause_stops_and_resumes_the_running_group() {
-        use std::os::unix::process::CommandExt;
-
+    fn pause_holds_the_runner_and_leaves_the_running_turn_alone() {
         let status = Shared::new();
         let (addr, dir) = serve_in_tempdir(&status);
+        let paused = |addr| body_json(&request(addr, "GET", "/api/status", ""))["paused"].clone();
+        assert_eq!(paused(addr), false);
 
-        // Nothing running: the toggle has nothing to signal.
-        let response = request(addr, "PUT", "/api/paused", r#"{"paused":true}"#);
-        assert!(response.starts_with("HTTP/1.1 409"), "{response}");
-
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        Status::update(&status, |s| {
-            s.activity = running(&dir.path().join("log"), child.id() as i32);
-        });
-
+        // Nothing running: the pause still takes, for the turns to come.
         let response = request(addr, "PUT", "/api/paused", r#"{"paused":true}"#);
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert_eq!(await_state(child.id(), "T"), "T");
-        assert_eq!(
-            body_json(&request(addr, "GET", "/api/status", ""))["activity"]["paused"],
-            true
-        );
-
+        assert_eq!(paused(addr), true);
         let response = request(addr, "PUT", "/api/paused", r#"{"paused":false}"#);
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert_eq!(await_state(child.id(), "S"), "S");
-        assert_eq!(
-            body_json(&request(addr, "GET", "/api/status", ""))["activity"]["paused"],
-            false
-        );
+        assert_eq!(paused(addr), false);
 
-        child.kill().ok();
-        child.wait().ok();
+        Status::update(&status, |s| s.activity = running(&dir.path().join("log")));
+        let response = request(addr, "PUT", "/api/paused", r#"{"paused":true}"#);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let status = status.lock();
+        assert!(status.paused);
+        assert!(matches!(
+            status.activity,
+            Activity::Running {
+                cancel_requested: false,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -921,7 +894,7 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 409"), "{response}");
 
         Status::update(&status, |s| {
-            s.activity = running(&dir.path().join("log"), 1)
+            s.activity = running(&dir.path().join("log"))
         });
         let response = request(addr, "POST", "/api/cancel", "");
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -1026,7 +999,7 @@ mod tests {
             })
         };
         Status::update(&status, |s| {
-            s.activity = running(&dir.path().join("turn.log"), 0);
+            s.activity = running(&dir.path().join("turn.log"));
             // A full history, which is what the stream used to re-send.
             for n in 0..200 {
                 s.record_turn(record(1_760_000_000 - n * 1200), None);
@@ -1162,10 +1135,10 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 4"), "{response}");
     }
 
-    /// A run-now request is refused for an unknown task, an unconfigured
+    /// A requested turn is refused for an unknown task, an unconfigured
     /// forge or a repository the settings don't enable, and otherwise queued
     /// — even for a task not ticked on the repository — and shown on the
-    /// status.
+    /// status, where the page lists it as queued.
     #[test]
     fn run_now_validates_and_queues() {
         let (addr, _dir) = serve_in_tempdir(&Shared::new());
@@ -1215,8 +1188,20 @@ mod tests {
         let value = body_json(&request(addr, "GET", "/api/status", ""));
         assert_eq!(
             value["requested"],
-            json!([{ "repo": "me/repo", "task": "docs" }])
+            json!([{ "forge": "github", "repo": "me/repo", "task": "docs" }])
         );
+        assert_eq!(value["notified"], json!([]));
+
+        // A notification the watcher saw is listed beside it, with no task:
+        // which of the forge-driven ones it gets is settled when it is drawn.
+        pending.push(crate::config::ForgeKind::Github, "me/repo".into());
+        let value = body_json(&request(addr, "GET", "/api/status", ""));
+        assert_eq!(
+            value["notified"],
+            json!([{ "forge": "github", "repo": "me/repo" }])
+        );
+        // The runner's own state keeps the name it has always had.
+        assert_eq!(value["activity"]["state"], "starting");
     }
 
     /// The health event names the one forge's reading, not a map keyed by
@@ -1308,7 +1293,7 @@ mod tests {
         assert_eq!(update(&mut cursor), None);
 
         // A turn starts: the window it has so far, then only what it adds.
-        Status::update(&status, |s| s.activity = running(&path, 0));
+        Status::update(&status, |s| s.activity = running(&path));
         assert_eq!(update(&mut cursor), Some(("log", "first\n".to_owned())));
         assert_eq!(update(&mut cursor), None);
         append(&path, "second\n");
@@ -1342,7 +1327,7 @@ mod tests {
         // append to and the window is stated again.
         let next = dir.path().join("next.log");
         std::fs::write(&next, "next turn\n").unwrap();
-        Status::update(&status, |s| s.activity = running(&next, 0));
+        Status::update(&status, |s| s.activity = running(&next));
         assert_eq!(update(&mut cursor), Some(("log", "next turn\n".to_owned())));
 
         // And so is a log that shrank under the page: whatever it holds is

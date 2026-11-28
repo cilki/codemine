@@ -2,9 +2,9 @@
 //!
 //! A turn is recorded as Completed the moment the agent signs off, which
 //! says nothing about whether the PR it opened was merged or closed unread.
-//! This keeps the PRs and issues each completed turn opened, asks the forge
-//! now and then what became of the ones still open, and adds the answers up
-//! per task, so the page can show which tasks pay for the tokens they spend.
+//! This keeps the PRs and issues each completed turn opened and asks the
+//! forge now and then what became of the ones still open, so the page can
+//! color each turn's links by it and a settled PR's branch can be deleted.
 //!
 //! Kept in `deliveries.json` at the workspace root, next to the skip cache,
 //! since the turn list is gone with every restart and this is worth keeping
@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::config::{Forge, ForgeKind};
-use crate::status::TokenUsage;
 use crate::workspace::JsonStore;
 
 /// How often a delivery that is still open is asked about again. A PR is
@@ -78,9 +77,9 @@ pub struct Answer {
     pub head: Option<Head>,
 }
 
-/// One delivery as the file keeps it: what the summary counts it under and
-/// what settling it needs. The page links a delivery from its turn's record,
-/// and what a turn spent is in its task's tally, so neither is kept here.
+/// One delivery as the file keeps it: the task that opened it and what
+/// settling it needs. The page links a delivery from its turn's record, so
+/// the link isn't kept here.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 struct Delivery {
     forge: ForgeKind,
@@ -109,43 +108,14 @@ fn key(forge: ForgeKind, repo: &str, kind: Kind, number: u64) -> String {
     format!("{}:{repo}:{kind}:{number}", forge.name())
 }
 
-/// Every turn a task took and what they spent together, delivered or not:
-/// what the deliveries are weighed against.
-#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
-struct Tally {
-    turns: u64,
-    tokens: u64,
-}
-
 #[derive(Serialize, Deserialize, Default, PartialEq, Debug)]
 struct Ledger {
-    #[serde(default)]
-    tasks: BTreeMap<String, Tally>,
     #[serde(default)]
     deliveries: Vec<Delivery>,
 }
 
-/// One task's line in the page's summary.
-#[derive(Serialize, Default, PartialEq, Eq, Debug)]
-pub struct TaskSummary {
-    pub task: String,
-    pub turns: u64,
-    pub tokens: u64,
-    pub prs: u64,
-    pub merged: u64,
-    /// PRs closed without being merged.
-    pub closed: u64,
-    /// PRs still open.
-    pub open: u64,
-    pub issues: u64,
-    pub issues_closed: u64,
-    /// Everything the task spent per PR of its that was merged; None while
-    /// none has been, rather than a division by zero.
-    pub tokens_per_merged: Option<u64>,
-}
-
-/// The deliveries and the per-task tallies, shared between the main loop,
-/// which records and settles them, and the web UI, which shows them.
+/// The deliveries, shared between the main loop, which records and settles
+/// them, and the web UI, which shows what became of them.
 pub struct Deliveries {
     ledger: JsonStore<Ledger>,
     /// Bumped whenever what the page shows moves, so the event stream can
@@ -167,24 +137,22 @@ impl Deliveries {
         self.revision.load(Ordering::Relaxed)
     }
 
-    /// Count a finished turn against its task, and keep what it opened. A
-    /// delivery already on record — one an earlier turn opened inside the
-    /// clock slack — stays that turn's. Returns the deliveries that are this
-    /// turn's, which are the ones that get its receipt.
+    /// Keep what a finished turn opened. A delivery already on record — one
+    /// an earlier turn opened inside the clock slack — stays that turn's.
+    /// Returns the deliveries that are this turn's, which are the ones that
+    /// get its receipt.
     pub fn record_turn(
         &self,
         forge: ForgeKind,
         repo: &str,
         task: &str,
         started: u64,
-        tokens: Option<&TokenUsage>,
         opened: &[Opened],
     ) -> Vec<Opened> {
-        let tokens = tokens.map_or(0, TokenUsage::total);
+        if opened.is_empty() {
+            return Vec::new();
+        }
         let mut ledger = self.ledger.lock();
-        let tally = ledger.tasks.entry(task.to_owned()).or_default();
-        tally.turns += 1;
-        tally.tokens += tokens;
         let mut own = Vec::new();
         for opened in opened {
             let fresh = key(forge, repo, opened.kind, opened.number);
@@ -288,7 +256,7 @@ impl Deliveries {
     }
 
     /// What the page shows: each delivery's state by its key, for the turn
-    /// rows, and one line per task.
+    /// rows.
     pub fn view(&self) -> serde_json::Value {
         let ledger = self.ledger.lock();
         let states: BTreeMap<String, State> = ledger
@@ -296,7 +264,7 @@ impl Deliveries {
             .iter()
             .map(|d| (d.key(), d.state))
             .collect();
-        serde_json::json!({ "states": states, "summary": summary(&ledger) })
+        serde_json::json!({ "states": states })
     }
 
     /// Write the ledger back out. A failure costs the history after the next
@@ -306,41 +274,6 @@ impl Deliveries {
         self.revision.fetch_add(1, Ordering::Relaxed);
         self.ledger.save(ledger);
     }
-}
-
-fn summary(ledger: &Ledger) -> Vec<TaskSummary> {
-    let mut lines: BTreeMap<&str, TaskSummary> = BTreeMap::new();
-    for (task, tally) in &ledger.tasks {
-        let line = lines.entry(task).or_default();
-        line.turns = tally.turns;
-        line.tokens = tally.tokens;
-    }
-    for d in &ledger.deliveries {
-        let line = lines.entry(&d.task).or_default();
-        match (d.kind, d.state) {
-            (Kind::Pr, state) => {
-                line.prs += 1;
-                match state {
-                    State::Open => line.open += 1,
-                    State::Merged => line.merged += 1,
-                    State::Closed => line.closed += 1,
-                }
-            }
-            (Kind::Issue, State::Open) => line.issues += 1,
-            (Kind::Issue, _) => {
-                line.issues += 1;
-                line.issues_closed += 1;
-            }
-        }
-    }
-    lines
-        .into_iter()
-        .map(|(task, mut line)| {
-            line.task = task.to_owned();
-            line.tokens_per_merged = (line.merged > 0).then(|| line.tokens / line.merged);
-            line
-        })
-        .collect()
 }
 
 /// The PRs and issues in one page of a forge listing that `login` opened at
@@ -522,14 +455,6 @@ mod tests {
         }
     }
 
-    fn tokens(input: u64) -> TokenUsage {
-        TokenUsage {
-            input,
-            cache_read: input,
-            ..Default::default()
-        }
-    }
-
     impl Deliveries {
         /// Settle on bare states: answers that name no head, so a deletion
         /// asked for here is a bug.
@@ -574,7 +499,6 @@ mod tests {
             "me/repo",
             "docs",
             0,
-            None,
             &[pr(1), pr(2), pr(3), pr(4), issue],
         );
         let ask = |_: &str, kind: Kind, number: u64| {
@@ -737,11 +661,10 @@ mod tests {
             "me/repo",
             "docs",
             1000,
-            None,
             &[pr(1), pr(2), pr(3)],
         );
         // Another forge's delivery is that forge's to ask about.
-        ledger.record_turn(ForgeKind::Github, "me/repo", "docs", 1000, None, &[pr(4)]);
+        ledger.record_turn(ForgeKind::Github, "me/repo", "docs", 1000, &[pr(4)]);
 
         let asked = RefCell::new(Vec::new());
         let answer = |_: &str, _: Kind, number: u64| {
@@ -779,105 +702,34 @@ mod tests {
         assert_eq!(view["states"]["github:me/repo:pr:4"], "open");
     }
 
-    /// The summary counts every turn and every delivery per task, weighs
-    /// what the task spent against its merged PRs, and leaves that blank
-    /// rather than dividing by zero for a task none of whose PRs merged.
+    /// A delivery is the turn's that first finds it: one found again by a
+    /// later turn inside the clock slack is recorded once and not handed back
+    /// as the later turn's, so it never gets a second receipt.
     #[test]
-    fn the_summary_counts_per_task_and_never_divides_by_zero() {
+    fn a_delivery_is_recorded_once_for_the_turn_that_opened_it() {
         let (_dir, ledger) = ledger();
-        let issue = Opened {
-            kind: Kind::Issue,
-            ..pr(10)
-        };
-        ledger.record_turn(
-            ForgeKind::Gitea,
-            "me/repo",
-            "simplify",
-            0,
-            Some(&tokens(100)),
-            &[pr(1)],
-        );
-        ledger.record_turn(
-            ForgeKind::Gitea,
-            "me/repo",
-            "simplify",
-            0,
-            Some(&tokens(50)),
-            &[pr(2)],
-        );
-        ledger.record_turn(
-            ForgeKind::Gitea,
-            "me/repo",
-            "simplify",
-            0,
-            Some(&tokens(25)),
-            &[],
-        );
-        ledger.record_turn(
-            ForgeKind::Gitea,
-            "me/repo",
-            "feature",
-            0,
-            Some(&tokens(10)),
-            &[issue],
-        );
-        let first = ledger.record_turn(ForgeKind::Gitea, "me/repo", "benchmark", 0, None, &[pr(3)]);
+        let first = ledger.record_turn(ForgeKind::Gitea, "me/repo", "benchmark", 0, &[pr(3)]);
         assert_eq!(first, [pr(3)]);
-        // Found again by a later turn inside the clock slack: still the
-        // first turn's, counted once, and not handed back as the later
-        // turn's — so it never gets a second receipt.
-        let again = ledger.record_turn(ForgeKind::Gitea, "me/repo", "benchmark", 0, None, &[pr(3)]);
-        assert!(again.is_empty(), "{again:?}");
-        ledger.settle_states(ForgeKind::Gitea, RECHECK_SECS, |_, _, number| {
-            Ok(match number {
-                1 => State::Merged,
-                3 | 10 => State::Closed,
-                _ => State::Open,
-            })
-        });
-
-        let view = ledger.view();
-        let line = |task: &str| {
-            view["summary"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|line| line["task"] == task)
-                .cloned()
-                .unwrap()
-        };
-        let simplify = line("simplify");
-        assert_eq!(simplify["turns"], 3);
-        assert_eq!(simplify["tokens"], 350);
-        assert_eq!(
-            (
-                simplify["prs"].clone(),
-                simplify["merged"].clone(),
-                simplify["open"].clone()
-            ),
-            (json!(2), json!(1), json!(1))
+        let again = ledger.record_turn(
+            ForgeKind::Gitea,
+            "me/repo",
+            "benchmark",
+            0,
+            &[pr(3), pr(4)],
         );
-        assert_eq!(simplify["tokens_per_merged"], 350);
-        let benchmark = line("benchmark");
-        assert_eq!(
-            (
-                benchmark["turns"].clone(),
-                benchmark["prs"].clone(),
-                benchmark["closed"].clone()
-            ),
-            (json!(2), json!(1), json!(1))
+        assert_eq!(again, [pr(4)]);
+        // A turn that opened nothing leaves the ledger, and the page, alone.
+        let revision = ledger.revision();
+        assert!(
+            ledger
+                .record_turn(ForgeKind::Gitea, "me/repo", "docs", 0, &[])
+                .is_empty()
         );
-        assert!(benchmark["tokens_per_merged"].is_null());
-        let feature = line("feature");
+        assert_eq!(ledger.revision(), revision);
         assert_eq!(
-            (
-                feature["prs"].clone(),
-                feature["issues"].clone(),
-                feature["issues_closed"].clone()
-            ),
-            (json!(0), json!(1), json!(1))
+            ledger.view(),
+            json!({"states": {"gitea:me/repo:pr:3": "open", "gitea:me/repo:pr:4": "open"}})
         );
-        assert!(feature["tokens_per_merged"].is_null());
     }
 
     /// The ledger outlives the process, and a file it can't read is dropped
@@ -885,22 +737,15 @@ mod tests {
     #[test]
     fn the_ledger_survives_a_restart_and_a_malformed_one_loads_empty() {
         let (dir, ledger) = ledger();
-        ledger.record_turn(
-            ForgeKind::Gitea,
-            "me/repo",
-            "docs",
-            0,
-            Some(&tokens(5)),
-            &[pr(7)],
-        );
+        ledger.record_turn(ForgeKind::Gitea, "me/repo", "docs", 0, &[pr(7)]);
         let path = dir.path().join("deliveries.json");
         let reloaded = Deliveries::load(path.clone());
         assert_eq!(reloaded.view(), ledger.view());
-        assert_eq!(reloaded.view()["summary"][0]["prs"], 1);
+        assert_eq!(reloaded.view()["states"]["gitea:me/repo:pr:7"], "open");
 
         std::fs::write(&path, "{ not json").unwrap();
         let reloaded = Deliveries::load(path);
-        assert_eq!(reloaded.view(), json!({"states": {}, "summary": []}));
+        assert_eq!(reloaded.view(), json!({"states": {}}));
     }
 
     #[test]

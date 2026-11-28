@@ -88,8 +88,8 @@ fn main() -> Result<()> {
     // tree's commit, or the notification feed for `respond` — so it isn't
     // drawn again until that moves.
     let cache = cache::Cache::load(cli.workspace.join("skips.json"));
-    // The PRs and issues turns opened and what became of them, with every
-    // task's turns and tokens: what the page weighs the tasks by.
+    // The PRs and issues turns opened and what became of them: what the page
+    // colors each turn's links by.
     let ledger = Arc::new(deliveries::Deliveries::load(
         cli.workspace.join("deliveries.json"),
     ));
@@ -216,6 +216,18 @@ fn main() -> Result<()> {
             });
         }
 
+        // Paused from the web UI: nothing starts, whoever asked for it. The
+        // queues keep filling meanwhile and are taken up on resuming. Behind
+        // the settings checks, so a blocker still shows against its field
+        // while the runner is paused.
+        let paused = || status.lock().paused;
+        if paused() {
+            Status::update(&status, |s| s.activity = Activity::Paused);
+            once_only(&cli, "the runner is paused")?;
+            wait(60, 1, || edited() || !paused());
+            continue;
+        }
+
         // The schedule's window gates automatic turns only: a turn the forge
         // asked for — a review request, a comment on the bot's PR — starts
         // whenever it arrives, and a closed window narrows the pass to those.
@@ -238,7 +250,9 @@ fn main() -> Result<()> {
                 // so a widened window applies at once instead of at the end
                 // of the hold — and by forge activity, which may run off
                 // hours.
-                wait(closed.min(60), 1, || edited() || !pending.is_empty());
+                wait(closed.min(60), 1, || {
+                    edited() || paused() || !pending.is_empty()
+                });
                 continue;
             }
         };
@@ -257,7 +271,7 @@ fn main() -> Result<()> {
             // Sleep in slices and fall back into the loop, cut short by an
             // edit, so a limit raised in the web UI applies at once instead
             // of at the end of the wait.
-            wait(left.min(60), 1, edited);
+            wait(left.min(60), 1, || edited() || paused());
             continue;
         }
 
@@ -278,6 +292,12 @@ fn main() -> Result<()> {
                     bail!("--once: the named turn could not run; the log above says why");
                 }
                 info!("the queued activity needed no turn; back to the hold");
+            }
+            // Paused while the draw was under way: straight back around into
+            // the pause, with whatever the draw had picked back on its queue.
+            Ok(Report::Idle(Idle::Paused)) => {
+                once_only(&cli, "the runner is paused")?;
+                continue;
             }
             // The draw took no turn because not one enabled repository is
             // listed: renamed, deleted, archived, or out of the token's
@@ -884,11 +904,16 @@ fn sleep(
     // instead of waiting out the pause — and so does a settings edit, which
     // the idle gap makes worth checking: a task or repository enabled while
     // the runner has nothing to do must not wait out a ten-minute gap that
-    // was computed before it existed. The usage-limit hold is slept out in
-    // full: nothing can run before the window reopens.
+    // was computed before it existed. A pause ends it too, so the page shows
+    // the runner paused rather than counting down to a turn that won't start.
+    // The usage-limit hold is slept out in full: nothing can run before the
+    // window reopens.
     wait(seconds, 5, || {
         if limited {
             return false;
+        }
+        if status.lock().paused {
+            return true;
         }
         if !pending.is_empty() {
             info!("forge activity; ending the sleep early");

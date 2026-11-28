@@ -111,6 +111,12 @@ settings already point at it (`http://127.0.0.1:8317`); elsewhere, point the
 settings page at your own instance. Until the proxy answers, **codemine** stays
 unconfigured and runs no turns.
 
+With the proxy's management key in the settings, the proxy card also shows the
+account's login state and how much of the subscription's 5-hour and 7-day usage
+limits is spent, each as a bar with the time it resets. The figures are
+Anthropic's own, asked for through the proxy every five minutes while the page
+is open.
+
 #### Codegraph
 
 With [codegraph](https://github.com/colbymchenry/codegraph) installed, the agent
@@ -136,6 +142,12 @@ waits until the oldest of them is _W_ hours old. Only turns that make real
 changes count; skipped, failed, timed-out and cancelled turns don't. For a
 slow rate, widen the window: one task every two hours is 1 per 2h.
 
+To stop the runner altogether, press **pause** at the top of the settings. The
+running turn is left to finish, and no turn starts after it — not the ones the
+runner draws, and not the ones queued by hand or asked for from the forge —
+until you press **resume**. Whatever is queued meanwhile waits. A pause isn't
+remembered across a restart.
+
 A rate limit can't tell whether you've been merging what the bot opens. For
 that, set an open-PR budget (1 to 20): while the bot has that many open PRs of
 its own on a repository, the tasks that would open another aren't drawn there.
@@ -144,17 +156,21 @@ already open, and so does `feature`, which only files issues. Merge or close a
 PR and the held-back tasks are drawn again. A custom task that only files
 issues can say so with a `<!-- delivers: issue -->` line under its heading.
 
-#### Run now
+#### Queueing a turn
 
-To take a specific turn rather than wait for the draw, pick a task and an
-enabled repository beside the Turns list and press **run now** (or
-`POST /api/run` with `{"task": "docs", "repo": "owner/name"}`). The request is
-the next turn the runner takes: after the running turn, if any, and once the
-rate limit has room, but regardless of the schedule's window. The task doesn't
-need to be ticked for the repository, and neither a remembered skip nor the
-open-PR budget holds it back, so this is also how to try a new custom task or have a skipped one look
-again. A gated task still needs work to act on: `rebase` with no conflicting
-PR, say, is dropped with a warning in the log instead of run.
+To take a specific turn rather than wait for the draw, open **tasks** (beside
+the settings button), press **queue** at the left of the repository's row, and
+pick one of the tasks that are on for it. The request shows in the Turns list
+as *queued* and is the next turn the runner takes: after the running turn, if
+any, and once the rate limit has room, but regardless of the schedule's window.
+Neither a remembered skip nor the open-PR budget holds it back, so this is also
+how to have a skipped task look again. A gated task still needs work to act on:
+`rebase` with no conflicting PR, say, is dropped with a warning in the log
+instead of run.
+
+`POST /api/run` with `{"task": "docs", "repo": "owner/name"}` queues a turn the
+same way, and there the task doesn't need to be on for the repository, which
+makes it the way to try a new custom task before turning it on.
 
 From the command line, `codemine --once --task docs --repo owner/name` runs
 exactly that turn and exits, which makes a change to a prompt or a skill easy
@@ -167,8 +183,8 @@ a task:
     @codemine docs — the "Getting started" section still says port 3000
     @codemine bump
 
-That queues the task on the comment's repository just like **run now**, and
-whatever follows the task's name (on that line and the lines after it) is passed
+That queues the task on the comment's repository just like the **queue**
+button, and whatever follows the task's name (on that line and the lines after it) is passed
 to the turn as what to look at, together with a link back to the comment. The
 bot reacts with 👀 and marks the notification read once it has queued the
 turn. Only comments from accounts with write access to the repository are
@@ -179,11 +195,12 @@ notification feed the runner polls once a minute.
 
 #### Forge support
 
-**codemine** works with Gitea, GitHub, or GitLab — one at a time. Pick the forge,
-add an access token, and tick the repositories **codemine** should sweep (none by
-default). Each repository has its own set of tasks, toggled by clicking the task
-labels in its row; the labels along the top turn a task on or off for every
-repository at once. A freshly ticked repository starts with every task on.
+**codemine** works with Gitea, GitHub, or GitLab — one at a time. Pick the forge
+and add an access token in the settings, then open **tasks** and tick the
+repositories **codemine** should sweep (none by default). Each repository has
+its own set of tasks, toggled by clicking the task labels in its row; the labels
+along the top turn a task on or off for every repository at once. A freshly
+ticked repository starts with every task on.
 
 #### Signed commits
 
@@ -202,18 +219,22 @@ You can view and manage the **codemine** instance via a simple web UI on
 port 8080. This is where you configure your forge settings, rate limits, select
 a model, choose which tasks run on which repositories, view agent logs, etc.
 
+The Turns list leads with what is waiting for a turn: the ones queued by hand
+or by a forge comment, and the repositories a forge notification landed on,
+whose turn is a `review` or a `respond` depending on what the notification
+turns out to need. Below them is the running turn, with an **×** to cancel it,
+and then the finished ones; click any of those for its log, and click it again
+to go back to the live one.
+
 #### What lands
 
 After a turn completes, **codemine** asks the forge which PRs and issues the
 bot opened on the repository since the turn started, and links them from the
 turn's row. Each one that is still open is checked again about once an hour
-until it is merged or closed, and the row colors the link to match. Under the
-Turns list a summary shows one line per task: its turns, the PRs it opened and
-how many were merged, closed unmerged, or are still open, the issues it opened
-(and how many were closed), and the tokens it spent per merged PR. The same
-figures are served at `GET /api/deliveries`. They live in `deliveries.json` in
-the workspace and survive restarts, unlike the turn list. Anything the bot's
-account opens on the repository during a turn counts as that turn's.
+until it is merged or closed, and the row colors the link to match. What became
+of each is kept in `deliveries.json` in the workspace and survives restarts,
+unlike the turn list. Anything the bot's account opens on the repository during
+a turn counts as that turn's.
 
 Each of those PRs and issues also gets a **turn receipt**: a comment the runner
 posts (not the agent) with the model, how long the turn ran, the tokens it

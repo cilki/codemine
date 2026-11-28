@@ -15,6 +15,9 @@
     --label: #8ea9c1;
   }
   * { margin: 0; padding: 0; box-sizing: border-box; }
+  /* Several hidden elements are flex or grid boxes, whose display would
+     otherwise outrank the attribute. */
+  [hidden] { display: none !important; }
   body {
     font-family: Arial, sans-serif;
     color: #e8eaed;
@@ -67,8 +70,7 @@
   .host-grid .stat-label { margin-bottom: 4px; }
   #host-name { text-transform: none; }
   .host-value { font-family: "Courier New", monospace; font-size: 0.95em; word-break: break-word; }
-  .log-buttons { display: flex; gap: 8px; }
-  .log-buttons select { font-size: 0.85em; max-width: 12em; }
+  .head-buttons { display: flex; gap: 8px; }
   .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; }
   .stat { background: rgb(24, 26, 27); border: 1px solid rgb(62, 68, 70); border-radius: 8px; padding: 12px 16px; }
   .stat-label { text-transform: uppercase; letter-spacing: 1px; font-size: 0.7em; color: var(--label); }
@@ -101,12 +103,23 @@
   .turn:hover { border-color: var(--accent); }
   .turn.selected { border-color: var(--accent); background: rgba(200, 113, 55, 0.08); }
   .turn-top { display: flex; justify-content: space-between; gap: 8px; }
+  .turn-end { display: flex; align-items: center; gap: 8px; }
+  /* A queued turn has no log to show, so it doesn't invite a click. */
+  .turn.queued { cursor: default; border-style: dashed; }
+  .turn.queued:hover { border-color: rgb(62, 68, 70); }
+  .turn-meta a { color: inherit; }
+  /* Cancels the running turn from its own row. */
+  .turn-cancel {
+    padding: 0 6px; font-size: 1em; line-height: 1.25;
+    background: transparent; color: #9aa0a6; border-color: rgb(62, 68, 70);
+  }
+  .turn-cancel:hover { background: rgba(231, 76, 60, 0.12); border-color: #e74c3c; color: #e74c3c; }
   .turn-meta { color: #9aa0a6; font-size: 0.85em; margin-top: 4px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .turn-meta .forge-icon { width: 1.1em; height: 1.1em; vertical-align: -0.2em; margin-right: 5px; }
   .outcome { font-weight: bold; }
   .outcome.running { color: #61afef; }
   .outcome.running::before { content: "●"; margin-right: 6px; animation: pulse 1.5s infinite; }
-  .outcome.paused { color: #e67e22; }
+  .outcome.queued { color: var(--label); }
   .outcome.completed { color: #2ecc71; }
   .outcome.skipped { color: #9aa0a6; }
   .outcome.failed { color: #e74c3c; }
@@ -116,11 +129,6 @@
   .delivery { color: #61afef; text-decoration: none; margin-left: 6px; }
   .delivery.merged { color: #a371f7; }
   .delivery.closed { color: #e74c3c; text-decoration: line-through; }
-  #delivery-summary { flex: none; margin-top: 8px; font-size: 0.8em; overflow-x: auto; }
-  #delivery-summary table { border-collapse: collapse; width: 100%; }
-  #delivery-summary th { color: #9aa0a6; font-weight: normal; text-align: right; padding: 2px 6px; }
-  #delivery-summary td { text-align: right; padding: 2px 6px; border-top: 1px solid rgb(62, 68, 70); }
-  #delivery-summary th:first-child, #delivery-summary td:first-child { text-align: left; }
   /* One hue per task type, handed out by `badge`, so a turn's kind reads
      before its text does. */
   .task {
@@ -130,9 +138,11 @@
     background: hsl(var(--task-hue) 65% var(--task-light, 70%) / 0.13);
     border: 1px solid hsl(var(--task-hue) 65% var(--task-light, 70%) / 0.4);
   }
+  /* A queued turn whose task isn't settled yet: no hue of its own. */
+  .task.any { color: #9aa0a6; background: rgba(154, 160, 166, 0.13); border: 1px solid rgba(154, 160, 166, 0.4); }
   /* The log heading is small caps; keep its badge legible there. */
-  .log-head .task { font-size: 0.95em; }
-  .log-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .panel-title .task { font-size: 0.95em; }
+  .panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
   #log {
     font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
     font-size: 12px; line-height: 1.45; color: #b8bcbf;
@@ -163,6 +173,28 @@
   }
   .field input:focus, .field select:focus { outline: none; border-color: var(--accent); }
   .general-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  /* The top of the settings in two named groups: the numbers that hold turns
+     back, then the switches for what the runner does around them. */
+  .group-title { text-transform: uppercase; letter-spacing: 1px; font-size: 0.7em; color: var(--label); margin: 14px 0 8px; }
+  .checks { display: flex; flex-wrap: wrap; gap: 8px 28px; }
+  #pause.active { border-color: #e67e22; color: #e67e22; }
+  #pause-note { font-size: 0.85em; color: #e67e22; }
+  /* Marks a heading whose tooltip explains it. */
+  .hint {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 16px; height: 16px; border-radius: 50%;
+    border: 1px solid #9aa0a6; color: #9aa0a6;
+    font-size: 0.7em; font-weight: normal; cursor: help;
+  }
+  /* The subscription's usage windows, one bar each. */
+  #proxy-usage { display: flex; flex-direction: column; gap: 6px; font-size: 0.85em; }
+  .usage { display: grid; grid-template-columns: 2em 1fr auto; align-items: center; gap: 10px; }
+  .usage-label { color: #9aa0a6; letter-spacing: 1px; }
+  .meter { height: 8px; border-radius: 4px; background: rgb(38, 42, 43); border: 1px solid rgb(62, 68, 70); overflow: hidden; }
+  .meter-fill { height: 100%; background: var(--accent); }
+  .meter-fill.warn { background: #f39c12; }
+  .meter-fill.err { background: #e74c3c; }
+  .usage-figure { font-family: "Courier New", monospace; }
   /* The window's two ends sit on one row under their own checkbox label. */
   .times { display: flex; align-items: center; gap: 8px; }
   .times input { flex: 1; min-width: 0; }
@@ -181,13 +213,13 @@
   .forge-head select:focus { outline: none; border-color: var(--accent); }
   .check { display: flex; align-items: center; gap: 6px; font-size: 0.85em; color: #9aa0a6; }
   .check input { accent-color: var(--accent); }
-  .repos-head { display: flex; align-items: center; justify-content: space-between; }
   /* The repository picker is a matrix: one row per repository, one column
      per task, each cell the task's badge as a toggle. The list can run to
      hundreds of rows and the sweep command to a dozen tasks, so the box
      scrolls both ways, with the task header and the repository names
-     pinned so a toggle deep in the matrix still reads against both. */
-  .repos { max-height: 320px; overflow: auto; border: 1px solid rgb(62, 68, 70); border-radius: 6px; }
+     pinned so a toggle deep in the matrix still reads against both. It has
+     a dialog to itself, and takes whatever height the dialog has left. */
+  .repos { flex: 0 1 auto; min-height: 0; overflow: auto; border: 1px solid rgb(62, 68, 70); border-radius: 6px; }
   .repos:empty, .repos > .muted { display: block; padding: 8px 10px; border: none; }
   .repos table { border-collapse: separate; border-spacing: 0; white-space: nowrap; }
   .repos th, .repos td { padding: 3px 6px; text-align: left; font-weight: normal; }
@@ -198,6 +230,19 @@
   }
   .repos thead th:first-child { z-index: 3; }
   .repos .check { color: #e8eaed; font-size: 0.9em; }
+  .repo-cell { display: flex; align-items: center; gap: 10px; }
+  /* Queues a turn on the row's repository: a select, since its menu is the
+     one kind the scrolling box can't clip, dressed as a small button. */
+  .repos select.queue {
+    background: rgb(62, 68, 70); color: #e8eaed;
+    border: 1px solid transparent; border-radius: 6px;
+    padding: 2px 4px; font-size: 0.8em; font-family: inherit; cursor: pointer;
+    /* Its own width would follow the longest task it offers, and leave the
+       repository names in a ragged column. */
+    width: 5.5em;
+  }
+  .repos select.queue:hover, .repos select.queue:focus { outline: none; border-color: var(--accent); }
+  .repos select.queue:disabled { opacity: 0.4; cursor: default; border-color: transparent; }
   .repos tr.off .check { color: #9aa0a6; text-decoration: line-through; }
   /* A task toggle is the badge itself, as a button; off is dimmed, and a
      header toggle that is on for some rows but not all is half-dimmed. */
@@ -224,19 +269,27 @@
      collapsed panel has to advertise that there is something to fix. */
   .field input.invalid, .field select.invalid { border-color: #e74c3c; }
   .repos.invalid { border-color: #e74c3c; }
-  /* The settings live in a modal so they never overlap the main content.
-     Dialogs don't inherit the body's color (the UA default is black), so
-     the light text is restated here. */
+  /* The settings and the task matrix each live in a modal so they never
+     overlap the main content, as wide as the page's own column. Dialogs
+     don't inherit the body's color (the UA default is black), so the light
+     text is restated here. */
   dialog { color: #e8eaed; }
   dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
-  #settings {
-    width: min(920px, calc(100vw - 32px));
+  dialog.panel {
+    width: min(1100px, calc(100vw - 32px));
     max-height: 85vh; overflow-y: auto;
     margin: auto;
   }
+  /* The matrix scrolls inside its own box, under the pinned task header,
+     rather than the dialog scrolling the header away. */
+  #tasks[open] { display: flex; flex-direction: column; gap: 10px; overflow: hidden; }
+  #tasks .panel-title { margin-bottom: 0; }
+  .tasks-foot { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 0.85em; min-height: 1.2em; }
+  .tasks-foot span:empty { display: none; }
+  .tasks-foot .save-status { margin-left: auto; }
   .fabs { position: fixed; right: 16px; bottom: 16px; display: flex; gap: 8px; }
   .fabs > * { box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5); }
-  #settings-open.has-problems { border-color: #e74c3c; color: #e74c3c; }
+  .fabs .has-problems { border-color: #e74c3c; color: #e74c3c; }
   /* The repo link, dressed as a button. */
   #github-link {
     display: flex; align-items: center; padding: 8px 10px;
@@ -246,9 +299,9 @@
   #github-link:hover { background: rgba(200, 113, 55, 0.15); border-color: var(--accent); color: var(--accent); }
   #github-link svg { width: 18px; height: 18px; }
   #settings-status { font-size: 0.85em; margin-top: 16px; min-height: 1.2em; }
-  #settings-status.saving { color: #9aa0a6; }
-  #settings-status.ok { color: #2ecc71; }
-  #settings-status.err { color: #e74c3c; }
+  .save-status.saving { color: #9aa0a6; }
+  .save-status.ok { color: #2ecc71; }
+  .save-status.err { color: #e74c3c; }
   #proxy-card { margin: 16px 0; }
   #proxy-card.invalid { outline: 1px solid #e74c3c; outline-offset: 4px; }
   #signing-card { margin: 16px 0; }
@@ -300,23 +353,11 @@
 
   <div class="columns">
     <div class="panel">
-      <div class="panel-title log-head"><span>Turns</span>
-        <span class="log-buttons" title="Run this task on this repository as the next turn, even if the task isn't ticked for it or has skipped there before. Waits for the running turn and the rate limit, not the schedule.">
-          <select id="run-task" aria-label="task to run"></select>
-          <select id="run-repo" aria-label="repository to run it on"></select>
-          <button type="button" class="small" id="run-now" disabled>run now</button>
-        </span></div>
-      <div class="muted run-note"><span id="run-queued"></span> <span id="run-error"></span></div>
+      <div class="panel-title">Turns</div>
       <div id="turns"><span class="muted">No turns yet.</span></div>
-      <div id="delivery-summary" hidden></div>
     </div>
     <div class="panel">
-      <div class="panel-title log-head"><span id="log-title">Log</span>
-        <span class="log-buttons">
-          <button type="button" class="small" id="pause" hidden></button>
-          <button type="button" class="small" id="cancel" hidden>cancel turn</button>
-          <button type="button" class="small" id="log-live" hidden>back to live</button>
-        </span></div>
+      <div class="panel-title" id="log-title">Log</div>
       <pre id="log" class="muted"></pre>
     </div>
   </div>
@@ -324,11 +365,17 @@
   <div class="fabs">
     <a id="github-link" href="https://github.com/cilki/codemine" target="_blank" rel="noopener"
        title="codemine on GitHub"><svg viewBox="0 0 24 24" fill="currentColor"><path/></svg></a>
+    <button type="button" id="tasks-open">▦ tasks</button>
     <button type="button" id="settings-open">⚙ settings</button>
   </div>
   <dialog class="panel" id="settings">
-    <div class="panel-title log-head"><span>Settings</span>
-      <button type="button" class="small" id="settings-close">close</button></div>
+    <div class="panel-title panel-head"><span>Settings</span>
+      <span class="head-buttons">
+        <button type="button" class="small" id="pause" title="Let the running turn finish, then start no new turns — drawn, queued here, or asked for from the forge — until resumed. What is queued meanwhile waits. Not remembered across a restart.">pause</button>
+        <button type="button" class="small" id="settings-close">close</button>
+      </span></div>
+    <div id="pause-note" hidden></div>
+    <div class="group-title">Limits</div>
     <div class="general-grid">
       <div class="field" title="Skipped, failed, timed-out and cancelled turns don't count. Once the limit is reached, the next turn waits until the oldest completed task in the window is that many hours old.">
         <label for="s-rate-tasks">At most N completed tasks per W hours</label>
@@ -353,7 +400,10 @@
           <input id="s-schedule-end" type="time" aria-label="window closes">
         </div>
       </div>
-      <div class="field" title="A comment that opens a line with @bot followed by a task's name (@bot docs — what to look at) queues that task on the comment's repository, like run now. Only comments from accounts with write access to the repository are taken, so anyone who can push can spend turns.">
+    </div>
+    <div class="group-title">Behavior</div>
+    <div class="checks">
+      <div class="field" title="A comment that opens a line with @bot followed by a task's name (@bot docs — what to look at) queues that task on the comment's repository, like the queue button in the tasks dialog. Only comments from accounts with write access to the repository are taken, so anyone who can push can spend turns.">
         <label class="check" for="s-forge-commands"><input type="checkbox" id="s-forge-commands">
           Accept commands from the forge</label>
       </div>
@@ -361,10 +411,14 @@
         <label class="check" for="s-post-receipts"><input type="checkbox" id="s-post-receipts">
           Post turn receipts on what turns open</label>
       </div>
+      <div class="field" title="Turns sign every commit with an SSH key kept in the workspace. Register its public half on the forge account as a signing key first: until then GitHub shows the commits as Unverified. The key appears below once this is ticked.">
+        <label class="check" for="s-sign-commits"><input type="checkbox" id="s-sign-commits">
+          Sign commits</label>
+      </div>
     </div>
     <div class="forge" id="proxy-card">
-      <div class="forge-head">
-        <span class="name">CLIProxyAPI</span>
+      <div class="forge-head" title="Turns reach the model through CLIProxyAPI, which holds the Claude subscription login and keeps its token refreshed, so codemine and opencode never handle the credentials.">
+        <span class="name">CLIProxyAPI <span class="hint" aria-hidden="true">?</span></span>
       </div>
       <div class="field"><label for="s-model">Model</label>
         <select id="s-model"></select>
@@ -379,6 +433,7 @@
         <div class="field"><label for="proxy-management-key">Management key</label>
           <input id="proxy-management-key" type="password" autocomplete="off"></div>
       </div>
+      <div id="proxy-usage" hidden></div>
       <div class="muted" id="proxy-note"></div>
     </div>
     <div class="forge" id="forge-card">
@@ -391,21 +446,11 @@
       <div class="field"><label for="f-url">URL
           <span class="health" id="f-health" role="img" aria-label="forge checking" title="checking…"></span></label>
         <input id="f-url"></div>
-      <div class="field">
-        <div class="repos-head"><label>Repositories</label>
-          <button type="button" class="small" id="repos-refresh">refresh</button></div>
-        <input id="repos-filter" type="search" placeholder="search repositories" hidden>
-        <div class="repos" id="repos"><span class="muted">Not loaded.</span></div>
-        <span class="muted" id="repos-note"></span>
-      </div>
     </div>
-    <div class="forge" id="signing-card">
+    <div class="forge" id="signing-card" hidden>
       <div class="forge-head">
-        <label class="check name" for="s-sign-commits"><input type="checkbox" id="s-sign-commits">
-          Sign commits</label>
+        <span class="name">Commit signing key</span>
       </div>
-      <div class="muted">Turns sign every commit with an SSH key kept in the workspace. Register its public half
-        on the forge account as a signing key first: until then GitHub shows the commits as Unverified.</div>
       <div id="signing-key" hidden>
         <div class="field"><label for="signing-public">Public key
             <button type="button" class="small" id="signing-copy">copy</button></label>
@@ -418,7 +463,25 @@
       </div>
       <div class="err-text" id="signing-error" hidden></div>
     </div>
-    <div id="settings-status"></div>
+    <div class="save-status" id="settings-status"></div>
+  </dialog>
+  <!-- Which tasks run on which repositories, and where a turn is queued by
+       hand. Apart from the settings because it is the part of them that is
+       opened day to day, and wants the whole dialog's width. -->
+  <dialog class="panel" id="tasks">
+    <div class="panel-title panel-head"><span>Repositories and tasks</span>
+      <span class="head-buttons">
+        <button type="button" class="small" id="repos-refresh">refresh</button>
+        <button type="button" class="small" id="tasks-close">close</button>
+      </span></div>
+    <div class="field" id="repos-search" hidden>
+      <input id="repos-filter" type="search" placeholder="search repositories" aria-label="search repositories"></div>
+    <div class="repos" id="repos"><span class="muted">Not loaded.</span></div>
+    <div class="tasks-foot">
+      <span class="muted" id="repos-note"></span>
+      <span class="muted" id="queue-note"></span>
+      <span class="save-status" id="tasks-status"></span>
+    </div>
   </dialog>
 </div>
 
@@ -433,10 +496,10 @@
   // container the rows go in.
   let turnHistory = [];
   // What turns delivered: `states` maps forge:repo:kind:number to open,
-  // merged or closed, and `summary` has one line per task.
-  let deliveryView = { states: {}, summary: [] };
-  // The turn (by its id) a cancel was sent for, so the button stays
-  // dead until that turn is gone and can't fire twice or hit its successor.
+  // merged or closed.
+  let deliveryView = { states: {} };
+  // The turn (by its id) a cancel was sent for, so its button stays dead
+  // until that turn is gone and can't fire twice or hit its successor.
   let canceling = null;
 
   const tokenTotal = t => t.input + t.output + t.reasoning + t.cache_read + t.cache_write;
@@ -500,8 +563,10 @@
 
   // Outline every field the runner is waiting on, and clear the ones that
   // were fixed. Values are never touched, so this is safe to run on the
-  // status poll while the form is being edited. Problems nothing in the form
-  // can fix become the settings summary's tooltip.
+  // status poll while the form is being edited. Each dialog's button goes red
+  // for the problems its dialog fixes, with them as its tooltip: the
+  // repository picker's on the tasks button, every other one — those nothing
+  // in a form can fix included — on the settings button.
   function markProblems(problems) {
     for (const marked of document.querySelectorAll(".invalid")) {
       marked.classList.remove("invalid");
@@ -516,8 +581,12 @@
         }
       }
     }
-    $("settings-open").classList.toggle("has-problems", problems.length > 0);
-    $("settings-open").title = problems.map(p => p.message).join(" · ");
+    const picker = problem => problem.field === "repos";
+    for (const [button, own] of [["tasks-open", picker], ["settings-open", p => !picker(p)]]) {
+      const mine = problems.filter(own);
+      $(button).classList.toggle("has-problems", mine.length > 0);
+      $(button).title = mine.map(p => p.message).join(" · ");
+    }
   }
 
   // The running turn's elapsed time advances on its own between events, so
@@ -527,7 +596,7 @@
     starting: "starting", running: "running", sleeping: "sleeping",
     idle: "idle", usage_limit: "usage limit", rate_limited: "rate limit",
     off_hours: "off hours", unconfigured: "unconfigured",
-    incomplete_install: "incomplete install",
+    incomplete_install: "incomplete install", paused: "paused",
   };
 
   // The states whose name doesn't say the whole of it, as the runner tile's
@@ -541,6 +610,7 @@
     rate_limited: "the rate limit's window is full; waiting for its oldest completed task to age out",
     usage_limit: "the model's usage window is exhausted",
     unconfigured: "something in the settings has to be fixed first",
+    paused: "paused in the settings; no turn starts until it is resumed there",
   };
 
   // What the runner is doing, and for how much longer: the state names the
@@ -548,22 +618,28 @@
   // down between server events.
   function renderRunnerState() {
     const a = state.activity;
-    // A pause holds the running turn's tree, so it outranks "running".
+    // A pause leaves the running turn to finish and holds everything after
+    // it, so it outranks whatever wait the runner was in when it was clicked
+    // (the runner takes a moment to say so itself) but not a running turn,
+    // nor a blocker, which resuming alone wouldn't clear.
+    const holds = !["running", "unconfigured", "incomplete_install"].includes(a.state);
+    const shown = state.paused && holds ? "paused" : a.state;
     const value = $("stat-state");
-    $("stat-state-label").textContent = a.paused ? "paused" : STATES[a.state] || a.state;
-    value.className = "stat-value " + (a.paused ? "paused" : a.state);
+    $("stat-state-label").textContent = STATES[shown] || shown;
+    value.className = "stat-value " + shown;
     // An incomplete install's note is what went wrong asking opencode, since
     // that is the one thing the person fixing the host needs to know.
-    value.title = a.paused ? ""
-      : a.state === "incomplete_install"
-        ? "opencode --version failed, so turns can't start: " + a.reason
-        : STATE_NOTES[a.state] || "";
+    value.title = shown === "incomplete_install"
+      ? "opencode --version failed, so turns can't start: " + a.reason
+      : state.paused && shown === "running"
+        ? "paused in the settings: no turn starts after this one"
+        : STATE_NOTES[shown] || "";
     // A rate limit counts down to the next turn, so its wait reads as
     // negative time: "-5m" means five minutes until the runner goes again.
-    value.textContent = a.state === "running"
+    value.textContent = shown === "running"
       ? fmtCoarse(serverNow() - a.started)
-      : a.until
-        ? (a.state === "rate_limited" ? "-" : "") + fmtCoarse(a.until - serverNow())
+      : shown !== "paused" && a.until
+        ? (shown === "rate_limited" ? "-" : "") + fmtCoarse(a.until - serverNow())
         : "–";
   }
 
@@ -620,20 +696,14 @@
     // The proxy card's notes read the gate and the running turn off the
     // status, so a status change repaints it too.
     if (proxyHealth) renderProxy(proxyHealth);
-    // The pause and cancel buttons live with the log because they act on the
-    // running turn's process tree; without a turn there is nothing to signal.
-    $("pause").hidden = a.state !== "running";
-    $("pause").textContent = a.paused ? "resume" : "pause";
-    $("cancel").hidden = a.state !== "running";
-    $("cancel").disabled = a.state === "running" && a.id === canceling;
-    // Run-now requests wait for the running turn and the rate limit; say
-    // which, so a queued request doesn't look ignored.
-    const queued = state.requested || [];
-    $("run-queued").textContent = queued.length
-      ? "queued: " + queued.map(r => r.task + " on " + r.repo).join(", ")
-        + (a.state === "rate_limited" ? ", waiting on the rate limit"
-          : a.state === "running" ? ", after this turn" : "")
-      : "";
+    // The pause is the runner's, not a turn's, so its button is always there
+    // and says which way it would go; the note spells out what a pause holds.
+    $("pause").textContent = state.paused ? "resume" : "pause";
+    $("pause").classList.toggle("active", !!state.paused);
+    $("pause-note").hidden = !state.paused;
+    $("pause-note").textContent = a.state === "running"
+      ? "Paused — the running turn will finish, and no turn starts after it."
+      : "Paused — no turn starts until resumed.";
     renderClock();
 
     $("stat-completed").textContent = state.totals.completed;
@@ -668,10 +738,10 @@
       if (opened.length) row.querySelector(".turn-meta").firstChild.append(...opened);
       return row;
     });
-    // The in-flight turn leads the list; its log is the live tail, so
-    // clicking it goes there. The elapsed time ticks from renderClock.
+    // The in-flight turn leads the finished ones; its log is the live tail,
+    // so clicking it goes there. The elapsed time ticks from renderClock.
     if (a.state === "running") {
-      const row = turnRow(a.task, a.repo, a.forge, a.paused ? "paused" : "running",
+      const row = turnRow(a.task, a.repo, a.forge, "running",
         new Date(a.started * 1000).toLocaleString(), "");
       // The live log is this turn's log, so the row reads as selected while
       // nothing older is being viewed.
@@ -679,9 +749,60 @@
       row.querySelector(".turn-meta").lastChild.id = "running-elapsed";
       if (running) row.title = tokenBreakdown(running);
       row.onclick = viewLive;
+      row.querySelector(".turn-end").append(cancelButton(a.id));
       rows.unshift(row);
     }
+    // What is waiting for a turn sits above it all, the next to run nearest
+    // the running one: the list reads newest first, and these are newer
+    // still. Pairs asked for by name are taken ahead of forge notifications.
+    const waiting = [...(state.requested || []), ...(state.notified || [])];
+    rows.unshift(...waiting.map(queuedRow).reverse());
     if (rows.length) $("turns").replaceChildren(...rows);
+    else $("turns").replaceChildren(Object.assign(document.createElement("span"),
+      { className: "muted", textContent: "No turns yet." }));
+  }
+
+  // A turn that is waiting for the runner: one asked for by name — from the
+  // tasks dialog, or by a forge comment, which then says who asked and links
+  // to where — or a repository a forge notification landed on, whose task is
+  // only settled when its turn starts.
+  function queuedRow(entry) {
+    let origin = "forge notification";
+    if (entry.task) origin = "requested";
+    if (entry.focus) {
+      origin = "asked by @" + entry.focus.author;
+      if (/^https?:\/\//.test(entry.focus.url)) {
+        origin = Object.assign(document.createElement("a"), {
+          href: entry.focus.url, target: "_blank", rel: "noopener", textContent: origin,
+        });
+      }
+    }
+    const row = turnRow(entry.task, entry.repo, entry.forge, "queued", origin, "");
+    row.className = "turn queued";
+    row.title = entry.focus?.text
+      || (entry.task ? "" : "review or respond, whichever the notification turns out to need");
+    return row;
+  }
+
+  // The running turn's cancel, on its own row. The turn's end comes back
+  // over the event stream; the button only asks. It goes dead for this turn
+  // on the click, and a failed request revives it.
+  function cancelButton(id) {
+    const button = Object.assign(document.createElement("button"), {
+      type: "button", className: "turn-cancel", textContent: "×",
+      title: "cancel this turn", disabled: id === canceling,
+    });
+    button.setAttribute("aria-label", "cancel this turn");
+    button.onclick = event => {
+      // The row's own click would switch the log to the live tail.
+      event.stopPropagation();
+      canceling = id;
+      render();
+      fetch("/api/cancel", { method: "POST" }).then(response => {
+        if (!response.ok) throw response;
+      }).catch(() => { canceling = null; render(); });
+    };
+    return button;
   }
 
   // A link to a PR or issue a turn opened, colored by what became of it.
@@ -699,38 +820,6 @@
     });
     link.onclick = event => event.stopPropagation();
     return link;
-  }
-
-  // One line per task: how many turns it took, what they opened, what
-  // became of it, and what it spent per PR that was merged.
-  function renderDeliveries() {
-    const box = $("delivery-summary");
-    const lines = deliveryView.summary.filter(line => line.turns || line.prs || line.issues);
-    box.hidden = !lines.length;
-    if (!lines.length) return;
-    const cell = (tag, text, title) => Object.assign(document.createElement(tag),
-      { textContent: text, ...(title ? { title } : {}) });
-    const head = document.createElement("tr");
-    head.append(...[
-      ["task"], ["turns"], ["PRs", "PRs the task's turns opened"], ["merged"],
-      ["closed", "closed without being merged"], ["open"],
-      ["issues", "issues opened (closed)"],
-      ["tokens / merged", "everything the task spent, per PR of its that was merged"],
-    ].map(([text, title]) => cell("th", text, title)));
-    const rows = lines.map(line => {
-      const row = document.createElement("tr");
-      const task = document.createElement("td");
-      task.append(badge(line.task));
-      row.append(task,
-        cell("td", line.turns), cell("td", line.prs), cell("td", line.merged),
-        cell("td", line.closed), cell("td", line.open),
-        cell("td", line.issues + (line.issues_closed ? " (" + line.issues_closed + ")" : "")),
-        cell("td", line.tokens_per_merged == null ? "–" : fmtTokens(line.tokens_per_merged)));
-      return row;
-    });
-    const table = document.createElement("table");
-    table.append(head, ...rows);
-    box.replaceChildren(table);
   }
 
   // A hue per task type, spaced around the wheel so the tasks the sweep
@@ -773,17 +862,24 @@
     return svg;
   }
 
+  // One row of the turns list. `when` is text or a node; a row with no task
+  // is a queued notification, which gets a pill of no hue in its place.
   function turnRow(task, repo, forge, outcome, when, cost) {
     const row = document.createElement("div");
     row.className = "turn";
     const top = document.createElement("div");
     top.className = "turn-top";
     const title = document.createElement("span");
-    title.append(badge(task), " on " + repo);
-    top.append(
-      title,
-      Object.assign(document.createElement("span"),
-        { className: "outcome " + outcome, textContent: outcome }));
+    title.append(
+      task ? badge(task) : Object.assign(document.createElement("span"),
+        { className: "task any", textContent: "activity" }),
+      " on " + repo);
+    // The outcome's side of the row, where the running turn's cancel joins it.
+    const end = document.createElement("span");
+    end.className = "turn-end";
+    end.append(Object.assign(document.createElement("span"),
+      { className: "outcome " + outcome, textContent: outcome }));
+    top.append(title, end);
     const meta = document.createElement("div");
     meta.className = "turn-meta";
     const stamp = document.createElement("span");
@@ -907,7 +1003,6 @@
   async function viewTurn(turn) {
     viewing = turn.id;
     $("log-title").replaceChildren("Log — ", badge(turn.task), " on " + turn.repo);
-    $("log-live").hidden = false;
     render();
     let text;
     try {
@@ -926,7 +1021,6 @@
   function viewLive() {
     viewing = null;
     $("log-title").textContent = "Log";
-    $("log-live").hidden = true;
     render();
     setLog(liveLog);
     $("log").scrollTop = $("log").scrollHeight;
@@ -983,7 +1077,6 @@
     // Sent when a turn ends or a recheck finds a PR merged or closed.
     events.addEventListener("deliveries", event => {
       deliveryView = JSON.parse(event.data);
-      renderDeliveries();
       if (state) render();
     });
     events.addEventListener("log", event => setLog(JSON.parse(event.data)));
@@ -1015,7 +1108,8 @@
     gitlab: "https://gitlab.com (default)",
   };
   // The repositories the picker has touched, by name: whether each is in
-  // the sweep and the Set of tasks on it. Edited by the matrix. Repos start
+  // the sweep and the Set of tasks on it. Edited by the matrix, which has the
+  // tasks dialog to itself but is saved with the rest of the settings. Repos start
   // out unchecked, so a fresh login sweeps nothing until repositories are
   // picked by hand.
   const repos = new Map();
@@ -1123,13 +1217,15 @@
   }
 
   // Hide the rows the search box's text doesn't match. Unchecking a hidden
-  // row is impossible, so a filtered save can't silently drop repos.
+  // row is impossible, so a filtered save can't silently drop repos. Matched
+  // on the repository's name alone: the row's own text has every task it
+  // could queue in it.
   function applyRepoFilter() {
     const needle = $("repos-filter").value.trim().toLowerCase();
     const body = $("repos").querySelector("tbody");
     if (!body) return;
     for (const row of body.rows)
-      row.hidden = !row.cells[0].textContent.toLowerCase().includes(needle);
+      row.hidden = !row.dataset.repo.toLowerCase().includes(needle);
   }
 
   // The picker's state for one repository, made on first touch. It starts
@@ -1140,38 +1236,76 @@
     return repos.get(name);
   }
 
-  // The matrix: a header row of task toggles that act on every listed
-  // repository at once, then a row per repository with its own checkbox and
-  // its own toggles. Rebuilt whole on every toggle — it is a few hundred
-  // cells at most, and repainting is simpler than keeping each header's
-  // partial state in step by hand.
-  // The run-now pickers: every task the runner defines, and every enabled
-  // repository. Refilled with the settings, keeping what was picked.
-  function renderRunNow() {
-    const fill = (select, values) => {
-      const keep = select.value;
-      select.replaceChildren(...values.map(value => new Option(value, value)));
-      if (values.includes(keep)) select.value = keep;
-    };
-    fill($("run-task"), options.tasks.map(task => task.slug));
-    fill($("run-repo"), [...repos].filter(([, repo]) => repo.enabled).map(([name]) => name).sort());
-    $("run-now").disabled = !$("run-task").value || !$("run-repo").value;
+  // Ask for one turn by name. The queued request comes back over the event
+  // stream as a row in the turns list; the dialog's footer says it was taken,
+  // or why it wasn't.
+  async function queueTurn(task, repo) {
+    const note = $("queue-note");
+    note.className = "muted";
+    note.textContent = "";
+    try {
+      const response = await fetch("/api/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task, repo }),
+      });
+      if (!response.ok) {
+        const refusal = await response.json().catch(() => ({}));
+        throw new Error(refusal.error || "the runner answered " + response.status);
+      }
+      note.textContent = "queued " + task + " on " + repo;
+    } catch (err) {
+      note.className = "err-text";
+      note.textContent = "could not queue " + task + " on " + repo + ": " + (err.message || err);
+    }
   }
 
+  // The row's queue button: a select that reads as one and offers the tasks
+  // that are on for the repository, in the order the matrix lists them.
+  // Picking one queues it as the next turn and puts the label back. There is
+  // nothing to offer on a repository that isn't in the sweep — the runner
+  // would refuse it — or one with every task off.
+  function queueSelect(name, repo) {
+    const offered = repo?.enabled
+      ? options.tasks.map(task => task.slug).filter(slug => repo.tasks.has(slug)) : [];
+    const select = document.createElement("select");
+    select.className = "queue";
+    select.setAttribute("aria-label", "queue a turn on " + name);
+    const label = new Option("queue", "", true, true);
+    label.hidden = label.disabled = true;
+    select.append(label, ...offered.map(slug => new Option(slug, slug)));
+    select.disabled = !offered.length;
+    select.title = offered.length
+      ? "Queue one of this repository's tasks as the next turn. It waits for the running turn and the rate limit, not the schedule, and runs even where the task has skipped before."
+      : repo?.enabled ? "no task is on for this repository"
+        : "tick the repository to queue a turn on it";
+    select.onchange = () => {
+      const task = select.value;
+      select.value = "";
+      if (task) queueTurn(task, name);
+    };
+    return select;
+  }
+
+  // The matrix: a header row of task toggles that act on every listed
+  // repository at once, then a row per repository with its queue button, its
+  // own checkbox and its own toggles. Rebuilt whole on every toggle — it is
+  // a few hundred cells at most, and repainting is simpler than keeping each
+  // header's partial state in step by hand.
   function renderRepos(names) {
-    renderRunNow();
     const box = $("repos");
     if (!names.length) {
       box.replaceChildren(Object.assign(document.createElement("span"), {
         className: "muted",
         textContent: loadedRepos ? "No repositories." : "Not loaded.",
       }));
-      $("repos-filter").hidden = true;
+      $("repos-search").hidden = true;
       return;
     }
     const columns = taskColumns();
-    // A toggle is a setting, so it saves at once like a checkbox would; it
-    // isn't an input, so the dialog's autosave listeners don't see it.
+    // A toggle is a setting, so it saves at once like a checkbox in the
+    // settings dialog would; this dialog has no autosave listeners of its
+    // own, so each control here says so itself.
     const toggled = () => { renderRepos(names); scheduleSave(0); };
 
     const table = document.createElement("table");
@@ -1198,6 +1332,7 @@
       const repo = repos.get(name);
       const row = body.insertRow();
       row.className = repo?.enabled ? "" : "off";
+      row.dataset.repo = name;
       const label = document.createElement("label");
       label.className = "check";
       const check = document.createElement("input");
@@ -1211,10 +1346,13 @@
         const state = repoState(name);
         state.enabled = check.checked;
         if (fresh) state.tasks = new Set(options.tasks.map(t => t.slug));
-        renderRepos(names);
+        toggled();
       };
       label.append(check, name);
-      row.insertCell().append(label);
+      const cell = document.createElement("div");
+      cell.className = "repo-cell";
+      cell.append(queueSelect(name, repo), label);
+      row.insertCell().append(cell);
       // The instructions tooltip lives on the column header only; repeating
       // it on every cell would just get in the way of the pointer.
       for (const [slug] of columns) {
@@ -1227,10 +1365,10 @@
       }
     }
     box.replaceChildren(table);
-    // The search box only appears once the list outgrows its scrollbox.
-    const filter = $("repos-filter");
-    filter.hidden = names.length <= 10;
-    if (filter.hidden) filter.value = "";
+    // The search box only appears once the list is long enough to want one.
+    const search = $("repos-search");
+    search.hidden = names.length <= 10;
+    if (search.hidden) $("repos-filter").value = "";
     applyRepoFilter();
   }
 
@@ -1311,10 +1449,12 @@
     autoLoadRepos(s);
   }
 
-  // The key appears once signing is on: the server makes it on first ask,
-  // so the public half is there to register before the first signed commit.
+  // The key's card appears once signing is on: the server makes the key on
+  // first ask, so the public half is there to register before the first
+  // signed commit. The checkbox itself sits with the other switches.
   function renderSigning(s) {
     $("s-sign-commits").checked = s.sign_commits;
+    $("signing-card").hidden = !s.sign_commits;
     const key = s.signing_key;
     $("signing-key").hidden = !key?.public;
     $("signing-public").value = key?.public ?? "";
@@ -1332,7 +1472,6 @@
       // offers are handed theirs on sight, after the pool's.
       taskHues.clear();
       for (const task of options.tasks) taskHues.set(task.slug, taskHues.size);
-      renderRunNow();
       if (state) render();
     }
     const settings = await fetch("/api/settings");
@@ -1392,6 +1531,15 @@
   // under the cursor.
   let timer = null, saving = false, again = false;
 
+  // How the save went, on both dialogs: the task matrix is saved with the
+  // settings, and whichever is open is where the edit was made.
+  function saveStatus(outcome, text) {
+    for (const id of ["settings-status", "tasks-status"]) {
+      $(id).className = "save-status " + outcome;
+      $(id).textContent = text;
+    }
+  }
+
   function scheduleSave(delay) {
     clearTimeout(timer);
     timer = setTimeout(save, delay);
@@ -1404,9 +1552,7 @@
       return;
     }
     saving = true;
-    const status = $("settings-status");
-    status.className = "saving";
-    status.textContent = "saving…";
+    saveStatus("saving", "saving…");
     try {
       const res = await fetch("/api/settings", {
         method: "PUT",
@@ -1422,15 +1568,13 @@
         token.placeholder = returned.forge.token_set
           ? "token set — leave blank to keep" : "no token";
       }
-      status.className = "ok";
-      status.textContent = "saved — applies from the next turn";
+      saveStatus("ok", "saved — applies from the next turn");
       // A save can make the forge newly listable (token stored, URL set).
       autoLoadRepos(returned);
       // Turning signing on is what makes the key; show it at once.
       renderSigning(returned);
     } catch (err) {
-      status.className = "err";
-      status.textContent = String(err.message || err);
+      saveStatus("err", String(err.message || err));
     } finally {
       saving = false;
       if (again) {
@@ -1485,6 +1629,59 @@
     dot.setAttribute("aria-label", "proxy " + text);
     $("proxy-note").textContent = h && state?.oauth_gated_until
       ? "turns held until " + new Date(state.oauth_gated_until * 1000).toLocaleString() : "";
+    renderUsage(h);
+  }
+
+  // The subscription's 5-hour and 7-day usage windows, as bars. They are
+  // read through the management API, so they show only with its key set and
+  // an account logged in; a reading that failed says so rather than leaving
+  // the bars out without a word.
+  function renderUsage(h) {
+    const box = $("proxy-usage");
+    const managed = !!(h && h.proxy_up && h.managed && h.connected);
+    box.hidden = !managed;
+    if (!managed) return;
+    const windows = [["5h", h.usage?.five_hour], ["7d", h.usage?.seven_day]]
+      .filter(([, usage]) => usage);
+    if (!windows.length) {
+      box.replaceChildren(Object.assign(document.createElement("span"),
+        { className: "muted", textContent: "usage limits unavailable" }));
+      return;
+    }
+    box.replaceChildren(...windows.map(([label, usage]) => usageBar(label, usage)));
+  }
+
+  function usageBar(label, usage) {
+    const used = Math.max(0, Math.min(100, usage.utilization));
+    const resets = usage.resets_at ? new Date(usage.resets_at) : null;
+    const row = document.createElement("div");
+    row.className = "usage";
+    const meter = document.createElement("div");
+    meter.className = "meter";
+    meter.setAttribute("role", "progressbar");
+    meter.setAttribute("aria-label", label + " usage limit");
+    meter.setAttribute("aria-valuemin", 0);
+    meter.setAttribute("aria-valuemax", 100);
+    meter.setAttribute("aria-valuenow", Math.round(used));
+    const fill = document.createElement("div");
+    fill.className = "meter-fill" + (used >= 90 ? " err" : used >= 70 ? " warn" : "");
+    fill.style.width = used + "%";
+    meter.append(fill);
+    row.append(
+      Object.assign(document.createElement("span"),
+        { className: "usage-label", textContent: label }),
+      meter,
+      Object.assign(document.createElement("span"), {
+        className: "usage-figure",
+        textContent: Math.round(used) + "%" + (resets && !isNaN(resets)
+          ? " · resets " + resets.toLocaleString([],
+            { weekday: "short", hour: "2-digit", minute: "2-digit" })
+          : ""),
+      }));
+    row.title = Math.round(used) + "% of the " + (label === "5h" ? "5-hour" : "7-day")
+      + " usage limit used" + (resets && !isNaN(resets)
+        ? "; resets " + resets.toLocaleString() : "");
+    return row;
   }
 
   // The forge's reachability, as the dot beside its URL: the server asks the
@@ -1510,20 +1707,17 @@
     dot.setAttribute("aria-label", "forge " + text);
   }
 
-  // The search box narrows the list client-side; it is not a setting, so
-  // its typing must not bubble up to the dialog's autosave listeners.
-  for (const type of ["input", "change"])
-    $("repos-filter").addEventListener(type, event => event.stopPropagation());
+  // The search box narrows the list client-side.
   $("repos-filter").addEventListener("input", applyRepoFilter);
   // The auto-load only runs once per forge, so a listing fetched when the
   // page opened goes stale; the button re-fetches it on demand.
   $("repos-refresh").onclick = loadRepos;
   $("signing-copy").onclick = () =>
     navigator.clipboard?.writeText($("signing-public").value);
-  // Delegated, so the repo checkboxes built later are covered too. Typing
-  // debounces; committed choices save at once. Secret fields (the forge
-  // token, proxy keys) are left to `change` alone, so a partial secret is
-  // never stored.
+  // Delegated to the settings dialog. Typing debounces; committed choices
+  // save at once. Secret fields (the forge token, proxy keys) are left to
+  // `change` alone, so a partial secret is never stored. The tasks dialog's
+  // controls save themselves.
   $("settings").addEventListener("input", event => {
     if (event.target.type !== "password") scheduleSave(600);
   });
@@ -1534,55 +1728,27 @@
   });
   // The octocat is already inlined for the forge card; reuse it.
   $("github-link").querySelector("path").setAttribute("d", FORGE_ICONS.github.path);
-  $("settings-open").onclick = () => $("settings").showModal();
-  $("settings-close").onclick = () => $("settings").close();
-  // A click on the backdrop closes the dialog; real clicks inside land on a
-  // child, so a click whose target is the dialog itself and whose point is
-  // outside its box can only be the backdrop.
-  $("settings").addEventListener("click", event => {
-    const box = $("settings").getBoundingClientRect();
-    const outside = event.clientX < box.left || event.clientX > box.right
-      || event.clientY < box.top || event.clientY > box.bottom;
-    if (event.target === $("settings") && outside) $("settings").close();
-  });
-  $("log-live").onclick = viewLive;
+  for (const name of ["settings", "tasks"]) {
+    const dialog = $(name);
+    $(name + "-open").onclick = () => dialog.showModal();
+    $(name + "-close").onclick = () => dialog.close();
+    // A click on the backdrop closes the dialog; real clicks inside land on
+    // a child, so a click whose target is the dialog itself and whose point
+    // is outside its box can only be the backdrop.
+    dialog.addEventListener("click", event => {
+      const box = dialog.getBoundingClientRect();
+      const outside = event.clientX < box.left || event.clientX > box.right
+        || event.clientY < box.top || event.clientY > box.bottom;
+      if (event.target === dialog && outside) dialog.close();
+    });
+  }
   // The new state comes right back over the event stream, which repaints the
   // button; nothing to do here beyond sending the toggle.
   $("pause").onclick = () => fetch("/api/paused", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ paused: !state.activity.paused }),
+    body: JSON.stringify({ paused: !state?.paused }),
   }).catch(() => {});
-  // The turn's end comes back over the event stream; the button only asks.
-  // It goes dead for this turn on the click, and a failed request revives it.
-  // The queued request comes back over the event stream; only a refusal is
-  // shown from here.
-  $("run-now").onclick = async () => {
-    $("run-now").disabled = true;
-    $("run-error").textContent = "";
-    try {
-      const response = await fetch("/api/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ task: $("run-task").value, repo: $("run-repo").value }),
-      });
-      if (!response.ok) {
-        const refusal = await response.json().catch(() => ({}));
-        $("run-error").textContent = refusal.error || "run now failed (" + response.status + ")";
-      }
-    } catch {
-      $("run-error").textContent = "run now failed: the runner is unreachable";
-    } finally {
-      $("run-now").disabled = false;
-    }
-  };
-  $("cancel").onclick = () => {
-    canceling = state.activity.id;
-    render();
-    fetch("/api/cancel", { method: "POST" }).then(response => {
-      if (!response.ok) throw response;
-    }).catch(() => { canceling = null; render(); });
-  };
   loadSettings();
 
   setInterval(() => { if (state) renderClock(); }, 1000);
@@ -1596,8 +1762,7 @@
   const LIT_CAP = 24;
   const glow = $("glow");
   const dimmed = matchMedia("(prefers-reduced-motion: reduce)");
-  // A pause freezes the turn's process tree, so nothing is running to show.
-  const working = () => state && state.activity.state === "running" && !state.activity.paused;
+  const working = () => state && state.activity.state === "running";
   setInterval(() => {
     if (!working() || document.hidden || dimmed.matches) return;
     if (glow.childElementCount >= LIT_CAP) return;

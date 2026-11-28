@@ -742,8 +742,8 @@ fn codegraph(dir: &Path, log: &File) {
 /// leader would orphan its grandchildren, and a leader that dies on the
 /// SIGTERM says nothing about the rest, so this goes by the group id alone
 /// until the whole group is gone: SIGTERM with a grace period, then SIGKILL.
-/// The SIGCONT alongside the SIGTERM lets a paused (stopped) tree wake up and
-/// die gracefully instead of eating the SIGKILL. A clean group (the usual
+/// The SIGCONT alongside the SIGTERM lets a stopped tree wake up and die
+/// gracefully instead of eating the SIGKILL. A clean group (the usual
 /// case after an exit) costs one probe. Returns whether anything was left to
 /// stop.
 ///
@@ -782,18 +782,6 @@ pub fn kill_group(pgid: i32) -> bool {
         gone_within(Duration::from_secs(1));
     }
     true
-}
-
-/// Stop or continue a whole process group, for the web UI's pause button.
-pub fn pause_group(pgid: i32, pause: bool) -> Result<()> {
-    if pgid <= 0 {
-        bail!("no process group to signal");
-    }
-    let signal = if pause { libc::SIGSTOP } else { libc::SIGCONT };
-    match unsafe { libc::kill(-pgid, signal) } {
-        0 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()).context("failed to signal the process group"),
-    }
 }
 
 /// Run a command with its output appended to the turn log, killing its whole

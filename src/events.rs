@@ -61,7 +61,7 @@ struct Queues {
 /// request has looked up; the pool is fixed once read, so it stays defined.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Request {
-    #[serde(skip)]
+    #[serde(rename = "forge")]
     pub kind: ForgeKind,
     pub repo: String,
     pub task: &'static str,
@@ -103,6 +103,12 @@ impl Pending {
         self.lock().activity.pop_front()
     }
 
+    /// The repositories with fresh activity still waiting, oldest first, for
+    /// the page and for `turn::put_back`.
+    pub fn activity(&self) -> Vec<(ForgeKind, String)> {
+        self.lock().activity.iter().cloned().collect()
+    }
+
     /// Queue a run-now request, once: asking twice for the same pair while
     /// it waits changes nothing.
     pub fn request(&self, request: Request) {
@@ -114,6 +120,15 @@ impl Pending {
 
     pub fn pop_request(&self) -> Option<Request> {
         self.lock().requested.pop_front()
+    }
+
+    /// Hand back a request that was popped but not run, to the front of the
+    /// queue it came off, so it is still the next one taken.
+    pub fn return_request(&self, request: Request) {
+        let queue = &mut self.lock().requested;
+        if !queue.contains(&request) {
+            queue.push_front(request);
+        }
     }
 
     /// The run-now requests still waiting, oldest first, for the page.
@@ -284,6 +299,13 @@ mod tests {
         pending.push(ForgeKind::Gitea, "me/a".into());
         pending.push(ForgeKind::Github, "me/a".into());
         assert!(!pending.is_empty());
+        assert_eq!(
+            pending.activity(),
+            [
+                (ForgeKind::Github, "me/a".to_owned()),
+                (ForgeKind::Gitea, "me/a".to_owned())
+            ]
+        );
         assert_eq!(pending.pop(), Some((ForgeKind::Github, "me/a".into())));
         assert_eq!(pending.pop(), Some((ForgeKind::Gitea, "me/a".into())));
         assert_eq!(pending.pop(), None);
@@ -305,6 +327,10 @@ mod tests {
         pending.request(request("bump"));
         assert!(!pending.is_empty());
         assert_eq!(pending.pop(), None);
+        assert_eq!(pending.requests(), [request("docs"), request("bump")]);
+        assert_eq!(pending.pop_request(), Some(request("docs")));
+        // A popped request that didn't get its turn goes back to the front.
+        pending.return_request(request("docs"));
         assert_eq!(pending.requests(), [request("docs"), request("bump")]);
         assert_eq!(pending.pop_request(), Some(request("docs")));
         assert_eq!(pending.pop_request(), Some(request("bump")));

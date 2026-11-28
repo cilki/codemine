@@ -150,15 +150,9 @@ pub enum Activity {
         forge: String,
         #[serde(skip)]
         log_path: PathBuf,
-        /// The agent's process group, for the web UI's pause and resume
-        /// signals; 0 until the process is actually spawned.
-        #[serde(skip)]
-        pgid: i32,
-        /// The process group is SIGSTOPped through the web UI. Both flags
-        /// live and die with this turn's activity, so neither needs a reset.
-        paused: bool,
         /// The web UI asked for the turn to be cancelled; the turn runner
-        /// notices at its next wait hop and kills the agent's tree.
+        /// notices at its next wait hop and kills the agent's tree. It lives
+        /// and dies with this turn's activity, so it needs no reset.
         #[serde(skip)]
         cancel_requested: bool,
         /// The id the turn's record will carry once it is over.
@@ -195,6 +189,9 @@ pub enum Activity {
     OffHours {
         until: u64,
     },
+    /// Paused from the web UI (`Status::paused`): no turn starts, whoever
+    /// asked for it, until the page resumes the runner.
+    Paused,
 }
 
 /// The rate limit's sliding window: when the recent completed tasks
@@ -318,6 +315,10 @@ pub struct Totals {
 #[derive(Serialize, Default)]
 pub struct Status {
     pub activity: Activity,
+    /// Set from the web UI: the running turn is left to finish, and no turn
+    /// starts after it — drawn, queued, or asked for from the forge — until
+    /// it is cleared. Not persisted, so a restart always starts running.
+    pub paused: bool,
     /// The rate limit's window, which the main loop records completions in
     /// and the web UI sets the limit of; serialized as what the page shows,
     /// or null when no limit is configured and turns run back to back.

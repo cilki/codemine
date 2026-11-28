@@ -46,8 +46,8 @@ pub struct Settings {
     /// reads worse than no signature at all.
     pub sign_commits: bool,
     /// Whether a comment that opens with `@<bot> <task>` queues that task on
-    /// the comment's repository, the way **run now** does. Off by default:
-    /// turning it on lets anyone with write access spend turns.
+    /// the comment's repository, the way the page's queue button does. Off by
+    /// default: turning it on lets anyone with write access spend turns.
     pub forge_commands: bool,
     /// Whether the runner comments on each PR and issue a turn opens with
     /// what the turn measured: the model, how long it ran, and the tokens it
