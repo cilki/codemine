@@ -1,3 +1,142 @@
+## How codemine works
+
+### Workspace
+
+Everything that must survive the container lives in the workspace volume:
+settings, the CLIProxyAPI config and login, `skips.json`, `ledger.json`,
+`deliveries.json`, `notes/`, `signing/id_ed25519`, and the user's `tasks.md`.
+Repository clones live there too but are recloned fresh on every start, so one
+runner owns a workspace: a second runner pointed at the same one refuses to
+start rather than clearing the clones and turn logs the first is using.
+
+### Proxy
+
+Agents go through CLIProxyAPI (default `http://127.0.0.1:8317`, which the
+Docker image runs). Until it answers, codemine stays unconfigured and runs no
+turns. With the management key set, the UI polls the account's 5-hour and
+7-day usage through the proxy every five minutes while the page is open.
+
+rtk savings are estimated at 4 bytes per token: the percentage is reliable, the
+token counts approximate.
+
+### Scheduling and limits
+
+- The schedule only gates when automatic turns _start_, read against the
+  container's clock. Forge-requested turns (review requests, comments on the
+  bot's PRs) start whenever they arrive.
+- The rate limit (_N_ tasks per rolling _W_ ≤ 24 hours) applies to all turns,
+  but only turns that make real changes count; skipped, failed, timed-out and
+  cancelled ones don't.
+- Pause lets the running turn finish and blocks every other turn, queued ones
+  included. It isn't persisted across restarts.
+- The open-PR budget (1–20) holds back tasks that would open another PR.
+  `respond`, `rebase`, `review` and `feature` are exempt, as is any custom task
+  marked `<!-- delivers: issue -->` under its heading.
+
+### Queued turns
+
+- A queued turn runs next, after the running turn and once the rate limit has
+  room, but ignores the schedule, the skip cache and the open-PR budget. A
+  gated task with nothing to act on (e.g. `rebase` with no conflicting PR) is
+  dropped with a warning.
+- `POST /api/run` with `{"task": "docs", "repo": "owner/name"}` queues a turn
+  even if the task is off for that repository.
+- `codemine --once --task docs --repo owner/name` runs exactly that turn and
+  exits.
+
+### Forge commands
+
+When enabled, a comment line starting with the bot's mention and a task name
+queues that task on the comment's repository. Whatever follows the task name
+(on that line and after) is passed to the turn with a link back to the comment.
+The bot reacts with 👀 and marks the notification read once queued. Only
+accounts with write access are obeyed; the bot's own comments, quoted lines and
+code blocks are never read as commands; a mention followed by anything that
+isn't a task name is left for `feedback`. Commands arrive on the notification
+feed, polled once a minute.
+
+`respond` does another task's work inline when a comment or issue asks for it,
+provided that task is on for the repository and isn't `review` (which gets its
+own turn).
+
+### Deliveries
+
+After a turn, the runner asks the forge which PRs and issues the bot's account
+opened on the repository since the turn started; all of them count as that
+turn's. Open ones are rechecked about hourly until merged or closed, and the
+outcome is kept in `deliveries.json`.
+
+Each delivery gets one turn receipt, posted by the runner (not the agent), from
+the turn that opened it.
+
+When the hourly check first finds a PR settled, its head branch is deleted once.
+It is kept if it lives in a fork, is the default or a protected branch, has
+commits the PR doesn't, or heads another open PR. A failed deletion is logged
+and not retried. Only PRs recorded in `deliveries.json` are covered.
+
+### Skip cache
+
+A turn that reports nothing to do remembers the state it answered for, and the
+task isn't drawn on that repository again until the state moves or the task's
+instructions change. Each task declares its basis with a `<!-- cache: … -->`
+line under its heading in `commands/sweep.md`; the line is stripped from the
+prompt. Without one, a task is never cached.
+
+- `head`: the default-branch commit (`simplify`, `benchmark`, `docs`,
+  `coverage`, `mutation`, `audit`).
+- `feed`: the newest unread notification thread (`respond`). Nothing unread
+  means `respond` isn't drawn at all.
+- `prs`: the set of the bot's conflicting PRs (`rebase`), which is also its
+  precondition.
+- `reviews`: the set of pending review requests (`review`), also its
+  precondition. Submitting a review clears the request.
+
+Any other outcome retires the memory. `bump`, `todo`, `roleplay` and `feature`
+can become actionable without anything observable moving, so they are never
+cached.
+
+### Turn notes
+
+Each (task, repository) has `notes/<forge>/<owner>/<repo>/<task>.md`. The agent
+reads it before starting and rewrites it before signing off. After each turn
+the file is cut to its first 8 KiB of whole lines.
+
+### Drawing turns
+
+Each pass first probes `respond`, `rebase` and `review` on every repository;
+the first with work gets the turn. Otherwise a turn is drawn from the rest,
+weighted by how long the (task, repository) pair has gone without a turn (up to
+a week) and how often its turns completed rather than skipped. Never-run pairs
+outrank just-run ones; skipping pairs sink but never drop out. History lives in
+`ledger.json`.
+
+Each pair's weight is then multiplied by up to 10× for activity on the
+repository (anyone but the bot or a `[bot]` app), fading to nothing over three
+days. A repository's feed is read at most every ten minutes, only when no
+forge-driven task had work; an unreadable feed gives no boost.
+
+### Custom tasks
+
+`tasks.md` in the workspace uses the same format as `commands/sweep.md`: a
+`## "slug"` heading per task followed by its instructions. A built-in slug
+appends to that task (and replaces its cache basis if one is declared); any
+other slug is a new task. New slugs are limited to ASCII letters, digits, `-`
+and `_`. `$2`, `$3` and `$4` are filled with the repository, forge and clone.
+Content outside a task section is ignored. The file is read once at startup,
+and a parse failure stops startup.
+
+### Signing
+
+Commits and tags are signed with `signing/id_ed25519` when enabled. It's off by
+default because GitHub marks signatures it can't match to the account as
+_Unverified_. Requires `ssh-keygen`; when signing can't work, turns are held
+and the settings say why.
+
+### Priority
+
+codemine deliberately doesn't throttle itself. Users lower its priority where
+it's started (nice, systemd, docker), and every child process inherits it.
+
 ## TODO list
 
 - Better markdown rendering of the turn log
