@@ -3,21 +3,27 @@ on:
   push:
     tags:
       - v*
+permissions:
+  contents: read
 jobs:
   docker-release:
     runs-on: tcc-build
     env:
       DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
-      DOCKER_USERNAME: ${{ vars.DOCKER_USERNAME }}
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME || vars.DOCKER_USERNAME }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Login to registry
-        run: echo $DOCKER_PASSWORD | docker login -u $DOCKER_USERNAME --password-stdin
-      - name: Build image
-        run: docker build -t cilki/codemine .
-      - name: Push image
-        run: docker push cilki/codemine
+    - name: Set up build scratch space
+      run: if mkdir -p /var/lib/containers/tmp 2>/dev/null; then echo "TMPDIR=/var/lib/containers/tmp" >> "$GITHUB_ENV"; fi
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Login to registry
+      run: if [ -n "${DOCKER_USERNAME:-}" ]; then echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; else echo "DOCKER_USERNAME not set; skipping docker login"; fi
+    - name: Build image
+      run: docker build -t cilki/codemine:latest .
+    - name: Push image
+      run: version="$(git describe --tags --exact-match)"; docker tag cilki/codemine:latest "cilki/codemine:$version"; docker push cilki/codemine:latest; docker push "cilki/codemine:$version"
     timeout-minutes: 30
   rust-release:
     runs-on: tcc-build
@@ -25,8 +31,14 @@ jobs:
     env:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Publish to crates.io
-        run: cargo publish
+    - name: Set up Node
+      run: if ! command -v node >/dev/null; then case "$(uname -m)" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; *) echo "No Node.js build for $(uname -m)" >&2; exit 1 ;; esac; version=$(curl -fsSL https://nodejs.org/dist/index.tab | awk -F '\t' 'NR > 1 && $10 != "-" && !v { v = $1 } END { print v }'); tarball="node-$version-linux-$arch.tar.gz"; [ -n "$version" ] && curl -fsSL "https://nodejs.org/dist/$version/$tarball" -o "/tmp/$tarball" && (cd /tmp && curl -fsSL "https://nodejs.org/dist/$version/SHASUMS256.txt" | grep " $tarball\$" | sha256sum -c -) && mkdir -p /usr/local/lib/nodejs && tar -xzf "/tmp/$tarball" -C /usr/local/lib/nodejs --strip-components=1 && ln -sf /usr/local/lib/nodejs/bin/node /usr/local/bin/node && rm "/tmp/$tarball"; fi
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Trust the checkout
+      run: if command -v git >/dev/null; then git config --global --add safe.directory "$GITHUB_WORKSPACE"; fi
+    - name: Publish to crates.io
+      run: cargo publish
     timeout-minutes: 15
