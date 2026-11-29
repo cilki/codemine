@@ -186,14 +186,14 @@ impl Turn<'_> {
         own
     }
 
-    /// Comment the turn's receipt on each PR and issue it opened. Best-effort
-    /// like `delivered`: a forge that refuses the comment costs the receipt,
-    /// never the turn.
+    /// Append the turn's receipt to the description of each PR and issue it
+    /// opened. Best-effort like `delivered`: a forge that refuses the edit
+    /// costs the receipt, never the turn.
     fn post_receipts(&self, model: &str, spent: &Spent, own: &[Opened]) {
         if own.is_empty() {
             return;
         }
-        let body = crate::receipt::Receipt {
+        let receipt = crate::receipt::Receipt {
             task: self.task,
             repo: self.repo,
             model,
@@ -204,10 +204,12 @@ impl Turn<'_> {
         }
         .render();
         for opened in own {
-            if let Err(err) =
-                precheck::comment(self.forge, self.repo, opened.kind, opened.number, &body)
-            {
-                warn!("failed to post the turn receipt on {}: {err:#}", opened.url);
+            let edited =
+                precheck::edit_body(self.forge, self.repo, opened.kind, opened.number, |body| {
+                    crate::receipt::append(body, &receipt)
+                });
+            if let Err(err) = edited {
+                warn!("failed to add the turn receipt to {}: {err:#}", opened.url);
             }
         }
     }

@@ -70,8 +70,10 @@ opened on the repository since the turn started; all of them count as that
 turn's. Open ones are rechecked about hourly until merged or closed, and the
 outcome is kept in `deliveries.json`.
 
-Each delivery gets one turn receipt, posted by the runner (not the agent), from
-the turn that opened it.
+Each delivery gets one turn receipt from the turn that opened it. The runner
+(not the agent) appends it to the PR's or issue's description, below a rule,
+rather than commenting, so it notifies nobody. An agent that later rewrites the
+description is told to carry the receipt over.
 
 When the hourly check first finds a PR settled, its head branch is deleted once.
 It is kept if it lives in a fork, is the default or a protected branch, has

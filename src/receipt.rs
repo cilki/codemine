@@ -1,5 +1,5 @@
 //! The turn receipt: what a completed turn cost, measured by the runner and
-//! left as a comment on each PR and issue the turn opened.
+//! appended to the description of each PR and issue the turn opened.
 //!
 //! The agent can't see its own clock or token count, so what it wrote about
 //! them in a description was an estimate at best. The runner measures both
@@ -24,7 +24,7 @@ pub struct Receipt<'a> {
 }
 
 impl Receipt<'_> {
-    /// The comment body, as Markdown every forge renders the same way. Counts
+    /// The receipt, as Markdown every forge renders the same way. Counts
     /// only — the model, the slug and the figures — never any of the log, so
     /// there is nothing in it to redact.
     pub fn render(&self) -> String {
@@ -64,6 +64,17 @@ impl Receipt<'_> {
         lines.push(String::new());
         lines.push("<sub>Measured by the runner, not reported by the agent.</sub>".into());
         lines.join("\n")
+    }
+}
+
+/// The description `body` with `receipt` under it, below a rule that sets
+/// the runner's figures apart from what the agent wrote. The blank line
+/// ahead of the rule is what makes it one: `---` straight under a line of
+/// text turns that line into a heading.
+pub fn append(body: &str, receipt: &str) -> String {
+    match body.trim_end() {
+        "" => receipt.to_owned(),
+        body => format!("{body}\n\n---\n\n{receipt}"),
     }
 }
 
@@ -117,6 +128,30 @@ mod tests {
         assert_eq!(duration(23 * 60 + 41), "23m 41s");
         assert_eq!(duration(2 * 3600 + 5 * 60 + 9), "2h 5m");
         assert_eq!(duration(86400 + 3 * 3600 + 59), "1d 3h");
+    }
+
+    /// The description the agent wrote stays as it is, whatever blank lines
+    /// it ended on, and a PR or issue opened without one holds the receipt
+    /// alone rather than opening on a rule.
+    #[test]
+    fn a_receipt_goes_under_the_description_it_is_appended_to() {
+        for body in [
+            "Fixes the draw.",
+            "Fixes the draw.\n",
+            "Fixes the draw.\r\n\r\n",
+        ] {
+            assert_eq!(
+                append(body, "**receipt**"),
+                "Fixes the draw.\n\n---\n\n**receipt**"
+            );
+        }
+        assert_eq!(
+            append("  indented\n\nlast line", "r"),
+            "  indented\n\nlast line\n\n---\n\nr"
+        );
+        for empty in ["", "\n", "  \n\n"] {
+            assert_eq!(append(empty, "**receipt**"), "**receipt**");
+        }
     }
 
     #[test]

@@ -49,10 +49,10 @@ pub struct Settings {
     /// the comment's repository, the way the page's queue button does. Off by
     /// default: turning it on lets anyone with write access spend turns.
     pub forge_commands: bool,
-    /// Whether the runner comments on each PR and issue a turn opens with
-    /// what the turn measured: the model, how long it ran, and the tokens it
-    /// spent (see `crate::receipt`). On by default, and missing from configs
-    /// written before it existed, which load with it on.
+    /// Whether the runner adds what the turn measured to the description of
+    /// each PR and issue a turn opens: the model, how long it ran, and the
+    /// tokens it spent (see `crate::receipt`). On by default, and missing
+    /// from configs written before it existed, which load with it on.
     pub post_receipts: bool,
 }
 

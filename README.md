@@ -132,8 +132,8 @@ pick a model, add a forge token, and enable some repositories.
   ones.
 - **Signed commits** with a key **codemine** generates.
 - **Turn receipts**: every PR and issue a turn opens is linked from the turn and
-  gets a comment with what it cost. Branches are cleaned up once their PR
-  settles.
+  has what it cost added to its description. Branches are cleaned up once their
+  PR settles.
 - **Token thrift**: a repo with nothing to do isn't revisited until it changes,
   each turn leaves notes for the next, and recently active repos get turns
   first. Optional [codegraph](https://github.com/colbymchenry/codegraph) and

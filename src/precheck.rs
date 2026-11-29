@@ -375,28 +375,47 @@ pub fn delivery_state(
     })
 }
 
-/// Leave `body` as a comment on one of the repository's PRs or issues. Gitea
-/// and GitHub comment on both through the issue endpoint; GitLab keeps notes
-/// on merge requests and issues apart, and numbers them apart too.
-pub fn comment(
+/// Rewrite the description of one of the repository's PRs or issues as
+/// `edit` makes it from the one the forge holds now. Gitea and GitHub keep a
+/// PR's description on its issue and call it `body`; GitLab keeps merge
+/// requests and issues apart, numbers them apart too, and calls it
+/// `description`.
+///
+/// The description is read immediately before it is written, so an edit
+/// made since it was opened is kept. An answer that doesn't state the
+/// description is an error and nothing is written: `edit` would be handed an
+/// empty one, and what it made of that would replace the real one.
+pub fn edit_body(
     forge: &Forge,
     repo: &str,
     kind: crate::deliveries::Kind,
     number: u64,
-    body: &str,
+    edit: impl FnOnce(&str) -> String,
 ) -> Result<()> {
     let listing = match kind {
         crate::deliveries::Kind::Pr => "merge_requests",
         crate::deliveries::Kind::Issue => "issues",
     };
-    let path = format!("repos/{repo}/issues/{number}/comments");
+    let path = format!("repos/{repo}/issues/{number}");
+    let gitlab = format!("projects/{}/{listing}/{number}", project(repo));
+    let (field, method) = match forge.kind {
+        ForgeKind::Gitlab => ("description", Method::PUT),
+        _ => ("body", Method::PATCH),
+    };
+    let item = forge_json(forge, &path, &path, &gitlab)?;
+    let body = match item.get(field) {
+        Some(serde_json::Value::String(body)) => body.as_str(),
+        // What GitHub and GitLab say for a description nobody wrote.
+        Some(serde_json::Value::Null) => "",
+        _ => bail!("the forge's answer for #{number} stated no {field}"),
+    };
     forge_call(
         forge,
-        Method::POST,
+        method,
         &path,
         &path,
-        &format!("projects/{}/{listing}/{number}/notes", project(repo)),
-        &[("body", body)],
+        &gitlab,
+        &[(field, &edit(body))],
     )?;
     Ok(())
 }
@@ -987,16 +1006,18 @@ mod tests {
         assert!(kept(&head, &gitea, Some("main"), &reused).contains("#4"));
     }
 
-    /// A receipt reaches Gitea as a POST to the issue's comment endpoint —
-    /// PRs included, which Gitea comments on as issues — carrying the token
-    /// and the body as JSON; a refusal is an error the caller can log.
-    #[test]
-    fn a_gitea_comment_is_posted_to_the_issue_endpoint() {
+    /// A stub forge that answers one request per `(status, body)` it is
+    /// given, each on a connection of its own, and hands back what it was
+    /// sent.
+    fn serve(
+        answers: Vec<(&'static str, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read, Write};
-        let serve = |status: &'static str| {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let request = std::thread::spawn(move || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in answers {
                 let (mut conn, _) = listener.accept().unwrap();
                 let mut seen = Vec::new();
                 let mut buf = [0; 4096];
@@ -1021,51 +1042,114 @@ mod tests {
                 }
                 write!(
                     conn,
-                    "HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
                 )
                 .unwrap();
-                String::from_utf8(seen).unwrap()
-            });
-            (url, request)
-        };
+                requests.push(String::from_utf8(seen).unwrap());
+            }
+            requests
+        });
+        (url, requests)
+    }
 
-        let (url, request) = serve("201 Created");
-        let forge = Forge {
+    /// A receipt reaches Gitea as a read of the description and a PATCH that
+    /// puts it back with the receipt added, both on the issue endpoint — PRs
+    /// included, whose description Gitea keeps on the issue — carrying the
+    /// token and the new description as JSON.
+    #[test]
+    fn a_gitea_description_is_read_then_rewritten_on_the_issue_endpoint() {
+        let gitea = |url: &str| Forge {
             login: "bot".into(),
-            ..Forge::test(ForgeKind::Gitea, &url)
+            ..Forge::test(ForgeKind::Gitea, url)
         };
-        comment(
-            &forge,
+        let under = |body: &str| format!("{body}\n\ncost: 3 tokens");
+
+        let (url, requests) = serve(vec![
+            ("200 OK", r#"{"number": 7, "body": "What it does."}"#),
+            ("201 Created", "{}"),
+        ]);
+        edit_body(
+            &gitea(&url),
             "me/repo",
             crate::deliveries::Kind::Pr,
             7,
-            "cost: 3 tokens",
+            under,
         )
         .unwrap();
-        let request = request.join().unwrap();
+        let requests = requests.join().unwrap();
         assert!(
-            request.starts_with("POST /api/v1/repos/me/repo/issues/7/comments HTTP/1.1"),
-            "{request}"
+            requests[0].starts_with("GET /api/v1/repos/me/repo/issues/7 HTTP/1.1"),
+            "{}",
+            requests[0]
+        );
+        let write = &requests[1];
+        assert!(
+            write.starts_with("PATCH /api/v1/repos/me/repo/issues/7 HTTP/1.1"),
+            "{write}"
         );
         assert!(
-            request
+            write
                 .to_ascii_lowercase()
                 .contains("authorization: token tok"),
-            "{request}"
+            "{write}"
         );
         assert!(
-            request.ends_with(r#"{"body":"cost: 3 tokens"}"#),
-            "{request}"
+            write.ends_with(r#"{"body":"What it does.\n\ncost: 3 tokens"}"#),
+            "{write}"
+        );
+    }
+
+    /// A description nobody wrote is an empty one to add to, but an answer
+    /// that doesn't state the description at all is not: writing what `edit`
+    /// made of nothing would replace whatever the PR really says, so nothing
+    /// is written. A refused write is an error the caller can log.
+    #[test]
+    fn a_description_is_only_rewritten_once_it_has_been_read() {
+        use crate::deliveries::Kind;
+        let gitea = |url: &str| Forge {
+            login: "bot".into(),
+            ..Forge::test(ForgeKind::Gitea, url)
+        };
+
+        let (url, requests) = serve(vec![("200 OK", r#"{"body": null}"#), ("200 OK", "{}")]);
+        edit_body(&gitea(&url), "me/repo", Kind::Issue, 3, |body| {
+            format!("{body}receipt")
+        })
+        .unwrap();
+        let requests = requests.join().unwrap();
+        assert!(
+            requests[1].ends_with(r#"{"body":"receipt"}"#),
+            "{requests:?}"
         );
 
-        let (url, request) = serve("403 Forbidden");
-        let forge = Forge {
-            login: "bot".into(),
-            ..Forge::test(ForgeKind::Gitea, &url)
-        };
-        let err = comment(&forge, "me/repo", crate::deliveries::Kind::Issue, 3, "x").unwrap_err();
+        // The stub answers the read and nothing after it: one request seen
+        // is the whole exchange.
+        for unread in [r#"{"number": 3}"#, r#"{"body": 3}"#] {
+            let (url, requests) = serve(vec![("200 OK", unread)]);
+            let err = edit_body(&gitea(&url), "me/repo", Kind::Issue, 3, |_| {
+                panic!("an unread description was edited")
+            })
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("stated no body"), "{err:#}");
+            assert_eq!(requests.join().unwrap().len(), 1);
+        }
+
+        let (url, requests) = serve(vec![("404 Not Found", "{}")]);
+        let err = edit_body(&gitea(&url), "me/repo", Kind::Issue, 3, |_| {
+            panic!("a description that was never read was edited")
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+        requests.join().unwrap();
+
+        let (url, requests) = serve(vec![
+            ("200 OK", r#"{"body": "x"}"#),
+            ("403 Forbidden", "{}"),
+        ]);
+        let err = edit_body(&gitea(&url), "me/repo", Kind::Issue, 3, str::to_owned).unwrap_err();
         assert!(format!("{err:#}").contains("403"), "{err:#}");
-        request.join().unwrap();
+        requests.join().unwrap();
     }
 
     #[test]

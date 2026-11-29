@@ -265,6 +265,11 @@ count on its own hides failures, skips and tests that never ran. If you ran only
 part of the suite (one module, one filter), say which part, and give the counts
 for what you ran.
 
+The runner may add a turn receipt to the end of the description of a PR or issue
+you opened: a `---` rule, then `**codemine turn receipt**` and its figures. When
+you rewrite such a description, keep the rule and the receipt at the end exactly
+as they were, and never write a receipt yourself.
+
 When you run the project itself (a server, a daemon, a CLI that keeps state),
 give it a scratch home —
 `env HOME=/tmp/opencode/home XDG_CONFIG_HOME=/tmp/opencode/home/.config XDG_DATA_HOME=/tmp/opencode/home/.local/share`
