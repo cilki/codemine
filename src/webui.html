@@ -1524,9 +1524,9 @@
       const span = w.hours * 3600;
       const inside = w.completions.filter(t => t + span > now);
       const per = w.hours === 1 ? "hour" : w.hours + " hours";
-      label.textContent = "Tasks per " + (w.hours === 1 ? "hour" : w.hours + "h");
+      label.textContent = "Turns per " + (w.hours === 1 ? "hour" : w.hours + "h");
       let note = inside.length + " of " + w.tasks
-        + " completed tasks used in the last " + per;
+        + " completed turns used in the last " + per;
       if (inside.length >= w.tasks) {
         // The server sends the newest `tasks` completions, so the first one
         // still inside is the one whose ageing out frees the next slot.
