@@ -41,9 +41,10 @@ WORKDIR /workspace
 # /workspace). Declared so even a bare `docker run` lands it on a volume.
 VOLUME /workspace
 
-# Default port for the always-on web UI (--listen), plus the OAuth callback
-# that only answers while `cliproxyapi -claude-login` is running.
-EXPOSE 8080 54545
+# Default port for the always-on web UI (--listen), plus the OAuth callbacks
+# that only answer while a CLIProxyAPI login is running: 54545 for
+# `-claude-login`, 1455 for `-codex-login`, 51121 for `-antigravity-login`.
+EXPOSE 8080 54545 1455 51121
 
 # Starts CLIProxyAPI alongside codemine; arguments go to codemine.
 ENTRYPOINT [ "/usr/local/bin/entrypoint" ]

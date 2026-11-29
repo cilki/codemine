@@ -219,9 +219,9 @@ async fn pump(state: AppState, tx: Events) -> Option<()> {
         // blocks: the probe runs on a thread of its own.
         let forge = serde_json::to_string(&crate::identity::health(&settings))
             .unwrap_or_else(|_| "{}".into());
-        let proxy_settings = settings.proxy;
+        let (proxy_settings, model) = (settings.proxy, settings.model);
         let proxy = tokio::task::spawn_blocking(move || {
-            serde_json::to_string(&crate::proxy::card(&proxy_settings))
+            serde_json::to_string(&crate::proxy::card(&proxy_settings, &model))
                 .unwrap_or_else(|_| "null".into())
         })
         .await
@@ -464,7 +464,8 @@ fn appended(file: &mut std::fs::File, offset: u64) -> std::io::Result<(String, u
 /// The choices the settings form renders: the models that can actually run a
 /// turn (an `opencode models` listing fetched once and cached, narrowed to
 /// what the proxy serves, so a provider whose auth didn't load and a model
-/// the proxy won't answer for are both visibly absent) and the tasks, which
+/// the proxy won't answer for are both visibly absent), the providers routed
+/// through the proxy that the selector offers them from, and the tasks, which
 /// come from the embedded sweep command so the per-repository toggles can't
 /// drift from the prompt.
 async fn api_options(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -477,6 +478,7 @@ async fn api_options(State(state): State<AppState>) -> Json<serde_json::Value> {
         .unwrap_or_default();
     Json(json!({
         "models": models,
+        "providers": crate::proxy::providers(),
         "tasks": crate::prompts::tasks(),
     }))
 }
@@ -1101,6 +1103,8 @@ mod tests {
                 .iter()
                 .all(|m| { m.as_str().is_some_and(|id| id.contains('/')) })
         );
+        // The providers the selector offers models from are the proxy's.
+        assert_eq!(value["providers"], json!(crate::proxy::providers()));
         let tasks = value["tasks"].as_array().unwrap();
         assert_eq!(tasks.len(), crate::prompts::tasks().len());
         // Each task carries the instructions it selects, for the UI tooltip.

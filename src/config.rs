@@ -83,7 +83,7 @@ fn listing() -> Vec<String> {
 }
 
 /// Forget the cached listing so the next call re-asks opencode. Called after
-/// a Claude login lands, which typically turns an empty or anthropic-less
+/// the proxy target changes, which typically turns an empty or shortened
 /// listing into a full one.
 pub fn invalidate_models() {
     *crate::sync::lock(&MODELS) = None;
@@ -91,7 +91,7 @@ pub fn invalidate_models() {
 
 /// The models straight from `opencode models`: the exact provider/model IDs
 /// the runner can be pointed at. opencode only lists providers whose auth
-/// loaded, so a missing provider (no Claude credentials, say) shows up here
+/// loaded, so a missing provider (no credentials for it, say) shows up here
 /// as an empty or shortened list instead of a cryptic "Model not found" on
 /// the first turn. An unrunnable listing is logged and treated as no models
 /// on offer.

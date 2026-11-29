@@ -13,8 +13,12 @@ start rather than clearing the clones and turn logs the first is using.
 
 Agents go through CLIProxyAPI (default `http://127.0.0.1:8317`, which the
 Docker image runs). Until it answers, codemine stays unconfigured and runs no
-turns. With the management key set, the UI polls the account's 5-hour and
-7-day usage through the proxy every five minutes while the page is open.
+turns. opencode's stock `anthropic`, `openai` and `google` providers are all
+pointed at it (`proxy::ROUTES`), each on its own API shape; any other provider
+resolves through opencode's own auth. With the management key set, the UI
+polls the account's 5-hour and 7-day usage through the proxy every five
+minutes while the page is open; only Claude logins report usage, so other
+logins show no bars.
 
 rtk savings are estimated at 4 bytes per token: the percentage is reliable, the
 token counts approximate.

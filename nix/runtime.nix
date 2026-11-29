@@ -48,7 +48,7 @@ in [
   # expects an FHS dynamic loader the nix base image doesn't have, so it must
   # come from nixpkgs.
   (fromUnstable "codegraph")
-  # cliproxyapi owns the Claude subscription login and its continuous token
+  # cliproxyapi owns the subscription logins and their continuous token
   # refresh; codemine and opencode are only clients.
   (fromUnstable "cliproxyapi")
 ])

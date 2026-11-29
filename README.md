@@ -91,6 +91,8 @@ workspace on a volume:
 docker run -d --name codemine \
   -p 8080:8080 \
   -p 127.0.0.1:54545:54545 \
+  -p 127.0.0.1:1455:1455 \
+  -p 127.0.0.1:51121:51121 \
   -e TZ=America/Chicago \
   -v codemine:/workspace \
   cilki/codemine
@@ -108,6 +110,12 @@ on the volume:
 docker exec -it codemine cliproxyapi \
   -config /workspace/cliproxyapi/config.yaml -claude-login -no-browser
 ```
+
+For other providers, swap `-claude-login` for `-codex-login` (OpenAI) or
+`-antigravity-login` (Google). `-codex-device-login` skips the callback port
+entirely. The published `54545`, `1455` and `51121` ports are the Claude, Codex
+and Antigravity login callbacks; you only need the one for the provider you
+use.
 
 Open the URL it prints and approve the login. Then open http://localhost:8080 to
 pick a model, add a forge token, and enable some repositories.

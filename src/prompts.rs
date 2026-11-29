@@ -348,28 +348,33 @@ fn install_rtk_config(path: &Path) -> Result<()> {
 }
 
 /// Stands in for the client key when none is configured. A CLIProxyAPI with
-/// an empty `api-keys` list — the default — accepts any key, but the
-/// anthropic provider refuses to send a request without one, so the field
-/// can't just be left out.
+/// an empty `api-keys` list — the default — accepts any key, but the stock
+/// providers refuse to send a request without one, so the field can't just
+/// be left out.
 const UNUSED_API_KEY: &str = "cliproxyapi";
 
-/// Point opencode's anthropic provider at CLIProxyAPI: base URL and client
-/// key merged into `opencode.json`, everything else preserved. The proxy
-/// speaks Anthropic's own API shape, so the stock provider works against it
-/// with no auth.json entry and no plugin. The file is written owner-only
-/// since it carries the key — see [`edit_json`].
+/// Point each of opencode's stock providers in [`crate::proxy::ROUTES`] at
+/// CLIProxyAPI: base URL and client key merged into `opencode.json`,
+/// everything else preserved. The proxy speaks each vendor's own API shape,
+/// so the stock providers work against it with no auth.json entry and no
+/// plugin. The file is written owner-only since it carries the key — see
+/// [`edit_json`].
 pub fn install_provider(dir: &Path, proxy: &crate::settings::ProxySettings) -> Result<()> {
+    let api_key = if proxy.api_key.is_empty() {
+        UNUSED_API_KEY
+    } else {
+        &proxy.api_key
+    };
     edit_json(&opencode_json(dir), |config| {
-        config["provider"]["anthropic"]["options"] = serde_json::json!({
-            // The provider's default is https://api.anthropic.com/v1, so the
-            // version segment belongs to the base URL.
-            "baseURL": format!("{}/v1", proxy.base_url),
-            "apiKey": if proxy.api_key.is_empty() {
-                UNUSED_API_KEY
-            } else {
-                &proxy.api_key
-            },
-        });
+        for route in &crate::proxy::ROUTES {
+            config["provider"][route.provider]["options"] = serde_json::json!({
+                // Each provider's default base URL ends in its API version
+                // (https://api.anthropic.com/v1, .../v1beta for Gemini), so
+                // the version segment belongs to the base URL.
+                "baseURL": format!("{}{}", proxy.base_url, route.path),
+                "apiKey": api_key,
+            });
+        }
     })
 }
 
@@ -1125,11 +1130,16 @@ mod tests {
 
         install_provider(dir.path(), &proxy).unwrap();
         let config = read_json(&path).unwrap();
-        assert_eq!(
-            config["provider"]["anthropic"]["options"]["baseURL"],
-            format!("{}/v1", crate::proxy::DEFAULT_BASE_URL)
-        );
-        assert_eq!(config["provider"]["anthropic"]["options"]["apiKey"], "k1");
+        // Every routed provider, each on its own API's version segment.
+        for (provider, path) in [("anthropic", "/v1"), ("openai", "/v1"), ("google", "/v1beta")] {
+            let options = &config["provider"][provider]["options"];
+            assert_eq!(
+                options["baseURL"],
+                format!("{}{path}", crate::proxy::DEFAULT_BASE_URL),
+                "{provider}"
+            );
+            assert_eq!(options["apiKey"], "k1", "{provider}");
+        }
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
 
@@ -1145,7 +1155,11 @@ mod tests {
         // leave the old one behind) but preserves the rest of the file.
         std::fs::write(
             &path,
-            r#"{"theme":"dark","provider":{"anthropic":{"options":{"apiKey":"old","stale":true}}}}"#,
+            r#"{"theme":"dark","provider":{
+                "anthropic":{"options":{"apiKey":"old","stale":true}},
+                "openai":{"models":{"mine":{}},"options":{"apiKey":"old"}},
+                "ollama":{"options":{"baseURL":"http://box:11434"}}
+            }}"#,
         )
         .unwrap();
         install_provider(dir.path(), &proxy).unwrap();
@@ -1153,6 +1167,14 @@ mod tests {
         assert_eq!(config["theme"], "dark");
         assert_eq!(config["provider"]["anthropic"]["options"]["apiKey"], "k1");
         assert!(config["provider"]["anthropic"]["options"]["stale"].is_null());
+        // Only the options are the proxy's: the rest of a routed provider's
+        // entry, and providers it doesn't route, are the operator's.
+        assert_eq!(config["provider"]["openai"]["options"]["apiKey"], "k1");
+        assert!(config["provider"]["openai"]["models"]["mine"].is_object());
+        assert_eq!(
+            config["provider"]["ollama"]["options"]["baseURL"],
+            "http://box:11434"
+        );
     }
 
     /// The file is shared with whatever else runs under the same $HOME — a
@@ -1185,6 +1207,10 @@ mod tests {
         assert_eq!(
             config["provider"]["anthropic"]["options"]["baseURL"],
             "https://proxy.example:8317/v1"
+        );
+        assert_eq!(
+            config["provider"]["google"]["options"]["baseURL"],
+            "https://proxy.example:8317/v1beta"
         );
         assert_eq!(config["provider"]["anthropic"]["options"]["apiKey"], "k1");
         assert_eq!(config["mcp"]["codegraph"]["type"], "local");

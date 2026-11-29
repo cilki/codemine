@@ -138,13 +138,14 @@ fn is_marker(line: &str) -> bool {
 }
 
 /// Whether the turn died on authentication somewhere between opencode and
-/// Anthropic.
+/// the model's provider.
 ///
 /// What the log holds is not the error body. opencode renders a provider
 /// failure as one `Error:` line carrying the body's `message` field alone
-/// when the body parses as an Anthropic error, and `<HTTP status text>:
-/// <body>` when it doesn't — so the error *type* never reaches the log, and a
-/// dead login upstream reads as nothing but `Error: invalid x-api-key`. Both
+/// when the body parses as that provider's error shape, and `<HTTP status
+/// text>: <body>` when it doesn't — so the error *type* never reaches the
+/// log, and a dead login upstream reads as nothing but `Error: invalid
+/// x-api-key`. Both
 /// renderings have to be read for, which is why some of what is looked for
 /// here is a plain English word: those only count on a line opencode is
 /// reporting an error on, since `Unauthorized` on its own is also the sort of
@@ -161,9 +162,9 @@ fn auth_error(tail: &str) -> bool {
 /// from 7.3.2 and 8.0.4): a rejected client key answers
 /// `{"error":"Invalid API key"}`, a proxy whose login can no longer refresh
 /// answers 503 `auth_unavailable: no auth available (providers=claude, ...)`,
-/// a 7.x proxy holding no Claude credential knows no claude models and
-/// answers `unknown provider for model ...`, and a dead login upstream passes
-/// Anthropic's own `authentication_error` through.
+/// a 7.x proxy holding no credential for a model's provider knows none of
+/// its models and answers `unknown provider for model ...`, and a dead login
+/// upstream passes Anthropic's own `authentication_error` through.
 const AUTH_BODIES: [&str; 5] = [
     "authentication_error",
     "Invalid API key",
@@ -172,16 +173,27 @@ const AUTH_BODIES: [&str; 5] = [
     "no auth available",
 ];
 
-/// What an opencode error report says when the credential was refused:
-/// Anthropic's own 401 messages, whose type is gone by the time the line is
-/// printed, and the HTTP status texts opencode falls back to for a body it
-/// can't read as an Anthropic error.
-const AUTH_REFUSALS: [&str; 5] = [
+/// What an opencode error report says when the credential was refused: the
+/// providers' own 401 and 403 messages, whose type is gone by the time the
+/// line is printed — Anthropic's (`invalid x-api-key`, `OAuth token has
+/// expired`), OpenAI's and Codex's (`Incorrect API key provided`,
+/// `invalid_api_key`, `token_expired`), Gemini's (`API key not valid`,
+/// `UNAUTHENTICATED`, `PERMISSION_DENIED`) — and the HTTP status texts
+/// opencode falls back to for a body it can't read as a provider error.
+/// Plain enough to turn up in a repository's own output (a test named
+/// `rejects_invalid_api_key`), so they only count on an error report.
+const AUTH_REFUSALS: [&str; 11] = [
     "Unauthorized",
     "Forbidden",
     "x-api-key",
     "bearer token",
     "OAuth token",
+    "Incorrect API key",
+    "invalid_api_key",
+    "token_expired",
+    "API key not valid",
+    "UNAUTHENTICATED",
+    "PERMISSION_DENIED",
 ];
 
 /// What opencode says when the `--model` it was given names no model it
@@ -413,10 +425,10 @@ mod tests {
 
     /// The lines opencode actually prints when the proxy refuses the request,
     /// captured by running a turn against a proxy answering each body. They
-    /// are not the bodies: opencode shows an Anthropic error's `message`
-    /// field alone, so the body's `authentication_error` type is nowhere in
-    /// the log, and for a body it can't read as one it shows the HTTP status
-    /// text followed by what it could read.
+    /// are not the bodies: opencode shows a provider error's `message` field
+    /// alone, so the body's `authentication_error` type is nowhere in the
+    /// log, and for a body it can't read as one it shows the HTTP status text
+    /// followed by what it could read.
     #[test]
     fn auth_failures_as_opencode_reports_them() {
         // 401, Anthropic's own shape, which is how a dead login upstream
@@ -428,9 +440,24 @@ mod tests {
         // body is not an Anthropic error, so the status text leads.
         assert!(auth_error("Error: Unauthorized: Invalid API key"));
         assert!(auth_error("Error: Forbidden: forbidden"));
-        // A proxy with no Claude credential knows no claude models, and one
-        // whose stored login can no longer refresh answers 503; both say so
-        // in the message, which does reach the log.
+        // OpenAI's and Codex's refusals, as the openai provider prints them.
+        assert!(auth_error(
+            "Error: Incorrect API key provided: cliproxyapi."
+        ));
+        assert!(auth_error(
+            "Error: Provided authentication token is expired. (token_expired)"
+        ));
+        // Gemini's, as the google provider prints them.
+        assert!(auth_error(
+            "Error: API key not valid. Please pass a valid API key."
+        ));
+        assert!(auth_error(
+            "Error: Request had invalid authentication credentials. UNAUTHENTICATED"
+        ));
+        assert!(auth_error("Error: PERMISSION_DENIED: caller lacks access"));
+        // A proxy with no credential for the model's provider knows none of
+        // its models, and one whose stored login can no longer refresh
+        // answers 503; both say so in the message, which does reach the log.
         assert!(auth_error(
             "Error: unknown provider for model claude-sonnet-5"
         ));
@@ -454,6 +481,11 @@ mod tests {
         assert!(!auth_error(
             "test auth::rejects_unauthorized ... ok\n\
              running `curl -H x-api-key: ...`\n"
+        ));
+        assert!(!auth_error(
+            "test client::rejects_invalid_api_key ... ok\n\
+             grpc status UNAUTHENTICATED mapped to 401\n\
+             assert_eq!(code, PERMISSION_DENIED)\n"
         ));
     }
 

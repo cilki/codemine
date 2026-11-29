@@ -118,11 +118,11 @@ impl RateLimit {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct ProxySettings {
-    /// Where CLIProxyAPI listens; the Anthropic-compatible API and the
+    /// Where CLIProxyAPI listens; the provider-shaped APIs and the
     /// management API share the port.
     pub base_url: String,
     /// A client key from the proxy's `api-keys` list; opencode presents it
-    /// in place of a real Anthropic credential. Optional, since a proxy with
+    /// in place of a real provider credential. Optional, since a proxy with
     /// no `api-keys` configured takes any key — see
     /// [`crate::prompts::install_provider`]. Write-only in the UI, like forge
     /// tokens.

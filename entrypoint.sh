@@ -1,6 +1,6 @@
 #!/bin/sh
 # Start CLIProxyAPI next to codemine so the container is self-contained: the
-# proxy owns the Claude subscription login and its continuous token refresh,
+# proxy owns the subscription logins and their continuous token refresh,
 # and codemine's default proxy settings already point at it. Its config and
 # OAuth tokens live under the workspace so a login survives container
 # recreation along with everything else on the volume.

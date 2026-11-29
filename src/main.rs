@@ -815,11 +815,11 @@ fn credential_line(forge: &Forge) -> String {
 /// The longest a usage-limit notice may hold the runner. The epoch it names
 /// is read out of the turn log, which is the agent's own output and so
 /// carries whatever the repository under the turn printed into it. The widest
-/// window Anthropic reports is a weekly one, so a reopening further out than
-/// that is a number that reached the log some other way, and obeying it costs
-/// far more than re-asking does: the usage hold is the one wait nothing can
-/// cut short, so until the process is restarted the runner takes no turns at
-/// all.
+/// usage window a subscription has is a weekly one, so a reopening further
+/// out than that is a number that reached the log some other way, and obeying
+/// it costs far more than re-asking does: the usage hold is the one wait
+/// nothing can cut short, so until the process is restarted the runner takes
+/// no turns at all.
 const MAX_USAGE_HOLD: u64 = 7 * 24 * 3600;
 
 /// The gap after a turn that ran, after one that failed, and before the first
@@ -874,7 +874,7 @@ fn hold(usage_limit: Option<u64>, idle: Option<u32>, now: u64) -> (u64, bool) {
     }
 }
 
-/// When the usage window is exhausted, Anthropic reports the epoch at which it
+/// When the usage window is exhausted, the log names the epoch at which it
 /// reopens; wait for that instead of burning turns until then. Otherwise pause
 /// just long enough to keep a failing run from spinning the loop.
 fn sleep(
@@ -1258,7 +1258,7 @@ mod tests {
         assert_eq!(hold(Some(now + 3600), None, now), (3660, true));
         // One that already reopened is no hold at all.
         assert_eq!(hold(Some(now - 1), None, now), (TURN_GAP, false));
-        // A weekly window is the widest Anthropic reports, and lands right at
+        // A weekly window is the widest a subscription has, and lands right at
         // the cap rather than being clipped by it.
         assert_eq!(
             hold(Some(now + MAX_USAGE_HOLD - 60), None, now),
