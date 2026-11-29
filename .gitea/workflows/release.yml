@@ -20,11 +20,13 @@ jobs:
         persist-credentials: false
     - name: Login to registry
       run: if [ -n "${DOCKER_USERNAME:-}" ]; then echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; else echo "DOCKER_USERNAME not set; skipping docker login"; fi
-    - name: Build image
-      run: docker build -t cilki/codemine:latest .
-    - name: Push image
-      run: version="$(git describe --tags --exact-match)"; docker tag cilki/codemine:latest "cilki/codemine:$version"; docker push cilki/codemine:latest; docker push "cilki/codemine:$version"
-    timeout-minutes: 30
+    - name: Set up QEMU
+      run: docker run --privileged --rm tonistiigi/binfmt --install all
+    - name: Set up buildx
+      run: docker buildx create --use
+    - name: Build and push image
+      run: version="$(git describe --tags --exact-match)"; docker buildx build --platform linux/amd64,linux/arm64 -t cilki/codemine:latest -t "cilki/codemine:$version" --push .
+    timeout-minutes: 60
   rust-release:
     runs-on: tcc-build
     container: rust:latest
