@@ -1,11 +1,11 @@
 [package]
 authors = ["cilki"]
-description = "Another software development harness"
+description = "Run your own cloud agent"
 edition = "2024"
 license = "Unlicense"
 name = "codemine"
 repository = "https://github.com/cilki/codemine"
-version = "0.2.0"
+version = "0.3.0"
 
 [dependencies]
 anyhow = "1"
@@ -16,22 +16,11 @@ cilki = { version = "0.2", features = [
 ] }
 fastrand = "2"
 libc = "0.2"
-# Only the blocking client, and rustls without its default provider: the
-# default pulls aws-lc-rs, whose build wants cmake, while `ring` builds with
-# the C compiler `rusqlite = ["bundled"]` already requires. `src/http.rs`
-# installs the provider.
 reqwest = { version = "0.13.5", default-features = false, features = [
   "blocking",
   "rustls-no-provider",
 ] }
-rusqlite = { version = "0.41.1", features = ["bundled"] }
-# The patch floor is the fix for RUSTSEC-2026-0349, which is a client-side
-# issue and so one the runner is exposed to: an attacker who answers one
-# connection attempt and drops it makes the client remember a classical key
-# exchange group for that server name and offer only that one afterwards,
-# costing the post-quantum confidentiality of every later connection to the
-# forge or the proxy. `^0.23` already resolves above it from scratch; stating
-# it keeps a `cargo update` from walking the lockfile back under it.
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = [
   "ring",
   "std",

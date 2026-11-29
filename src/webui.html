@@ -1,1825 +1,2661 @@
 <!doctype html>
 <html lang="en">
+
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>codemine</title>
-<link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<style>
-  /* Copper, following the cilki emblem palette's #c8__37 family. */
-  :root {
-    --accent: #c87137;
-    /* Steel, for every section and field heading: enough tint to read as a
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>codemine</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <style>
+    /* Copper, following the cilki emblem palette's #c8__37 family. */
+    :root {
+      --accent: #c87137;
+      /* Steel, for every section and field heading: enough tint to read as a
        heading, too desaturated to compete with the accent or with the
        colors the outcomes and stats carry. */
-    --label: #8ea9c1;
-  }
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  /* Several hidden elements are flex or grid boxes, whose display would
+      --label: #8ea9c1;
+    }
+
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    /* Several hidden elements are flex or grid boxes, whose display would
      otherwise outrank the attribute. */
-  [hidden] { display: none !important; }
-  body {
-    font-family: Arial, sans-serif;
-    color: #e8eaed;
-    background-color: rgb(38, 42, 43);
-    background-image:
-      linear-gradient(rgba(56, 60, 63, 0.5) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(56, 60, 63, 0.5) 1px, transparent 1px);
-    background-size: 80px 80px;
-    min-height: 100vh;
-    /* The grid squares light up inside #glow, which is anchored here so it
+    [hidden] {
+      display: none !important;
+    }
+
+    body {
+      font-family: Arial, sans-serif;
+      color: #e8eaed;
+      background-color: rgb(38, 42, 43);
+      background-image:
+        linear-gradient(rgba(56, 60, 63, 0.5) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(56, 60, 63, 0.5) 1px, transparent 1px);
+      background-size: 80px 80px;
+      min-height: 100vh;
+      /* The grid squares light up inside #glow, which is anchored here so it
        lines up with the background whatever the page scrolls to. */
-    position: relative;
-  }
-  #glow { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
-  /* Sized to sit inside the grid lines, which stay drawn over the fill. */
-  .glow-cell {
-    position: absolute; width: 79px; height: 79px;
-    background: rgba(200, 113, 55, 0.07);
-    opacity: 0;
-    animation: glow 3.2s ease-in-out forwards;
-  }
-  @keyframes glow { 40% { opacity: 1; } 100% { opacity: 0; } }
-  @media (prefers-reduced-motion: reduce) { #glow { display: none; } }
-  /* Above the glow layer, which shares the body's stacking context. Exactly
+      position: relative;
+    }
+
+    #glow {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      pointer-events: none;
+    }
+
+    /* Sized to sit inside the grid lines, which stay drawn over the fill. */
+    .glow-cell {
+      position: absolute;
+      width: 79px;
+      height: 79px;
+      background: rgba(200, 113, 55, 0.07);
+      opacity: 0;
+      animation: glow 3.2s ease-in-out forwards;
+    }
+
+    @keyframes glow {
+      40% {
+        opacity: 1;
+      }
+
+      100% {
+        opacity: 0;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      #glow {
+        display: none;
+      }
+    }
+
+    /* Above the glow layer, which shares the body's stacking context. Exactly
      as tall as the screen — a hard height, not a floor, so the turns and log
      panels get what the tiles leave and scroll inside themselves instead of
      growing the page past the fold. The bottom padding clears the floating
      buttons, which would otherwise sit on the log's corner. dvh keeps the
      fit true under a phone's toolbars. */
-  .container {
-    position: relative; max-width: 1100px; margin: 0 auto;
-    height: 100vh; height: 100dvh;
-    padding: 24px 16px 72px;
-    display: flex; flex-direction: column; gap: 16px;
-  }
-  .header { display: flex; align-items: center; justify-content: center; gap: 12px; }
-  .header .emblem { height: 124px; display: block; max-width: 100%; object-fit: contain; }
-  .disconnected { color: #e74c3c; font-size: 0.85em; }
-  .panel {
-    background: rgb(24, 26, 27);
-    border: 1px solid rgb(62, 68, 70);
-    border-radius: 8px;
-    padding: 16px;
-  }
-  .panel-title { text-transform: uppercase; letter-spacing: 1px; font-size: 0.75em; color: var(--label); margin-bottom: 10px; }
-  @keyframes pulse { 50% { opacity: 0.3; } }
-  .mono { font-family: "Courier New", monospace; }
-  .muted { color: #9aa0a6; }
-  .host-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
-  .host-grid .stat-label { margin-bottom: 4px; }
-  #host-name { text-transform: none; }
-  .host-value { font-family: "Courier New", monospace; font-size: 0.95em; word-break: break-word; }
-  .head-buttons { display: flex; gap: 8px; }
-  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; }
-  .stat { background: rgb(24, 26, 27); border: 1px solid rgb(62, 68, 70); border-radius: 8px; padding: 12px 16px; }
-  .stat-label { text-transform: uppercase; letter-spacing: 1px; font-size: 0.7em; color: var(--label); }
-  .stat-value { font-family: "Courier New", monospace; font-size: 1.4em; margin-top: 4px; }
-  /* The runner tile's label is the state, so the value can be the clock. */
-  #stat-state.running { color: #61afef; }
-  #stat-state.paused, #stat-state.rate_limited, #stat-state.off_hours,
-  #stat-state.usage_limit, #stat-state.unconfigured { color: #e67e22; }
-  /* Nothing on this page fixes it: the host's install has to change. */
-  #stat-state.incomplete_install { color: #e74c3c; }
-  /* Not a problem, just nothing to do: greyed rather than flagged. */
-  #stat-state.idle { color: #9aa0a6; }
-  #stat-completed { color: #2ecc71; }
-  #stat-skipped { color: #9aa0a6; }
-  #stat-failed { color: #e74c3c; }
-  #stat-tokens { color: #61afef; }
-  #stat-tokens[title] { cursor: help; }
-  .columns {
-    /* The log is the wide column: turn rows are short, log lines aren't. The
+    .container {
+      position: relative;
+      max-width: 1100px;
+      margin: 0 auto;
+      height: 100vh;
+      height: 100dvh;
+      padding: 24px 16px 72px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+    }
+
+    .header .emblem {
+      height: 124px;
+      display: block;
+      max-width: 100%;
+      object-fit: contain;
+    }
+
+    .disconnected {
+      color: #e74c3c;
+      font-size: 0.85em;
+    }
+
+    .panel {
+      background: rgb(24, 26, 27);
+      border: 1px solid rgb(62, 68, 70);
+      border-radius: 8px;
+      padding: 16px;
+    }
+
+    .panel-title {
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      font-size: 0.75em;
+      color: var(--label);
+      margin-bottom: 10px;
+    }
+
+    @keyframes pulse {
+      50% {
+        opacity: 0.3;
+      }
+    }
+
+    .mono {
+      font-family: "Courier New", monospace;
+    }
+
+    .muted {
+      color: #9aa0a6;
+    }
+
+    .host-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+    }
+
+    .host-grid .stat-label {
+      margin-bottom: 4px;
+    }
+
+    #host-name {
+      text-transform: none;
+    }
+
+    .host-value {
+      font-family: "Courier New", monospace;
+      font-size: 0.95em;
+      word-break: break-word;
+    }
+
+    .head-buttons {
+      display: flex;
+      gap: 8px;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+      gap: 12px;
+    }
+
+    .stat {
+      background: rgb(24, 26, 27);
+      border: 1px solid rgb(62, 68, 70);
+      border-radius: 8px;
+      padding: 12px 16px;
+    }
+
+    .stat-label {
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      font-size: 0.7em;
+      color: var(--label);
+    }
+
+    .stat-value {
+      font-family: "Courier New", monospace;
+      font-size: 1.4em;
+      margin-top: 4px;
+    }
+
+    /* The runner tile's label is the state, so the value can be the clock. */
+    #stat-state.running {
+      color: #61afef;
+    }
+
+    #stat-state.paused,
+    #stat-state.rate_limited,
+    #stat-state.off_hours,
+    #stat-state.usage_limit,
+    #stat-state.unconfigured {
+      color: #e67e22;
+    }
+
+    /* Nothing on this page fixes it: the host's install has to change. */
+    #stat-state.incomplete_install {
+      color: #e74c3c;
+    }
+
+    /* Not a problem, just nothing to do: greyed rather than flagged. */
+    #stat-state.idle {
+      color: #9aa0a6;
+    }
+
+    #stat-completed {
+      color: #2ecc71;
+    }
+
+    #stat-skipped {
+      color: #9aa0a6;
+    }
+
+    #stat-failed {
+      color: #e74c3c;
+    }
+
+    #stat-tokens {
+      color: #61afef;
+    }
+
+    #stat-tokens[title] {
+      cursor: help;
+    }
+
+    .columns {
+      /* The log is the wide column: turn rows are short, log lines aren't. The
        turns column is exactly as wide as the runner and past-hour tiles plus
        the gap between them: with the six tiles on one row each is
        (100% - 5*12px)/6, so two of them and their gap come to 100%/3 - 8px. */
-    display: grid; grid-template-columns: calc(100% / 3 - 8px) 1fr;
-    grid-template-rows: minmax(0, 1fr);
-    gap: 16px; flex: 1; min-height: 0;
-  }
-  .columns > .panel { display: flex; flex-direction: column; min-height: 0; }
-  #turns { flex: 1; min-height: 120px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
-  .turn { border: 1px solid rgb(62, 68, 70); border-radius: 6px; padding: 8px 10px; font-size: 0.9em; cursor: pointer; }
-  .turn:hover { border-color: var(--accent); }
-  .turn.selected { border-color: var(--accent); background: rgba(200, 113, 55, 0.08); }
-  .turn-top { display: flex; justify-content: space-between; gap: 8px; }
-  .turn-end { display: flex; align-items: center; gap: 8px; }
-  /* A queued turn has no log to show, so it doesn't invite a click. */
-  .turn.queued { cursor: default; border-style: dashed; }
-  .turn.queued:hover { border-color: rgb(62, 68, 70); }
-  .turn-meta a { color: inherit; }
-  /* Cancels the running turn from its own row. */
-  .turn-cancel {
-    padding: 0 6px; font-size: 1em; line-height: 1.25;
-    background: transparent; color: #9aa0a6; border-color: rgb(62, 68, 70);
-  }
-  .turn-cancel:hover { background: rgba(231, 76, 60, 0.12); border-color: #e74c3c; color: #e74c3c; }
-  .turn-meta { color: #9aa0a6; font-size: 0.85em; margin-top: 4px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .turn-meta .forge-icon { width: 1.1em; height: 1.1em; vertical-align: -0.2em; margin-right: 5px; }
-  .outcome { font-weight: bold; }
-  .outcome.running { color: #61afef; }
-  .outcome.running::before { content: "●"; margin-right: 6px; animation: pulse 1.5s infinite; }
-  .outcome.queued { color: var(--label); }
-  .outcome.completed { color: #2ecc71; }
-  .outcome.skipped { color: #9aa0a6; }
-  .outcome.failed { color: #e74c3c; }
-  .outcome.timeout { color: #e67e22; }
-  .outcome.canceled { color: #e67e22; }
-  /* What a completed turn opened, colored by what has become of it. */
-  .delivery { color: #61afef; text-decoration: none; margin-left: 6px; }
-  .delivery.merged { color: #a371f7; }
-  .delivery.closed { color: #e74c3c; text-decoration: line-through; }
-  /* One hue per task type, handed out by `badge`, so a turn's kind reads
+      display: grid;
+      grid-template-columns: calc(100% / 3 - 8px) 1fr;
+      grid-template-rows: minmax(0, 1fr);
+      gap: 16px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .columns>.panel {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    #turns {
+      flex: 1;
+      min-height: 120px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .turn {
+      border: 1px solid rgb(62, 68, 70);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 0.9em;
+      cursor: pointer;
+    }
+
+    .turn:hover {
+      border-color: var(--accent);
+    }
+
+    .turn.selected {
+      border-color: var(--accent);
+      background: rgba(200, 113, 55, 0.08);
+    }
+
+    .turn-top {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .turn-end {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* A queued turn has no log to show, so it doesn't invite a click. */
+    .turn.queued {
+      cursor: default;
+      border-style: dashed;
+    }
+
+    .turn.queued:hover {
+      border-color: rgb(62, 68, 70);
+    }
+
+    .turn-meta a {
+      color: inherit;
+    }
+
+    /* Cancels the running turn from its own row. */
+    .turn-cancel {
+      padding: 0 6px;
+      font-size: 1em;
+      line-height: 1.25;
+      background: transparent;
+      color: #9aa0a6;
+      border-color: rgb(62, 68, 70);
+    }
+
+    .turn-cancel:hover {
+      background: rgba(231, 76, 60, 0.12);
+      border-color: #e74c3c;
+      color: #e74c3c;
+    }
+
+    .turn-meta {
+      color: #9aa0a6;
+      font-size: 0.85em;
+      margin-top: 4px;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .turn-meta .forge-icon {
+      width: 1.1em;
+      height: 1.1em;
+      vertical-align: -0.2em;
+      margin-right: 5px;
+    }
+
+    .outcome {
+      font-weight: bold;
+    }
+
+    .outcome.running {
+      color: #61afef;
+    }
+
+    .outcome.running::before {
+      content: "●";
+      margin-right: 6px;
+      animation: pulse 1.5s infinite;
+    }
+
+    .outcome.queued {
+      color: var(--label);
+    }
+
+    .outcome.completed {
+      color: #2ecc71;
+    }
+
+    .outcome.skipped {
+      color: #9aa0a6;
+    }
+
+    .outcome.failed {
+      color: #e74c3c;
+    }
+
+    .outcome.timeout {
+      color: #e67e22;
+    }
+
+    .outcome.canceled {
+      color: #e67e22;
+    }
+
+    /* What a completed turn opened, colored by what has become of it. */
+    .delivery {
+      color: #61afef;
+      text-decoration: none;
+      margin-left: 6px;
+    }
+
+    .delivery.merged {
+      color: #a371f7;
+    }
+
+    .delivery.closed {
+      color: #e74c3c;
+      text-decoration: line-through;
+    }
+
+    /* One hue per task type, handed out by `badge`, so a turn's kind reads
      before its text does. */
-  .task {
-    display: inline-block; padding: 1px 8px; border-radius: 999px;
-    font-size: 0.85em; font-weight: bold; letter-spacing: 0.3px;
-    color: hsl(var(--task-hue) 65% var(--task-light, 70%));
-    background: hsl(var(--task-hue) 65% var(--task-light, 70%) / 0.13);
-    border: 1px solid hsl(var(--task-hue) 65% var(--task-light, 70%) / 0.4);
-  }
-  /* A queued turn whose task isn't settled yet: no hue of its own. */
-  .task.any { color: #9aa0a6; background: rgba(154, 160, 166, 0.13); border: 1px solid rgba(154, 160, 166, 0.4); }
-  /* The log heading is small caps; keep its badge legible there. */
-  .panel-title .task { font-size: 0.95em; }
-  .panel-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  #log {
-    font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
-    font-size: 12px; line-height: 1.45; color: #b8bcbf;
-    white-space: pre-wrap; word-break: break-word;
-    flex: 1; min-height: 120px; overflow-y: auto;
-  }
-  /* Stacked, the two panels can't share one screen's height, so they take
+    .task {
+      display: inline-block;
+      padding: 1px 8px;
+      border-radius: 999px;
+      font-size: 0.85em;
+      font-weight: bold;
+      letter-spacing: 0.3px;
+      color: hsl(var(--task-hue) 65% var(--task-light, 70%));
+      background: hsl(var(--task-hue) 65% var(--task-light, 70%) / 0.13);
+      border: 1px solid hsl(var(--task-hue) 65% var(--task-light, 70%) / 0.4);
+    }
+
+    /* A queued turn whose task isn't settled yet: no hue of its own. */
+    .task.any {
+      color: #9aa0a6;
+      background: rgba(154, 160, 166, 0.13);
+      border: 1px solid rgba(154, 160, 166, 0.4);
+    }
+
+    /* The log heading is small caps; keep its badge legible there. */
+    .panel-title .task {
+      font-size: 0.95em;
+    }
+
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    #log {
+      font-family: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      color: #b8bcbf;
+      white-space: pre-wrap;
+      word-break: break-word;
+      flex: 1;
+      min-height: 120px;
+      overflow-y: auto;
+    }
+
+    /* Stacked, the two panels can't share one screen's height, so they take
      what they need and the page scrolls; each is still capped, so a long
      list can't bury the other one below the fold. */
-  @media (max-width: 800px) {
-    /* Back to a growing page: stacked panels can't share one screen. */
-    .container { height: auto; min-height: 100vh; min-height: 100dvh; }
-    .columns { grid-template-columns: 1fr; grid-template-rows: auto; flex: none; }
-    #turns, #log { flex: none; max-height: 60vh; }
-    .header .emblem { height: 84px; }
-    /* A long repo name drops the outcome onto its own line rather than
-       squeezing the badge. */
-    .turn-top { flex-wrap: wrap; }
-  }
+    @media (max-width: 800px) {
 
-  /* Settings */
-  .field { display: flex; flex-direction: column; gap: 4px; }
-  .field label { font-size: 0.75em; color: #9aa0a6; letter-spacing: 1px; }
-  .field input, .field select {
-    background: rgb(38, 42, 43); color: #e8eaed;
-    border: 1px solid rgb(62, 68, 70); border-radius: 6px;
-    padding: 7px 10px; font-size: 0.9em; font-family: inherit;
-  }
-  .field input:focus, .field select:focus { outline: none; border-color: var(--accent); }
-  .general-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
-  /* The top of the settings in two named groups: the numbers that hold turns
+      /* Back to a growing page: stacked panels can't share one screen. */
+      .container {
+        height: auto;
+        min-height: 100vh;
+        min-height: 100dvh;
+      }
+
+      .columns {
+        grid-template-columns: 1fr;
+        grid-template-rows: auto;
+        flex: none;
+      }
+
+      #turns,
+      #log {
+        flex: none;
+        max-height: 60vh;
+      }
+
+      .header .emblem {
+        height: 84px;
+      }
+
+      /* A long repo name drops the outcome onto its own line rather than
+       squeezing the badge. */
+      .turn-top {
+        flex-wrap: wrap;
+      }
+    }
+
+    /* Settings */
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field label {
+      font-size: 0.75em;
+      color: #9aa0a6;
+      letter-spacing: 1px;
+    }
+
+    .field input,
+    .field select {
+      background: rgb(38, 42, 43);
+      color: #e8eaed;
+      border: 1px solid rgb(62, 68, 70);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 0.9em;
+      font-family: inherit;
+    }
+
+    .field input:focus,
+    .field select:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .general-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 12px;
+    }
+
+    /* The top of the settings in two named groups: the numbers that hold turns
      back, then the switches for what the runner does around them. */
-  .group-title { text-transform: uppercase; letter-spacing: 1px; font-size: 0.7em; color: var(--label); margin: 14px 0 8px; }
-  .checks { display: flex; flex-wrap: wrap; gap: 8px 28px; }
-  #pause.active { border-color: #e67e22; color: #e67e22; }
-  #pause-note { font-size: 0.85em; color: #e67e22; }
-  /* Marks a heading whose tooltip explains it. */
-  .hint {
-    display: inline-flex; align-items: center; justify-content: center;
-    width: 16px; height: 16px; border-radius: 50%;
-    border: 1px solid #9aa0a6; color: #9aa0a6;
-    font-size: 0.7em; font-weight: normal; cursor: help;
-  }
-  /* The subscription's usage windows, one bar each. */
-  #proxy-usage { display: flex; flex-direction: column; gap: 6px; font-size: 0.85em; }
-  .usage { display: grid; grid-template-columns: 2em 1fr auto; align-items: center; gap: 10px; }
-  .usage-label { color: #9aa0a6; letter-spacing: 1px; }
-  .meter { height: 8px; border-radius: 4px; background: rgb(38, 42, 43); border: 1px solid rgb(62, 68, 70); overflow: hidden; }
-  .meter-fill { height: 100%; background: var(--accent); }
-  .meter-fill.warn { background: #f39c12; }
-  .meter-fill.err { background: #e74c3c; }
-  .usage-figure { font-family: "Courier New", monospace; }
-  /* The window's two ends sit on one row under their own checkbox label. */
-  .times { display: flex; align-items: center; gap: 8px; }
-  .times input { flex: 1; min-width: 0; }
-  .times input:disabled { opacity: 0.4; }
-  .forge { border: 1px solid rgb(62, 68, 70); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
-  .forge-head { display: flex; align-items: center; justify-content: space-between; }
-  .forge-head .name { font-weight: bold; display: flex; align-items: center; gap: 8px; }
-  .forge-icon { width: 18px; height: 18px; }
-  /* The forge dropdown sits in the card's head beside its brand mark, so it
+    .group-title {
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      font-size: 0.7em;
+      color: var(--label);
+      margin: 14px 0 8px;
+    }
+
+    .checks {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 28px;
+    }
+
+    #pause.active {
+      border-color: #e67e22;
+      color: #e67e22;
+    }
+
+    #pause-note {
+      font-size: 0.85em;
+      color: #e67e22;
+    }
+
+    /* Marks a heading whose tooltip explains it. */
+    .hint {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      border: 1px solid #9aa0a6;
+      color: #9aa0a6;
+      font-size: 0.7em;
+      font-weight: normal;
+      cursor: help;
+    }
+
+    /* The subscription's usage windows, one bar each. */
+    #proxy-usage {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 0.85em;
+    }
+
+    .usage {
+      display: grid;
+      grid-template-columns: 2em 1fr auto;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .usage-label {
+      color: #9aa0a6;
+      letter-spacing: 1px;
+    }
+
+    .meter {
+      height: 8px;
+      border-radius: 4px;
+      background: rgb(38, 42, 43);
+      border: 1px solid rgb(62, 68, 70);
+      overflow: hidden;
+    }
+
+    .meter-fill {
+      height: 100%;
+      background: var(--accent);
+    }
+
+    .meter-fill.warn {
+      background: #f39c12;
+    }
+
+    .meter-fill.err {
+      background: #e74c3c;
+    }
+
+    .usage-figure {
+      font-family: "Courier New", monospace;
+    }
+
+    /* The window's two ends sit on one row under their own checkbox label. */
+    .times {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .times input {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .times input:disabled {
+      opacity: 0.4;
+    }
+
+    .forge {
+      border: 1px solid rgb(62, 68, 70);
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .forge-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .forge-head .name {
+      font-weight: bold;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .forge-icon {
+      width: 18px;
+      height: 18px;
+    }
+
+    /* The forge dropdown sits in the card's head beside its brand mark, so it
      is dressed like a field without the field's label above it. */
-  .forge-head select {
-    background: rgb(38, 42, 43); color: #e8eaed;
-    border: 1px solid rgb(62, 68, 70); border-radius: 6px;
-    padding: 5px 8px; font-size: 0.9em; font-family: inherit; font-weight: bold;
-  }
-  .forge-head select:focus { outline: none; border-color: var(--accent); }
-  .check { display: flex; align-items: center; gap: 6px; font-size: 0.85em; color: #9aa0a6; }
-  .check input { accent-color: var(--accent); }
-  /* The repository picker is a matrix: one row per repository, one column
+    .forge-head select {
+      background: rgb(38, 42, 43);
+      color: #e8eaed;
+      border: 1px solid rgb(62, 68, 70);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 0.9em;
+      font-family: inherit;
+      font-weight: bold;
+    }
+
+    .forge-head select:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .check {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.85em;
+      color: #9aa0a6;
+    }
+
+    .check input {
+      accent-color: var(--accent);
+    }
+
+    /* The repository picker is a matrix: one row per repository, one column
      per task, each cell the task's badge as a toggle. The list can run to
      hundreds of rows and the sweep command to a dozen tasks, so the box
      scrolls both ways, with the task header and the repository names
      pinned so a toggle deep in the matrix still reads against both. It has
      a dialog to itself, and takes whatever height the dialog has left. */
-  .repos { flex: 0 1 auto; min-height: 0; overflow: auto; border: 1px solid rgb(62, 68, 70); border-radius: 6px; }
-  .repos:empty, .repos > .muted { display: block; padding: 8px 10px; border: none; }
-  .repos table { border-collapse: separate; border-spacing: 0; white-space: nowrap; }
-  .repos th, .repos td { padding: 3px 6px; text-align: left; font-weight: normal; }
-  .repos thead th { position: sticky; top: 0; background: rgb(24, 26, 27); z-index: 2; border-bottom: 1px solid rgb(62, 68, 70); }
-  .repos th:first-child, .repos td:first-child {
-    position: sticky; left: 0; background: rgb(24, 26, 27); z-index: 1;
-    border-right: 1px solid rgb(62, 68, 70); padding-right: 12px;
-  }
-  .repos thead th:first-child { z-index: 3; }
-  .repos .check { color: #e8eaed; font-size: 0.9em; }
-  .repo-cell { display: flex; align-items: center; gap: 10px; }
-  /* Queues a turn on the row's repository: a select, since its menu is the
+    .repos {
+      flex: 0 1 auto;
+      min-height: 0;
+      overflow: auto;
+      border: 1px solid rgb(62, 68, 70);
+      border-radius: 6px;
+    }
+
+    .repos:empty,
+    .repos>.muted {
+      display: block;
+      padding: 8px 10px;
+      border: none;
+    }
+
+    .repos table {
+      border-collapse: separate;
+      border-spacing: 0;
+      white-space: nowrap;
+    }
+
+    .repos th,
+    .repos td {
+      padding: 3px 6px;
+      text-align: left;
+      font-weight: normal;
+    }
+
+    .repos thead th {
+      position: sticky;
+      top: 0;
+      background: rgb(24, 26, 27);
+      z-index: 2;
+      border-bottom: 1px solid rgb(62, 68, 70);
+    }
+
+    .repos th:first-child,
+    .repos td:first-child {
+      position: sticky;
+      left: 0;
+      background: rgb(24, 26, 27);
+      z-index: 1;
+      border-right: 1px solid rgb(62, 68, 70);
+      padding-right: 12px;
+    }
+
+    .repos thead th:first-child {
+      z-index: 3;
+    }
+
+    .repos .check {
+      color: #e8eaed;
+      font-size: 0.9em;
+    }
+
+    .repo-cell {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    /* Queues a turn on the row's repository: a select, since its menu is the
      one kind the scrolling box can't clip, dressed as a small icon button.
      The icon is drawn over the select, which has no text of its own to show,
      and lets the pointer through to it. */
-  .queue-button { position: relative; display: inline-flex; flex: none; color: #e8eaed; }
-  .repos select.queue {
-    appearance: none;
-    background: rgb(62, 68, 70); color: #e8eaed;
-    border: 1px solid transparent; border-radius: 6px;
-    padding: 0; font-size: 0.8em; font-family: inherit; cursor: pointer;
-    /* Its own width would follow the longest task it offers, and leave the
+    .queue-button {
+      position: relative;
+      display: inline-flex;
+      flex: none;
+      color: #e8eaed;
+    }
+
+    .repos select.queue {
+      appearance: none;
+      background: rgb(62, 68, 70);
+      color: #e8eaed;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      padding: 0;
+      font-size: 0.8em;
+      font-family: inherit;
+      cursor: pointer;
+      /* Its own width would follow the longest task it offers, and leave the
        repository names in a ragged column. */
-    width: 26px; height: 22px;
-  }
-  .queue-button svg {
-    position: absolute; inset: 0; margin: auto;
-    width: 14px; height: 14px; pointer-events: none;
-  }
-  .repos select.queue:hover, .repos select.queue:focus { outline: none; border-color: var(--accent); }
-  .repos select.queue:not(:disabled):hover + svg, .repos select.queue:focus + svg { color: var(--accent); }
-  .repos select.queue:disabled { opacity: 0.4; cursor: default; border-color: transparent; }
-  .repos select.queue:disabled + svg { opacity: 0.4; }
-  .repos tr.off .check { color: #9aa0a6; text-decoration: line-through; }
-  /* A task toggle is the badge itself, as a button; off is dimmed, and a
+      width: 26px;
+      height: 22px;
+    }
+
+    .queue-button svg {
+      position: absolute;
+      inset: 0;
+      margin: auto;
+      width: 14px;
+      height: 14px;
+      pointer-events: none;
+    }
+
+    .repos select.queue:hover,
+    .repos select.queue:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    .repos select.queue:not(:disabled):hover+svg,
+    .repos select.queue:focus+svg {
+      color: var(--accent);
+    }
+
+    .repos select.queue:disabled {
+      opacity: 0.4;
+      cursor: default;
+      border-color: transparent;
+    }
+
+    .repos select.queue:disabled+svg {
+      opacity: 0.4;
+    }
+
+    .repos tr.off .check {
+      color: #9aa0a6;
+      text-decoration: line-through;
+    }
+
+    /* A task toggle is the badge itself, as a button; off is dimmed, and a
      header toggle that is on for some rows but not all is half-dimmed. */
-  .repos button.task { cursor: pointer; font-family: inherit; }
-  /* The generic button hover would recolor the badge copper; keep its hue
+    .repos button.task {
+      cursor: pointer;
+      font-family: inherit;
+    }
+
+    /* The generic button hover would recolor the badge copper; keep its hue
      and brighten the fill instead. */
-  .repos button.task:hover {
-    color: hsl(var(--task-hue) 65% var(--task-light, 70%));
-    background: hsl(var(--task-hue) 65% var(--task-light, 70%) / 0.3);
-    border-color: hsl(var(--task-hue) 65% var(--task-light, 70%));
-  }
-  .repos button.task.off { filter: saturate(0.25); opacity: 0.4; }
-  .repos button.task.partial { opacity: 0.7; }
-  .repos button.task[title] { cursor: help; }
-  .repos tr.off button.task { opacity: 0.25; filter: saturate(0.25); }
-  button {
-    background: rgb(62, 68, 70); color: #e8eaed; border: 1px solid transparent; border-radius: 6px;
-    padding: 8px 16px; font-size: 0.9em; font-family: inherit; cursor: pointer;
-  }
-  button:hover { background: rgba(200, 113, 55, 0.15); border-color: var(--accent); color: var(--accent); }
-  button.small { padding: 4px 10px; font-size: 0.8em; }
-  button:disabled { opacity: 0.4; pointer-events: none; }
-  /* Buttons that are only an icon; what they do is their tooltip. */
-  button.icon { display: inline-flex; align-items: center; justify-content: center; padding: 8px 10px; }
-  button.icon svg { display: block; width: 18px; height: 18px; }
-  button.icon.small { padding: 4px 6px; }
-  button.icon.small svg { width: 14px; height: 14px; }
-  /* The pause button carries both icons and shows the way it would go. */
-  #pause .resume-icon, #pause.active .pause-icon { display: none; }
-  #pause.active .resume-icon { display: block; }
-  /* The refresh icon turns while the listing loads; the spin says it is
+    .repos button.task:hover {
+      color: hsl(var(--task-hue) 65% var(--task-light, 70%));
+      background: hsl(var(--task-hue) 65% var(--task-light, 70%) / 0.3);
+      border-color: hsl(var(--task-hue) 65% var(--task-light, 70%));
+    }
+
+    .repos button.task.off {
+      filter: saturate(0.25);
+      opacity: 0.4;
+    }
+
+    .repos button.task.partial {
+      opacity: 0.7;
+    }
+
+    .repos button.task[title] {
+      cursor: help;
+    }
+
+    .repos tr.off button.task {
+      opacity: 0.25;
+      filter: saturate(0.25);
+    }
+
+    button {
+      background: rgb(62, 68, 70);
+      color: #e8eaed;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      padding: 8px 16px;
+      font-size: 0.9em;
+      font-family: inherit;
+      cursor: pointer;
+    }
+
+    button:hover {
+      background: rgba(200, 113, 55, 0.15);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    button.small {
+      padding: 4px 10px;
+      font-size: 0.8em;
+    }
+
+    button:disabled {
+      opacity: 0.4;
+      pointer-events: none;
+    }
+
+    /* Buttons that are only an icon; what they do is their tooltip. */
+    button.icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 8px 10px;
+    }
+
+    button.icon svg {
+      display: block;
+      width: 18px;
+      height: 18px;
+    }
+
+    button.icon.small {
+      padding: 4px 6px;
+    }
+
+    button.icon.small svg {
+      width: 14px;
+      height: 14px;
+    }
+
+    /* The pause button carries both icons and shows the way it would go. */
+    #pause .resume-icon,
+    #pause.active .pause-icon {
+      display: none;
+    }
+
+    #pause.active .resume-icon {
+      display: block;
+    }
+
+    /* The refresh icon turns while the listing loads; the spin says it is
      busy, so it isn't dimmed like other disabled buttons. */
-  #repos-refresh.loading { opacity: 1; }
-  #repos-refresh.loading svg { animation: spin 1s linear infinite; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  @media (prefers-reduced-motion: reduce) { #repos-refresh.loading svg { animation: none; } }
-  /* Unrunnable settings are marked on the field that fixes them, so the
+    #repos-refresh.loading {
+      opacity: 1;
+    }
+
+    #repos-refresh.loading svg {
+      animation: spin 1s linear infinite;
+    }
+
+    @keyframes spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      #repos-refresh.loading svg {
+        animation: none;
+      }
+    }
+
+    /* Unrunnable settings are marked on the field that fixes them, so the
      collapsed panel has to advertise that there is something to fix. */
-  .field input.invalid, .field select.invalid { border-color: #e74c3c; }
-  .repos.invalid { border-color: #e74c3c; }
-  /* The settings and the task matrix each live in a modal so they never
+    .field input.invalid,
+    .field select.invalid {
+      border-color: #e74c3c;
+    }
+
+    .repos.invalid {
+      border-color: #e74c3c;
+    }
+
+    /* The settings and the task matrix each live in a modal so they never
      overlap the main content, as wide as the page's own column. Dialogs
      don't inherit the body's color (the UA default is black), so the light
      text is restated here. */
-  dialog { color: #e8eaed; }
-  dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
-  dialog.panel {
-    width: min(1100px, calc(100vw - 32px));
-    max-height: 85vh; overflow-y: auto;
-    margin: auto;
-  }
-  /* The matrix scrolls inside its own box, under the pinned task header,
+    dialog {
+      color: #e8eaed;
+    }
+
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.6);
+    }
+
+    dialog.panel {
+      width: min(1100px, calc(100vw - 32px));
+      max-height: 85vh;
+      overflow-y: auto;
+      margin: auto;
+    }
+
+    /* The matrix scrolls inside its own box, under the pinned task header,
      rather than the dialog scrolling the header away. */
-  #tasks[open] { display: flex; flex-direction: column; gap: 10px; overflow: hidden; }
-  #tasks .panel-title { margin-bottom: 0; }
-  .tasks-foot { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 0.85em; min-height: 1.2em; }
-  .tasks-foot span:empty { display: none; }
-  .tasks-foot .save-status { margin-left: auto; }
-  .fabs { position: fixed; right: 16px; bottom: 16px; display: flex; gap: 8px; }
-  .fabs > * { box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5); }
-  .fabs .has-problems { border-color: #e74c3c; color: #e74c3c; }
-  /* The repo link, dressed as a button. */
-  #github-link {
-    display: flex; align-items: center; padding: 8px 10px;
-    background: rgb(62, 68, 70); color: #e8eaed;
-    border: 1px solid transparent; border-radius: 6px;
-  }
-  #github-link:hover { background: rgba(200, 113, 55, 0.15); border-color: var(--accent); color: var(--accent); }
-  #github-link svg { width: 18px; height: 18px; }
-  #settings-status { font-size: 0.85em; margin-top: 16px; min-height: 1.2em; }
-  .save-status.saving { color: #9aa0a6; }
-  .save-status.ok { color: #2ecc71; }
-  .save-status.err { color: #e74c3c; }
-  #proxy-card { margin: 16px 0; }
-  #proxy-card.invalid { outline: 1px solid #e74c3c; outline-offset: 4px; }
-  #signing-card { margin: 16px 0; }
-  #signing-card.invalid { outline: 1px solid #e74c3c; outline-offset: 4px; }
-  #signing-public {
-    width: 100%; box-sizing: border-box; resize: none; font-family: monospace; font-size: 0.8em;
-    background: rgb(40, 44, 46); color: #e8eaed; border: 1px solid rgb(62, 68, 70); border-radius: 6px;
-  }
-  .signing-where { font-size: 0.85em; margin: 4px 0 0; padding-left: 20px; }
-  .err-text { color: #e74c3c; font-size: 0.85em; }
-  /* A service's health — the proxy's, the forge's — as a dot beside the URL
+    #tasks[open] {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow: hidden;
+    }
+
+    #tasks .panel-title {
+      margin-bottom: 0;
+    }
+
+    .tasks-foot {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 16px;
+      font-size: 0.85em;
+      min-height: 1.2em;
+    }
+
+    .tasks-foot span:empty {
+      display: none;
+    }
+
+    .tasks-foot .save-status {
+      margin-left: auto;
+    }
+
+    .fabs {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      display: flex;
+      gap: 8px;
+    }
+
+    .fabs>* {
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+    }
+
+    .fabs .has-problems {
+      border-color: #e74c3c;
+      color: #e74c3c;
+    }
+
+    /* The repo link, dressed as a button. */
+    #github-link {
+      display: flex;
+      align-items: center;
+      padding: 8px 10px;
+      background: rgb(62, 68, 70);
+      color: #e8eaed;
+      border: 1px solid transparent;
+      border-radius: 6px;
+    }
+
+    #github-link:hover {
+      background: rgba(200, 113, 55, 0.15);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    #github-link svg {
+      width: 18px;
+      height: 18px;
+    }
+
+    #settings-status {
+      font-size: 0.85em;
+      margin-top: 16px;
+      min-height: 1.2em;
+    }
+
+    .save-status.saving {
+      color: #9aa0a6;
+    }
+
+    .save-status.ok {
+      color: #2ecc71;
+    }
+
+    .save-status.err {
+      color: #e74c3c;
+    }
+
+    #proxy-card {
+      margin: 16px 0;
+    }
+
+    #proxy-card.invalid {
+      outline: 1px solid #e74c3c;
+      outline-offset: 4px;
+    }
+
+    #signing-card {
+      margin: 16px 0;
+    }
+
+    #signing-card.invalid {
+      outline: 1px solid #e74c3c;
+      outline-offset: 4px;
+    }
+
+    #signing-public {
+      width: 100%;
+      box-sizing: border-box;
+      resize: none;
+      font-family: monospace;
+      font-size: 0.8em;
+      background: rgb(40, 44, 46);
+      color: #e8eaed;
+      border: 1px solid rgb(62, 68, 70);
+      border-radius: 6px;
+    }
+
+    .signing-where {
+      font-size: 0.85em;
+      margin: 4px 0 0;
+      padding-left: 20px;
+    }
+
+    .err-text {
+      color: #e74c3c;
+      font-size: 0.85em;
+    }
+
+    /* A service's health — the proxy's, the forge's — as a dot beside the URL
      it was probed at; what the probe found is the dot's tooltip. */
-  .health {
-    display: inline-block; width: 8px; height: 8px; border-radius: 50%;
-    margin-left: 5px; vertical-align: 0.05em; cursor: help; background: #9aa0a6;
-  }
-  .health.ok { background: #2ecc71; }
-  .health.warn { background: #f39c12; }
-  .health.err { background: #e74c3c; }
-  .muted[title] { cursor: help; }
-  /* The two keys share a row, and stack when the dialog is too narrow. */
-  .keys { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
-  #proxy-note { font-size: 0.85em; min-height: 1.2em; }
-</style>
+    .health {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-left: 5px;
+      vertical-align: 0.05em;
+      cursor: help;
+      background: #9aa0a6;
+    }
+
+    .health.ok {
+      background: #2ecc71;
+    }
+
+    .health.warn {
+      background: #f39c12;
+    }
+
+    .health.err {
+      background: #e74c3c;
+    }
+
+    .muted[title] {
+      cursor: help;
+    }
+
+    /* The two keys share a row, and stack when the dialog is too narrow. */
+    .keys {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+
+    #proxy-note {
+      font-size: 0.85em;
+      min-height: 1.2em;
+    }
+  </style>
 </head>
+
 <body>
-<div id="glow"></div>
-<div class="container">
-  <div class="header">
-    <img src="/emblem.svg" alt="codemine" class="emblem">
-    <span class="disconnected" id="disconnected" hidden>disconnected</span>
-  </div>
+  <div id="glow"></div>
+  <div class="container">
+    <div class="header">
+      <img src="/emblem.svg" alt="codemine" class="emblem">
+      <span class="disconnected" id="disconnected" hidden>disconnected</span>
+    </div>
 
-  <!-- Only shown once a host event arrives; a server built without the
+    <!-- Only shown once a host event arrives; a server built without the
        hostinfo feature never sends one and the panel stays hidden. -->
-  <div class="panel" id="host-panel" hidden>
-    <div class="panel-title">Host - <span id="host-name">–</span></div>
-    <div class="host-grid" id="host"><span class="muted">Loading…</span></div>
-  </div>
-
-  <div class="stats">
-    <div class="stat"><div class="stat-label" id="stat-state-label">Runner</div><div class="stat-value" id="stat-state">–</div></div>
-    <div class="stat"><div class="stat-label" id="stat-allowance-label">Rate limit</div><div class="stat-value" id="stat-allowance">–</div></div>
-    <div class="stat"><div class="stat-label">Completed</div><div class="stat-value" id="stat-completed">–</div></div>
-    <div class="stat"><div class="stat-label">Skipped</div><div class="stat-value" id="stat-skipped">–</div></div>
-    <div class="stat"><div class="stat-label">Failed</div><div class="stat-value" id="stat-failed">–</div></div>
-    <div class="stat"><div class="stat-label">Tokens</div><div class="stat-value" id="stat-tokens">–</div></div>
-  </div>
-
-  <div class="columns">
-    <div class="panel">
-      <div class="panel-title">Turns</div>
-      <div id="turns"><span class="muted">No turns yet.</span></div>
+    <div class="panel" id="host-panel" hidden>
+      <div class="panel-title">Host - <span id="host-name">–</span></div>
+      <div class="host-grid" id="host"><span class="muted">Loading…</span></div>
     </div>
-    <div class="panel">
-      <div class="panel-title" id="log-title">Log</div>
-      <pre id="log" class="muted"></pre>
-    </div>
-  </div>
 
-  <div class="fabs">
-    <a id="github-link" href="https://github.com/cilki/codemine" target="_blank" rel="noopener"
-       title="codemine on GitHub"><svg viewBox="0 0 24 24" fill="currentColor"><path/></svg></a>
-    <button type="button" class="icon" id="tasks-open" aria-label="Repositories and tasks" title="Repositories and tasks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg></button>
-    <button type="button" class="icon" id="settings-open" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
-  </div>
-  <dialog class="panel" id="settings">
-    <div class="panel-title panel-head"><span>Settings</span>
-      <span class="head-buttons">
-        <button type="button" class="small icon" id="pause" aria-label="pause"><svg class="pause-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg><svg class="resume-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3l14 9-14 9z"/></svg></button>
-        <button type="button" class="small icon" id="settings-close" aria-label="Close" title="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
-      </span></div>
-    <div id="pause-note" hidden></div>
-    <div class="group-title">Limits</div>
-    <div class="general-grid">
-      <div class="field" title="Skipped, failed, timed-out and cancelled turns don't count. Once the limit is reached, the next turn waits until the oldest completed task in the window is that many hours old.">
-        <label for="s-rate-tasks">At most N completed tasks per W hours</label>
-        <div class="times">
-          <input id="s-rate-tasks" type="number" min="1" step="1" placeholder="unlimited" aria-label="completed tasks">
-          <span class="muted">per</span>
-          <input id="s-rate-hours" type="number" min="1" max="24" step="1" placeholder="1" aria-label="hours">
-          <span class="muted">h</span>
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-label" id="stat-state-label">Runner</div>
+        <div class="stat-value" id="stat-state">–</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label" id="stat-allowance-label">Rate limit</div>
+        <div class="stat-value" id="stat-allowance">–</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Completed</div>
+        <div class="stat-value" id="stat-completed">–</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Skipped</div>
+        <div class="stat-value" id="stat-skipped">–</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Failed</div>
+        <div class="stat-value" id="stat-failed">–</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Tokens</div>
+        <div class="stat-value" id="stat-tokens">–</div>
+      </div>
+    </div>
+
+    <div class="columns">
+      <div class="panel">
+        <div class="panel-title">Turns</div>
+        <div id="turns"><span class="muted">No turns yet.</span></div>
+      </div>
+      <div class="panel">
+        <div class="panel-title" id="log-title">Log</div>
+        <pre id="log" class="muted"></pre>
+      </div>
+    </div>
+
+    <div class="fabs">
+      <a id="github-link" href="https://github.com/cilki/codemine" target="_blank" rel="noopener"
+        title="codemine on GitHub"><svg viewBox="0 0 24 24" fill="currentColor">
+          <path />
+        </svg></a>
+      <button type="button" class="icon" id="tasks-open" aria-label="Repositories and tasks"
+        title="Repositories and tasks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1" />
+          <rect x="14" y="3" width="7" height="7" rx="1" />
+          <rect x="14" y="14" width="7" height="7" rx="1" />
+          <rect x="3" y="14" width="7" height="7" rx="1" />
+        </svg></button>
+      <button type="button" class="icon" id="settings-open" aria-label="Settings" title="Settings"><svg
+          viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+          stroke-linejoin="round" aria-hidden="true">
+          <path
+            d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+          <circle cx="12" cy="12" r="3" />
+        </svg></button>
+    </div>
+    <dialog class="panel" id="settings">
+      <div class="panel-title panel-head"><span>Settings</span>
+        <span class="head-buttons">
+          <button type="button" class="small icon" id="pause" aria-label="pause"><svg class="pause-icon"
+              viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+              stroke-linejoin="round" aria-hidden="true">
+              <rect x="6" y="4" width="4" height="16" rx="1" />
+              <rect x="14" y="4" width="4" height="16" rx="1" />
+            </svg><svg class="resume-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6 3l14 9-14 9z" />
+            </svg></button>
+          <button type="button" class="small icon" id="settings-close" aria-label="Close" title="Close"><svg
+              viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+              stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6L6 18M6 6l12 12" />
+            </svg></button>
+        </span>
+      </div>
+      <div id="pause-note" hidden></div>
+      <div class="group-title">Limits</div>
+      <div class="general-grid">
+        <div class="field"
+          title="Skipped, failed, timed-out and cancelled turns don't count. Once the limit is reached, the next turn waits until the oldest completed task in the window is that many hours old.">
+          <label for="s-rate-tasks">At most N completed tasks per W hours</label>
+          <div class="times">
+            <input id="s-rate-tasks" type="number" min="1" step="1" placeholder="unlimited"
+              aria-label="completed tasks">
+            <span class="muted">per</span>
+            <input id="s-rate-hours" type="number" min="1" max="24" step="1" placeholder="1" aria-label="hours">
+            <span class="muted">h</span>
+          </div>
+        </div>
+        <div class="field"
+          title="While the bot has this many open PRs of its own on a repository, the tasks that would open another aren't drawn there. respond, rebase and review still run on it, and so does feature, which only files issues.">
+          <label for="s-max-open-prs">Open PRs per repository before holding back</label>
+          <input id="s-max-open-prs" type="number" min="1" max="20" step="1" placeholder="unlimited">
+        </div>
+        <div class="field"><label for="s-timeout">Turn timeout (minutes)</label><input id="s-timeout" type="number"
+            min="1"></div>
+        <div class="field">
+          <label class="check" for="s-schedule-enabled"><input type="checkbox" id="s-schedule-enabled">
+            Only start automatic turns between</label>
+          <div class="times">
+            <input id="s-schedule-start" type="time" aria-label="window opens">
+            <span class="muted">to</span>
+            <input id="s-schedule-end" type="time" aria-label="window closes">
+          </div>
         </div>
       </div>
-      <div class="field" title="While the bot has this many open PRs of its own on a repository, the tasks that would open another aren't drawn there. respond, rebase and review still run on it, and so does feature, which only files issues.">
-        <label for="s-max-open-prs">Open PRs per repository before holding back</label>
-        <input id="s-max-open-prs" type="number" min="1" max="20" step="1" placeholder="unlimited">
-      </div>
-      <div class="field"><label for="s-timeout">Turn timeout (minutes)</label><input id="s-timeout" type="number" min="1"></div>
-      <div class="field">
-        <label class="check" for="s-schedule-enabled"><input type="checkbox" id="s-schedule-enabled">
-          Only start automatic turns between</label>
-        <div class="times">
-          <input id="s-schedule-start" type="time" aria-label="window opens">
-          <span class="muted">to</span>
-          <input id="s-schedule-end" type="time" aria-label="window closes">
+      <div class="group-title">Behavior</div>
+      <div class="checks">
+        <div class="field"
+          title="A comment that opens a line with @bot followed by a task's name queues that task on the comment's repository, like the queue button in the tasks dialog.">
+          <label class="check" for="s-forge-commands"><input type="checkbox" id="s-forge-commands">
+            Accept commands from the forge</label>
+        </div>
+        <div class="field"
+          title="After a turn completes, add what the runner measured to the description of each PR and issue it opened.">
+          <label class="check" for="s-post-receipts"><input type="checkbox" id="s-post-receipts">
+            Add turn receipts to what turns open</label>
+        </div>
+        <div class="field"
+          title="Turns sign every commit with an SSH key kept in the workspace. Register its public half on the forge account as a signing key first: until then GitHub shows the commits as Unverified. The key appears below once this is ticked.">
+          <label class="check" for="s-sign-commits"><input type="checkbox" id="s-sign-commits">
+            Sign commits</label>
         </div>
       </div>
-    </div>
-    <div class="group-title">Behavior</div>
-    <div class="checks">
-      <div class="field" title="A comment that opens a line with @bot followed by a task's name (@bot docs — what to look at) queues that task on the comment's repository, like the queue button in the tasks dialog. Only comments from accounts with write access to the repository are taken, so anyone who can push can spend turns.">
-        <label class="check" for="s-forge-commands"><input type="checkbox" id="s-forge-commands">
-          Accept commands from the forge</label>
+      <div class="forge" id="proxy-card">
+        <div class="forge-head" title="Turns reach the model through CLIProxyAPI, which handles the credentials.">
+          <span class="name">CLIProxyAPI <span class="hint" aria-hidden="true">?</span></span>
+        </div>
+        <div class="field"><label for="s-model">Model</label>
+          <select id="s-model"></select>
+        </div>
+        <div class="field">
+          <label for="proxy-base-url">URL
+            <span class="health" id="proxy-health" role="img" aria-label="checking" title="checking…"></span></label>
+          <input id="proxy-base-url" placeholder="http://127.0.0.1:8317">
+        </div>
+        <div class="keys">
+          <div class="field"><label for="proxy-api-key">Client API key</label>
+            <input id="proxy-api-key" type="password" autocomplete="off">
+          </div>
+          <div class="field"><label for="proxy-management-key">Management key</label>
+            <input id="proxy-management-key" type="password" autocomplete="off">
+          </div>
+        </div>
+        <div id="proxy-usage" hidden></div>
+        <div class="muted" id="proxy-note"></div>
       </div>
-      <div class="field" title="After a turn completes, add what the runner measured to the description of each PR and issue it opened: the model, how long the turn ran, and the tokens it spent.">
-        <label class="check" for="s-post-receipts"><input type="checkbox" id="s-post-receipts">
-          Add turn receipts to what turns open</label>
+      <div class="forge" id="forge-card">
+        <div class="forge-head">
+          <span class="name"><svg class="forge-icon" id="f-icon" viewBox="0 0 24 24">
+              <path />
+            </svg>Forge</span>
+          <select id="f-kind" aria-label="forge"></select>
+        </div>
+        <div class="field"><label for="f-token">Token</label>
+          <input id="f-token" type="password" autocomplete="off">
+        </div>
+        <div class="field"><label for="f-url">URL
+            <span class="health" id="f-health" role="img" aria-label="forge checking" title="checking…"></span></label>
+          <input id="f-url">
+        </div>
       </div>
-      <div class="field" title="Turns sign every commit with an SSH key kept in the workspace. Register its public half on the forge account as a signing key first: until then GitHub shows the commits as Unverified. The key appears below once this is ticked.">
-        <label class="check" for="s-sign-commits"><input type="checkbox" id="s-sign-commits">
-          Sign commits</label>
+      <div class="forge" id="signing-card" hidden>
+        <div class="forge-head">
+          <span class="name">Commit signing key</span>
+        </div>
+        <div id="signing-key" hidden>
+          <div class="field"><label for="signing-public">Public key
+              <button type="button" class="small" id="signing-copy">copy</button></label>
+            <textarea id="signing-public" rows="2" readonly></textarea>
+          </div>
+          <ul class="muted signing-where">
+            <li>Gitea: Settings → SSH / GPG Keys → Add Key, then Verify it</li>
+            <li>GitHub: Settings → SSH and GPG keys → New SSH key, key type Signing Key</li>
+            <li>GitLab: Preferences → SSH Keys, usage type Signing</li>
+          </ul>
+        </div>
+        <div class="err-text" id="signing-error" hidden></div>
       </div>
-    </div>
-    <div class="forge" id="proxy-card">
-      <div class="forge-head" title="Turns reach the model through CLIProxyAPI, which holds the subscription logins (Claude, Codex, Antigravity) and keeps their tokens refreshed, so codemine and opencode never handle the credentials.">
-        <span class="name">CLIProxyAPI <span class="hint" aria-hidden="true">?</span></span>
-      </div>
-      <div class="field"><label for="s-model">Model</label>
-        <select id="s-model"></select>
-      </div>
-      <div class="field">
-        <label for="proxy-base-url">URL
-          <span class="health" id="proxy-health" role="img" aria-label="checking" title="checking…"></span></label>
-        <input id="proxy-base-url" placeholder="http://127.0.0.1:8317"></div>
-      <div class="keys">
-        <div class="field"><label for="proxy-api-key">Client API key</label>
-          <input id="proxy-api-key" type="password" autocomplete="off"></div>
-        <div class="field"><label for="proxy-management-key">Management key</label>
-          <input id="proxy-management-key" type="password" autocomplete="off"></div>
-      </div>
-      <div id="proxy-usage" hidden></div>
-      <div class="muted" id="proxy-note"></div>
-    </div>
-    <div class="forge" id="forge-card">
-      <div class="forge-head">
-        <span class="name"><svg class="forge-icon" id="f-icon" viewBox="0 0 24 24"><path/></svg>Forge</span>
-        <select id="f-kind" aria-label="forge"></select>
-      </div>
-      <div class="field"><label for="f-token">Token</label>
-        <input id="f-token" type="password" autocomplete="off"></div>
-      <div class="field"><label for="f-url">URL
-          <span class="health" id="f-health" role="img" aria-label="forge checking" title="checking…"></span></label>
-        <input id="f-url"></div>
-    </div>
-    <div class="forge" id="signing-card" hidden>
-      <div class="forge-head">
-        <span class="name">Commit signing key</span>
-      </div>
-      <div id="signing-key" hidden>
-        <div class="field"><label for="signing-public">Public key
-            <button type="button" class="small" id="signing-copy">copy</button></label>
-          <textarea id="signing-public" rows="2" readonly></textarea></div>
-        <ul class="muted signing-where">
-          <li>Gitea: Settings → SSH / GPG Keys → Add Key, then Verify it</li>
-          <li>GitHub: Settings → SSH and GPG keys → New SSH key, key type Signing Key</li>
-          <li>GitLab: Preferences → SSH Keys, usage type Signing</li>
-        </ul>
-      </div>
-      <div class="err-text" id="signing-error" hidden></div>
-    </div>
-    <div class="save-status" id="settings-status"></div>
-  </dialog>
-  <!-- Which tasks run on which repositories, and where a turn is queued by
+      <div class="save-status" id="settings-status"></div>
+    </dialog>
+    <!-- Which tasks run on which repositories, and where a turn is queued by
        hand. Apart from the settings because it is the part of them that is
        opened day to day, and wants the whole dialog's width. -->
-  <dialog class="panel" id="tasks">
-    <div class="panel-title panel-head"><span>Repositories and tasks</span>
-      <span class="head-buttons">
-        <button type="button" class="small icon" id="repos-refresh" aria-label="Reload repositories from the forge" title="Reload repositories from the forge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
-        <button type="button" class="small icon" id="tasks-close" aria-label="Close" title="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
-      </span></div>
-    <div class="field" id="repos-search" hidden>
-      <input id="repos-filter" type="search" placeholder="search repositories" aria-label="search repositories"></div>
-    <div class="repos" id="repos"><span class="muted">Not loaded.</span></div>
-    <div class="tasks-foot">
-      <span class="muted" id="repos-note"></span>
-      <span class="muted" id="queue-note"></span>
-      <span class="save-status" id="tasks-status"></span>
-    </div>
-  </dialog>
-</div>
+    <dialog class="panel" id="tasks">
+      <div class="panel-title panel-head"><span>Repositories and tasks</span>
+        <span class="head-buttons">
+          <button type="button" class="small icon" id="repos-refresh" aria-label="Reload repositories from the forge"
+            title="Reload repositories from the forge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+              <path d="M21 3v5h-5" />
+              <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+              <path d="M8 16H3v5" />
+            </svg></button>
+          <button type="button" class="small icon" id="tasks-close" aria-label="Close" title="Close"><svg
+              viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+              stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6L6 18M6 6l12 12" />
+            </svg></button>
+        </span>
+      </div>
+      <div class="field" id="repos-search" hidden>
+        <input id="repos-filter" type="search" placeholder="search repositories" aria-label="search repositories">
+      </div>
+      <div class="repos" id="repos"><span class="muted">Not loaded.</span></div>
+      <div class="tasks-foot">
+        <span class="muted" id="repos-note"></span>
+        <span class="muted" id="queue-note"></span>
+        <span class="save-status" id="tasks-status"></span>
+      </div>
+    </dialog>
+  </div>
 
-<script>
-  const $ = id => document.getElementById(id);
-  let state = null;
-  // The finished turns, pushed as an event of their own because the list is
-  // almost the whole of a status's bytes and moves only when a turn ends,
-  // where the status itself moves every token sample. Held apart from
-  // `state` for the same reason: a status event must not clear it, and named
-  // for the history rather than `turns`, which is already the id of the
-  // container the rows go in.
-  let turnHistory = [];
-  // What turns delivered: `states` maps forge:repo:kind:number to open,
-  // merged or closed.
-  let deliveryView = { states: {} };
-  // The turn (by its id) a cancel was sent for, so its button stays dead
-  // until that turn is gone and can't fire twice or hit its successor.
-  let canceling = null;
+  <script>
+    const $ = id => document.getElementById(id);
+    let state = null;
+    // The finished turns, pushed as an event of their own because the list is
+    // almost the whole of a status's bytes and moves only when a turn ends,
+    // where the status itself moves every token sample. Held apart from
+    // `state` for the same reason: a status event must not clear it, and named
+    // for the history rather than `turns`, which is already the id of the
+    // container the rows go in.
+    let turnHistory = [];
+    // What turns delivered: `states` maps forge:repo:kind:number to open,
+    // merged or closed.
+    let deliveryView = {states: {}};
+    // The turn (by its id) a cancel was sent for, so its button stays dead
+    // until that turn is gone and can't fire twice or hit its successor.
+    let canceling = null;
 
-  const tokenTotal = t => t.input + t.output + t.reasoning + t.cache_read + t.cache_write;
+    const tokenTotal = t => t.input + t.output + t.reasoning + t.cache_read + t.cache_write;
 
-  // rtk's figures are its own bytes/4 estimates of the command output it
-  // filtered, so the share is the reliable part and the counts approximate.
-  function rtkNote(r) {
-    if (!r.commands) return "no rtk savings recorded";
-    const saved = r.input - r.output;
-    const pct = r.input ? Math.round(saved / r.input * 100) : 0;
-    return "rtk saved ~" + fmtTokens(Math.max(saved, 0)) + " tokens (" + pct
-      + "% of " + fmtTokens(r.input) + " in command output) over "
-      + r.commands + (r.commands === 1 ? " command" : " commands")
-      + "\nestimated by rtk at 4 bytes per token";
-  }
+    // rtk's figures are its own bytes/4 estimates of the command output it
+    // filtered, so the share is the reliable part and the counts approximate.
+    function rtkNote(r) {
+      if (!r.commands) return "no rtk savings recorded";
+      const saved = r.input - r.output;
+      const pct = r.input ? Math.round(saved / r.input * 100) : 0;
+      return "rtk saved ~" + fmtTokens(Math.max(saved, 0)) + " tokens (" + pct
+        + "% of " + fmtTokens(r.input) + " in command output) over "
+        + r.commands + (r.commands === 1 ? " command" : " commands")
+        + "\nestimated by rtk at 4 bytes per token";
+    }
 
-  const tokenBreakdown = t =>
-    "input " + fmtTokens(t.input) + " · output " + fmtTokens(t.output)
+    const tokenBreakdown = t =>
+      "input " + fmtTokens(t.input) + " · output " + fmtTokens(t.output)
       + " · reasoning " + fmtTokens(t.reasoning)
       + " · cache " + fmtTokens(t.cache_read) + " read / "
       + fmtTokens(t.cache_write) + " write";
 
-  function fmtTokens(n) {
-    if (n >= 1e9) return (n / 1e9).toFixed(1) + "B";
-    if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
-    if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
-    return String(n);
-  }
-
-  function fmtBytes(n) {
-    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let u = 0;
-    while (n >= 1024 && u < units.length - 1) { n /= 1024; u++; }
-    return (u ? n.toFixed(1) : n) + " " + units[u];
-  }
-
-  // The two largest units that carry information, so a week of uptime reads
-  // as "7d 3h" rather than 171 hours.
-  function fmtDuration(secs) {
-    secs = Math.max(0, Math.round(secs));
-    const d = Math.floor(secs / 86400), h = Math.floor((secs % 86400) / 3600);
-    const m = Math.floor((secs % 3600) / 60), s = secs % 60;
-    if (d) return d + "d " + h + "h";
-    if (h) return h + "h " + m + "m";
-    if (m) return m + "m " + s + "s";
-    return s + "s";
-  }
-
-  // Just the largest unit, for the runner tile, where the value shares a
-  // small box with the state and a second figure only adds noise.
-  function fmtCoarse(secs) {
-    secs = Math.max(0, Math.round(secs));
-    if (secs >= 86400) return Math.floor(secs / 86400) + "d";
-    if (secs >= 3600) return Math.floor(secs / 3600) + "h";
-    if (secs >= 60) return Math.floor(secs / 60) + "m";
-    return secs + "s";
-  }
-
-  // Server time, extrapolated from the last response.
-  const serverNow = () => state.now + (Date.now() - state.received) / 1000;
-
-  // Outline every field the runner is waiting on, and clear the ones that
-  // were fixed. Values are never touched, so this is safe to run on the
-  // status poll while the form is being edited. Each dialog's button goes red
-  // for the problems its dialog fixes, with them as its tooltip: the
-  // repository picker's on the tasks button, every other one — those nothing
-  // in a form can fix included — on the settings button.
-  function markProblems(problems) {
-    for (const marked of document.querySelectorAll(".invalid")) {
-      marked.classList.remove("invalid");
-      marked.title = "";
+    function fmtTokens(n) {
+      if (n >= 1e9) return (n / 1e9).toFixed(1) + "B";
+      if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+      if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+      return String(n);
     }
-    for (const problem of problems) {
-      if (problem.field) {
-        const el = $(problem.field);
-        if (el) {
-          el.classList.add("invalid");
-          el.title = problem.message;
+
+    function fmtBytes(n) {
+      const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+      let u = 0;
+      while (n >= 1024 && u < units.length - 1) {n /= 1024; u++;}
+      return (u ? n.toFixed(1) : n) + " " + units[u];
+    }
+
+    // The two largest units that carry information, so a week of uptime reads
+    // as "7d 3h" rather than 171 hours.
+    function fmtDuration(secs) {
+      secs = Math.max(0, Math.round(secs));
+      const d = Math.floor(secs / 86400), h = Math.floor((secs % 86400) / 3600);
+      const m = Math.floor((secs % 3600) / 60), s = secs % 60;
+      if (d) return d + "d " + h + "h";
+      if (h) return h + "h " + m + "m";
+      if (m) return m + "m " + s + "s";
+      return s + "s";
+    }
+
+    // Just the largest unit, for the runner tile, where the value shares a
+    // small box with the state and a second figure only adds noise.
+    function fmtCoarse(secs) {
+      secs = Math.max(0, Math.round(secs));
+      if (secs >= 86400) return Math.floor(secs / 86400) + "d";
+      if (secs >= 3600) return Math.floor(secs / 3600) + "h";
+      if (secs >= 60) return Math.floor(secs / 60) + "m";
+      return secs + "s";
+    }
+
+    // Server time, extrapolated from the last response.
+    const serverNow = () => state.now + (Date.now() - state.received) / 1000;
+
+    // Outline every field the runner is waiting on, and clear the ones that
+    // were fixed. Values are never touched, so this is safe to run on the
+    // status poll while the form is being edited. Each dialog's button goes red
+    // for the problems its dialog fixes, with them as its tooltip: the
+    // repository picker's on the tasks button, every other one — those nothing
+    // in a form can fix included — on the settings button.
+    function markProblems(problems) {
+      for (const marked of document.querySelectorAll(".invalid")) {
+        marked.classList.remove("invalid");
+        marked.title = "";
+      }
+      for (const problem of problems) {
+        if (problem.field) {
+          const el = $(problem.field);
+          if (el) {
+            el.classList.add("invalid");
+            el.title = problem.message;
+          }
         }
       }
-    }
-    const picker = problem => problem.field === "repos";
-    // The buttons are bare icons, so their tooltip leads with what they open
-    // and the problems follow it.
-    for (const [button, own] of [["tasks-open", picker], ["settings-open", p => !picker(p)]]) {
-      const el = $(button);
-      const mine = problems.filter(own);
-      const name = el.getAttribute("aria-label");
-      el.classList.toggle("has-problems", mine.length > 0);
-      el.title = mine.length ? name + ": " + mine.map(p => p.message).join(" · ") : name;
-    }
-  }
-
-  // The running turn's elapsed time advances on its own between events, so
-  // it is redrawn on a local timer rather than waiting for the server to say
-  // something.
-  const STATES = {
-    starting: "starting", running: "running", sleeping: "sleeping",
-    idle: "idle", usage_limit: "usage limit", rate_limited: "rate limit",
-    off_hours: "off hours", unconfigured: "unconfigured",
-    incomplete_install: "incomplete install", paused: "paused",
-  };
-
-  // The states whose name doesn't say the whole of it, as the runner tile's
-  // tooltip. "idle" is the one that needs it most: it looks like "sleeping"
-  // but means the draw found nothing to do, which is where a runner sits
-  // once it has caught up — or when its enabled tasks never had any work.
-  const STATE_NOTES = {
-    idle: "every enabled task has nothing to do on any enabled repository",
-    sleeping: "pausing between turns",
-    off_hours: "outside the schedule's daily window; automatic turns wait, forge activity still starts one",
-    rate_limited: "the rate limit's window is full; waiting for its oldest completed task to age out",
-    usage_limit: "the model's usage window is exhausted",
-    unconfigured: "something in the settings has to be fixed first",
-    paused: "paused in the settings; no turn starts until it is resumed there",
-  };
-
-  // What the runner is doing, and for how much longer: the state names the
-  // tile, the countdown fills it. Redrawn on the clock so the wait ticks
-  // down between server events.
-  function renderRunnerState() {
-    const a = state.activity;
-    // A pause leaves the running turn to finish and holds everything after
-    // it, so it outranks whatever wait the runner was in when it was clicked
-    // (the runner takes a moment to say so itself) but not a running turn,
-    // nor a blocker, which resuming alone wouldn't clear.
-    const holds = !["running", "unconfigured", "incomplete_install"].includes(a.state);
-    const shown = state.paused && holds ? "paused" : a.state;
-    const value = $("stat-state");
-    $("stat-state-label").textContent = STATES[shown] || shown;
-    value.className = "stat-value " + shown;
-    // An incomplete install's note is what went wrong asking opencode, since
-    // that is the one thing the person fixing the host needs to know.
-    value.title = shown === "incomplete_install"
-      ? "opencode --version failed, so turns can't start: " + a.reason
-      : state.paused && shown === "running"
-        ? "paused in the settings: no turn starts after this one"
-        : STATE_NOTES[shown] || "";
-    // A rate limit counts down to the next turn, so its wait reads as
-    // negative time: "-5m" means five minutes until the runner goes again.
-    value.textContent = shown === "running"
-      ? fmtCoarse(serverNow() - a.started)
-      : shown !== "paused" && a.until
-        ? (shown === "rate_limited" ? "-" : "") + fmtCoarse(a.until - serverNow())
-        : "–";
-  }
-
-  // The rate limit's tile: completed tasks inside the window out of how
-  // many it allows; while it is full, the tooltip says how long until the
-  // oldest of them ages out (the runner tile counts that wait down too).
-  // Counted against the clock rather than the last event, so the figures
-  // move on their own as completions leave the window.
-  function renderAllowance() {
-    const w = state.allowance;
-    const label = $("stat-allowance-label"), value = $("stat-allowance");
-    if (!w) {
-      label.textContent = "Rate limit";
-      value.textContent = "∞";
-      value.title = "no rate limit: turns run back to back";
-      return;
-    }
-    const now = serverNow();
-    const span = w.hours * 3600;
-    const inside = w.completions.filter(t => t + span > now);
-    const per = w.hours === 1 ? "hour" : w.hours + " hours";
-    label.textContent = "Tasks per " + (w.hours === 1 ? "hour" : w.hours + "h");
-    let note = inside.length + " of " + w.tasks
-      + " completed tasks used in the last " + per;
-    if (inside.length >= w.tasks) {
-      // The server sends the newest `tasks` completions, so the first one
-      // still inside is the one whose ageing out frees the next slot.
-      const next = inside[inside.length - w.tasks] + span - now;
-      note += "; the next slot opens in " + fmtDuration(next);
-    }
-    value.textContent = inside.length + " / " + w.tasks;
-    value.title = note;
-  }
-
-  function renderClock() {
-    const a = state.activity;
-    renderRunnerState();
-    renderAllowance();
-    const elapsed = $("running-elapsed");
-    if (elapsed && a.state === "running") {
-      // Tokens sit beside the clock because the row's other slot is the
-      // turn's identity; they only move when a new sample lands. The runner
-      // keeps the last good sample up through a failed read, so a figure
-      // that is there never blinks out.
-      elapsed.textContent = fmtDuration(serverNow() - a.started)
-        + (a.tokens ? " · " + fmtTokens(tokenTotal(a.tokens)) + " tokens" : "");
-    }
-  }
-
-  const PAUSE_TIP = "Pause: let the running turn finish, then start no new turns — drawn, queued here, or asked for from the forge — until resumed. What is queued meanwhile waits. Not remembered across a restart.";
-  const RESUME_TIP = "Resume: let turns start again, beginning with whatever was queued while paused.";
-
-  function render() {
-    const a = state.activity;
-    markProblems(a.state === "unconfigured" ? a.problems : []);
-    // The proxy card's notes read the gate and the running turn off the
-    // status, so a status change repaints it too.
-    if (proxyHealth) renderProxy(proxyHealth);
-    // The pause is the runner's, not a turn's, so its button is always there
-    // and says which way it would go; the note spells out what a pause holds.
-    const pause = $("pause");
-    pause.classList.toggle("active", !!state.paused);
-    pause.setAttribute("aria-label", state.paused ? "resume" : "pause");
-    pause.title = state.paused ? RESUME_TIP : PAUSE_TIP;
-    $("pause-note").hidden = !state.paused;
-    $("pause-note").textContent = a.state === "running"
-      ? "Paused — the running turn will finish, and no turn starts after it."
-      : "Paused — no turn starts until resumed.";
-    renderClock();
-
-    $("stat-completed").textContent = state.totals.completed;
-    $("stat-skipped").textContent = state.totals.skipped;
-    $("stat-failed").textContent = state.totals.failed;
-    // The in-flight turn's tally is not in the totals yet, so it is added
-    // here; the stat then climbs during a turn instead of jumping at its end.
-    // Only a running activity carries these, so any other reads as none.
-    const running = a.tokens;
-    const spent = tokenTotal(state.totals.tokens)
-      + (running ? tokenTotal(running) : 0);
-    $("stat-tokens").textContent = spent ? fmtTokens(spent) : "–";
-    const rtk = { commands: 0, input: 0, output: 0 };
-    for (const r of [state.totals.rtk, a.rtk]) {
-      if (!r) continue;
-      rtk.commands += r.commands;
-      rtk.input += r.input;
-      rtk.output += r.output;
-    }
-    $("stat-tokens").title = rtkNote(rtk);
-
-    const rows = turnHistory.map(turn => {
-      const row = turnRow(turn.task, turn.repo, turn.forge, turn.outcome,
-        new Date(turn.started * 1000).toLocaleString(),
-        fmtDuration(turn.duration_secs) +
-          (turn.tokens ? " · " + fmtTokens(tokenTotal(turn.tokens)) + " tokens" : ""));
-      row.className = "turn" + (viewing === turn.id ? " selected" : "");
-      // Clicking a turn shows its full log; clicking again goes back to live.
-      row.onclick = () => viewing === turn.id ? viewLive() : viewTurn(turn);
-      if (turn.tokens) row.title = tokenBreakdown(turn.tokens);
-      const opened = (turn.deliveries || []).map(d => deliveryLink(turn, d));
-      if (opened.length) row.querySelector(".turn-meta").firstChild.append(...opened);
-      return row;
-    });
-    // The in-flight turn leads the finished ones; its log is the live tail,
-    // so clicking it goes there. The elapsed time ticks from renderClock.
-    if (a.state === "running") {
-      const row = turnRow(a.task, a.repo, a.forge, "running",
-        new Date(a.started * 1000).toLocaleString(), "");
-      // The live log is this turn's log, so the row reads as selected while
-      // nothing older is being viewed.
-      if (viewing === null) row.className = "turn selected";
-      row.querySelector(".turn-meta").lastChild.id = "running-elapsed";
-      if (running) row.title = tokenBreakdown(running);
-      row.onclick = viewLive;
-      row.querySelector(".turn-end").append(cancelButton(a.id));
-      rows.unshift(row);
-    }
-    // What is waiting for a turn sits above it all, the next to run nearest
-    // the running one: the list reads newest first, and these are newer
-    // still. Pairs asked for by name are taken ahead of forge notifications.
-    const waiting = [...(state.requested || []), ...(state.notified || [])];
-    rows.unshift(...waiting.map(queuedRow).reverse());
-    if (rows.length) $("turns").replaceChildren(...rows);
-    else $("turns").replaceChildren(Object.assign(document.createElement("span"),
-      { className: "muted", textContent: "No turns yet." }));
-  }
-
-  // A turn that is waiting for the runner: one asked for by name — from the
-  // tasks dialog, or by a forge comment, which then says who asked and links
-  // to where — or a repository a forge notification landed on, whose task is
-  // only settled when its turn starts.
-  function queuedRow(entry) {
-    let origin = "forge notification";
-    if (entry.task) origin = "requested";
-    if (entry.focus) {
-      origin = "asked by @" + entry.focus.author;
-      if (/^https?:\/\//.test(entry.focus.url)) {
-        origin = Object.assign(document.createElement("a"), {
-          href: entry.focus.url, target: "_blank", rel: "noopener", textContent: origin,
-        });
+      const picker = problem => problem.field === "repos";
+      // The buttons are bare icons, so their tooltip leads with what they open
+      // and the problems follow it.
+      for (const [button, own] of [["tasks-open", picker], ["settings-open", p => !picker(p)]]) {
+        const el = $(button);
+        const mine = problems.filter(own);
+        const name = el.getAttribute("aria-label");
+        el.classList.toggle("has-problems", mine.length > 0);
+        el.title = mine.length ? name + ": " + mine.map(p => p.message).join(" · ") : name;
       }
     }
-    const row = turnRow(entry.task, entry.repo, entry.forge, "queued", origin, "");
-    row.className = "turn queued";
-    row.title = entry.focus?.text
-      || (entry.task ? "" : "review or respond, whichever the notification turns out to need");
-    return row;
-  }
 
-  // The running turn's cancel, on its own row. The turn's end comes back
-  // over the event stream; the button only asks. It goes dead for this turn
-  // on the click, and a failed request revives it.
-  function cancelButton(id) {
-    const button = Object.assign(document.createElement("button"), {
-      type: "button", className: "turn-cancel", textContent: "×",
-      title: "cancel this turn", disabled: id === canceling,
-    });
-    button.setAttribute("aria-label", "cancel this turn");
-    button.onclick = event => {
-      // The row's own click would switch the log to the live tail.
-      event.stopPropagation();
-      canceling = id;
-      render();
-      fetch("/api/cancel", { method: "POST" }).then(response => {
-        if (!response.ok) throw response;
-      }).catch(() => { canceling = null; render(); });
+    // The running turn's elapsed time advances on its own between events, so
+    // it is redrawn on a local timer rather than waiting for the server to say
+    // something.
+    const STATES = {
+      starting: "starting", running: "running", sleeping: "sleeping",
+      idle: "idle", usage_limit: "usage limit", rate_limited: "rate limit",
+      off_hours: "off hours", unconfigured: "unconfigured",
+      incomplete_install: "incomplete install", paused: "paused",
     };
-    return button;
-  }
 
-  // A link to a PR or issue a turn opened, colored by what became of it.
-  // Clicking it opens the forge rather than the turn's log.
-  function deliveryLink(turn, d) {
-    const key = [turn.forge, turn.repo, d.kind, d.number].join(":");
-    const status = deliveryView.states[key] || "open";
-    const link = Object.assign(document.createElement("a"), {
-      className: "delivery " + status,
-      href: d.url,
-      target: "_blank",
-      rel: "noopener",
-      textContent: (d.kind === "pr" ? "PR #" : "issue #") + d.number,
-      title: (d.kind === "pr" ? "PR" : "issue") + " " + status,
-    });
-    link.onclick = event => event.stopPropagation();
-    return link;
-  }
+    // The states whose name doesn't say the whole of it, as the runner tile's
+    // tooltip. "idle" is the one that needs it most: it looks like "sleeping"
+    // but means the draw found nothing to do, which is where a runner sits
+    // once it has caught up — or when its enabled tasks never had any work.
+    const STATE_NOTES = {
+      idle: "every enabled task has nothing to do on any enabled repository",
+      sleeping: "pausing between turns",
+      off_hours: "outside the schedule's daily window; automatic turns wait, forge activity still starts one",
+      rate_limited: "the rate limit's window is full; waiting for its oldest completed task to age out",
+      usage_limit: "the model's usage window is exhausted",
+      unconfigured: "something in the settings has to be fixed first",
+      paused: "paused in the settings; no turn starts until it is resumed there",
+    };
 
-  // A hue per task type, spaced around the wheel so the tasks the sweep
-  // command lists next to each other land far apart. Hues are handed out in
-  // pool order and remembered, so a task keeps its color across the page;
-  // past the palette they come back a shade deeper, which keeps every task
-  // distinct however many a sweep command grows to define.
-  const TASK_HUES = [205, 30, 155, 330, 265, 95, 0, 180, 240, 55, 300, 120];
-  const taskHues = new Map();
-
-  // A badge is a span wherever it is only read; the repository matrix asks
-  // for a button, which it is then free to toggle.
-  function badge(slug, tag = "span") {
-    if (!taskHues.has(slug)) taskHues.set(slug, taskHues.size);
-    const rank = taskHues.get(slug);
-    const el = document.createElement(tag);
-    el.className = "task";
-    el.textContent = slug;
-    el.style.setProperty("--task-hue", TASK_HUES[rank % TASK_HUES.length]);
-    el.style.setProperty("--task-light",
-      70 - 18 * Math.floor(rank / TASK_HUES.length) + "%");
-    return el;
-  }
-
-  // The forge as its brand mark: the turn's own facts are what the meta line
-  // is for, and the name is still there on hover. `FORGE_ICONS` is the same
-  // table the settings card draws from; a forge without one keeps its name.
-  function forgeIcon(forge) {
-    const icon = FORGE_ICONS[forge];
-    if (!icon) return forge + " · ";
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("class", "forge-icon");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("fill", icon.color);
-    const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
-    title.textContent = forge;
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", icon.path);
-    svg.append(title, path);
-    return svg;
-  }
-
-  // One row of the turns list. `when` is text or a node; a row with no task
-  // is a queued notification, which gets a pill of no hue in its place.
-  function turnRow(task, repo, forge, outcome, when, cost) {
-    const row = document.createElement("div");
-    row.className = "turn";
-    const top = document.createElement("div");
-    top.className = "turn-top";
-    const title = document.createElement("span");
-    title.append(
-      task ? badge(task) : Object.assign(document.createElement("span"),
-        { className: "task any", textContent: "activity" }),
-      " on " + repo);
-    // The outcome's side of the row, where the running turn's cancel joins it.
-    const end = document.createElement("span");
-    end.className = "turn-end";
-    end.append(Object.assign(document.createElement("span"),
-      { className: "outcome " + outcome, textContent: outcome }));
-    top.append(title, end);
-    const meta = document.createElement("div");
-    meta.className = "turn-meta";
-    const stamp = document.createElement("span");
-    stamp.append(forgeIcon(forge), when);
-    meta.append(stamp,
-      Object.assign(document.createElement("span"), { textContent: cost }));
-    row.append(top, meta);
-    return row;
-  }
-
-  // ---- Log rendering ----
-  // Logs come off a terminal-oriented tool, so SGR escapes are rendered as
-  // colors and everything else terminal-shaped (cursor moves, OSC titles) is
-  // dropped.
-
-  // The standard 16 colors, tuned for the dark background.
-  const ANSI16 = [
-    "#5c6370", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d7dae0",
-    "#7f848e", "#ff7a85", "#a9dc76", "#ffd866", "#78c6ff", "#d88fff", "#66d9e8", "#ffffff",
-  ];
-
-  function ansi256(n) {
-    if (n < 16) return ANSI16[n];
-    if (n < 232) {
-      const level = i => (i ? i * 40 + 55 : 0);
-      n -= 16;
-      return `rgb(${level(Math.floor(n / 36))},${level(Math.floor(n / 6) % 6)},${level(n % 6)})`;
+    // What the runner is doing, and for how much longer: the state names the
+    // tile, the countdown fills it. Redrawn on the clock so the wait ticks
+    // down between server events.
+    function renderRunnerState() {
+      const a = state.activity;
+      // A pause leaves the running turn to finish and holds everything after
+      // it, so it outranks whatever wait the runner was in when it was clicked
+      // (the runner takes a moment to say so itself) but not a running turn,
+      // nor a blocker, which resuming alone wouldn't clear.
+      const holds = !["running", "unconfigured", "incomplete_install"].includes(a.state);
+      const shown = state.paused && holds ? "paused" : a.state;
+      const value = $("stat-state");
+      $("stat-state-label").textContent = STATES[shown] || shown;
+      value.className = "stat-value " + shown;
+      // An incomplete install's note is what went wrong asking opencode, since
+      // that is the one thing the person fixing the host needs to know.
+      value.title = shown === "incomplete_install"
+        ? "opencode --version failed, so turns can't start: " + a.reason
+        : state.paused && shown === "running"
+          ? "paused in the settings: no turn starts after this one"
+          : STATE_NOTES[shown] || "";
+      // A rate limit counts down to the next turn, so its wait reads as
+      // negative time: "-5m" means five minutes until the runner goes again.
+      value.textContent = shown === "running"
+        ? fmtCoarse(serverNow() - a.started)
+        : shown !== "paused" && a.until
+          ? (shown === "rate_limited" ? "-" : "") + fmtCoarse(a.until - serverNow())
+          : "–";
     }
-    const gray = (n - 232) * 10 + 8;
-    return `rgb(${gray},${gray},${gray})`;
-  }
 
-  function applySgr(style, params) {
-    const codes = params.split(";").map(s => Number(s || "0"));
-    for (let i = 0; i < codes.length; i++) {
-      const code = codes[i];
-      if (code === 0) Object.assign(style, { fg: null, bg: null, bold: false, dim: false, italic: false, underline: false });
-      else if (code === 1) style.bold = true;
-      else if (code === 2) style.dim = true;
-      else if (code === 3) style.italic = true;
-      else if (code === 4) style.underline = true;
-      else if (code === 22) style.bold = style.dim = false;
-      else if (code === 23) style.italic = false;
-      else if (code === 24) style.underline = false;
-      else if (code === 39) style.fg = null;
-      else if (code === 49) style.bg = null;
-      else if (code >= 30 && code <= 37) style.fg = ANSI16[code - 30];
-      else if (code >= 90 && code <= 97) style.fg = ANSI16[code - 82];
-      else if (code >= 40 && code <= 47) style.bg = ANSI16[code - 40];
-      else if (code >= 100 && code <= 107) style.bg = ANSI16[code - 92];
-      else if (code === 38 || code === 48) {
-        // Extended colors: 38;5;n and 38;2;r;g;b, likewise for 48.
-        const target = code === 38 ? "fg" : "bg";
-        if (codes[i + 1] === 5) { style[target] = ansi256(codes[i + 2] ?? 0); i += 2; }
-        else if (codes[i + 1] === 2) { style[target] = `rgb(${codes[i + 2] ?? 0},${codes[i + 3] ?? 0},${codes[i + 4] ?? 0})`; i += 4; }
-        else break;
-      }
-    }
-  }
-
-  // Every escape sequence is consumed; only the SGR ones (first group) style
-  // the text that follows.
-  const ANSI_RE = /\x1b(?:\[([0-9;]*)m|\[[0-9;?]*[ -\/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])/g;
-
-  function renderLog(el, text) {
-    // A carriage return overwrites its line, the way spinners and progress
-    // bars use it; only what each line ends up as is kept.
-    text = text.replace(/\r\n/g, "\n").replace(/[^\n\r]*\r/g, "");
-    const style = { fg: null, bg: null, bold: false, dim: false, italic: false, underline: false };
-    const nodes = [];
-    let last = 0;
-    const flush = end => {
-      if (end <= last) return;
-      const chunk = text.slice(last, end);
-      if (!style.fg && !style.bg && !style.bold && !style.dim && !style.italic && !style.underline) {
-        nodes.push(document.createTextNode(chunk));
+    // The rate limit's tile: completed tasks inside the window out of how
+    // many it allows; while it is full, the tooltip says how long until the
+    // oldest of them ages out (the runner tile counts that wait down too).
+    // Counted against the clock rather than the last event, so the figures
+    // move on their own as completions leave the window.
+    function renderAllowance() {
+      const w = state.allowance;
+      const label = $("stat-allowance-label"), value = $("stat-allowance");
+      if (!w) {
+        label.textContent = "Rate limit";
+        value.textContent = "∞";
+        value.title = "no rate limit: turns run back to back";
         return;
       }
-      const span = document.createElement("span");
-      if (style.fg) span.style.color = style.fg;
-      if (style.bg) span.style.backgroundColor = style.bg;
-      if (style.bold) span.style.fontWeight = "bold";
-      if (style.dim) span.style.opacity = "0.6";
-      if (style.italic) span.style.fontStyle = "italic";
-      if (style.underline) span.style.textDecoration = "underline";
-      span.textContent = chunk;
-      nodes.push(span);
-    };
-    for (const match of text.matchAll(ANSI_RE)) {
-      flush(match.index);
-      last = match.index + match[0].length;
-      if (match[1] !== undefined) applySgr(style, match[1]);
-    }
-    flush(text.length);
-    el.replaceChildren(...nodes);
-  }
-
-  // The live tail, or a finished turn's full log when one is selected;
-  // `viewing` holds the selected turn's id.
-  let liveLog = "";
-  let viewing = null;
-
-  // How much of a running turn's log the live view keeps, matching the
-  // window the server restates from. The stream sends only what the agent
-  // appended, so the trailing edge is grown here and the leading edge
-  // dropped; without the trim a page left open for a long turn would hold
-  // the whole thing.
-  const LOG_WINDOW = 16 * 1024;
-
-  // Stay pinned to the bottom unless the reader has scrolled up to look at
-  // something.
-  function setLog(text) {
-    liveLog = text;
-    if (viewing !== null) return;
-    const log = $("log");
-    const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
-    renderLog(log, text);
-    if (follow) log.scrollTop = log.scrollHeight;
-  }
-
-  async function viewTurn(turn) {
-    viewing = turn.id;
-    $("log-title").replaceChildren("Log — ", badge(turn.task), " on " + turn.repo);
-    render();
-    let text;
-    try {
-      const res = await fetch(`/api/turns/${turn.id}/log`);
-      text = await res.text();
-      if (!res.ok) throw new Error(text || res.status);
-    } catch (err) {
-      text = String(err.message || err);
-    }
-    // Ignore a fetch that finished after the reader moved on.
-    if (viewing !== turn.id) return;
-    renderLog($("log"), text);
-    $("log").scrollTop = 0;
-  }
-
-  function viewLive() {
-    viewing = null;
-    $("log-title").textContent = "Log";
-    render();
-    setLog(liveLog);
-    $("log").scrollTop = $("log").scrollHeight;
-  }
-
-  function renderHost(h) {
-    const memory = h.mem_total
-      ? fmtBytes(h.mem_total - h.mem_available) + " / " + fmtBytes(h.mem_total) : "–";
-    // The workspace's filesystem: used against its size, like memory. Free
-    // space is what an unprivileged writer may take, so the used figure
-    // carries the root reserve with it.
-    const storage = h.disk_total
-      ? fmtBytes(h.disk_total - h.disk_available) + " / " + fmtBytes(h.disk_total) : "–";
-    const temp = h.temp_c == null ? "" : " (" + Math.round(h.temp_c) + " °C)";
-    const items = [
-      ["ip", h.ip || "–"],
-      ["cpu", Math.round(h.cpu_usage) + "%" + temp],
-      ["memory", memory],
-      ["storage", storage],
-      ["uptime", fmtDuration(h.uptime_secs)],
-    ];
-    $("host-panel").hidden = false;
-    $("host-name").textContent = h.hostname || "–";
-    if (h.hostname) document.title = "codemine - " + h.hostname;
-    $("host").replaceChildren(...items.map(([label, value]) => {
-      const item = document.createElement("div");
-      item.append(
-        Object.assign(document.createElement("div"),
-          { className: "stat-label", textContent: label }),
-        Object.assign(document.createElement("div"),
-          { className: "host-value", textContent: value }));
-      return item;
-    }));
-  }
-
-  // The server pushes status on every change, and the log and host details
-  // as they move; EventSource reconnects on its own, so a dropped stream
-  // only shows up as the disconnected marker until it comes back — and the
-  // reconnected stream opens with a `log` event, so a tail that drifted
-  // while the connection was down is replaced rather than appended to.
-  function listen() {
-    const events = new EventSource("/api/events");
-    events.addEventListener("status", event => {
-      state = JSON.parse(event.data);
-      state.received = Date.now();
-      render();
-    });
-    // Sent ahead of the first status and then only when a turn finishes, so
-    // the rows are repainted here rather than on every status event.
-    events.addEventListener("turns", event => {
-      turnHistory = JSON.parse(event.data);
-      if (state) render();
-    });
-    // Sent when a turn ends or a recheck finds a PR merged or closed.
-    events.addEventListener("deliveries", event => {
-      deliveryView = JSON.parse(event.data);
-      if (state) render();
-    });
-    events.addEventListener("log", event => setLog(JSON.parse(event.data)));
-    events.addEventListener("log-append", event =>
-      setLog((liveLog + JSON.parse(event.data)).slice(-LOG_WINDOW)));
-    events.addEventListener("host", event => renderHost(JSON.parse(event.data)));
-    events.addEventListener("proxy", event => renderProxy(JSON.parse(event.data)));
-    events.addEventListener("forge", event => renderForgeHealth(JSON.parse(event.data)));
-    events.onopen = () => $("disconnected").hidden = true;
-    events.onerror = () => $("disconnected").hidden = false;
-  }
-
-  // ---- Settings ----
-  // The settings form loads once, never on the status poll, and every edit
-  // saves itself; the form is not re-rendered afterwards, so a save can't
-  // clobber whatever is being edited next.
-
-  const FORGES = ["gitea", "github", "gitlab"];
-  // Brand marks from simple-icons, inlined; GitHub's near-black is swapped
-  // for a light fill that reads on the dark background.
-  const FORGE_ICONS = {
-    gitea: { color: "#609926", path: "M4.209 4.603c-.247 0-.525.02-.84.088-.333.07-1.28.283-2.054 1.027C-.403 7.25.035 9.685.089 10.052c.065.446.263 1.687 1.21 2.768 1.749 2.141 5.513 2.092 5.513 2.092s.462 1.103 1.168 2.119c.955 1.263 1.936 2.248 2.89 2.367 2.406 0 7.212-.004 7.212-.004s.458.004 1.08-.394c.535-.324 1.013-.893 1.013-.893s.492-.527 1.18-1.73c.21-.37.385-.729.538-1.068 0 0 2.107-4.471 2.107-8.823-.042-1.318-.367-1.55-.443-1.627-.156-.156-.366-.153-.366-.153s-4.475.252-6.792.306c-.508.011-1.012.023-1.512.027v4.474l-.634-.301c0-1.39-.004-4.17-.004-4.17-1.107.016-3.405-.084-3.405-.084s-5.399-.27-5.987-.324c-.187-.011-.401-.032-.648-.032zm.354 1.832h.111s.271 2.269.6 3.597C5.549 11.147 6.22 13 6.22 13s-.996-.119-1.641-.348c-.99-.324-1.409-.714-1.409-.714s-.73-.511-1.096-1.52C1.444 8.73 2.021 7.7 2.021 7.7s.32-.859 1.47-1.145c.395-.106.863-.12 1.072-.12zm8.33 2.554c.26.003.509.127.509.127l.868.422-.529 1.075a.686.686 0 0 0-.614.359.685.685 0 0 0 .072.756l-.939 1.924a.69.69 0 0 0-.66.527.687.687 0 0 0 .347.763.686.686 0 0 0 .867-.206.688.688 0 0 0-.069-.882l.916-1.874a.667.667 0 0 0 .237-.02.657.657 0 0 0 .271-.137 8.826 8.826 0 0 1 1.016.512.761.761 0 0 1 .286.282c.073.21-.073.569-.073.569-.087.29-.702 1.55-.702 1.55a.692.692 0 0 0-.676.477.681.681 0 1 0 1.157-.252c.073-.141.141-.282.214-.431.19-.397.515-1.16.515-1.16.035-.066.218-.394.103-.814-.095-.435-.48-.638-.48-.638-.467-.301-1.116-.58-1.116-.58s0-.156-.042-.27a.688.688 0 0 0-.148-.241l.516-1.062 2.89 1.401s.48.218.583.619c.073.282-.019.534-.069.657-.24.587-2.1 4.317-2.1 4.317s-.232.554-.748.588a1.065 1.065 0 0 1-.393-.045l-.202-.08-4.31-2.1s-.417-.218-.49-.596c-.083-.31.104-.691.104-.691l2.073-4.272s.183-.37.466-.497a.855.855 0 0 1 .35-.077z" },
-    github: { color: "#e8eaed", path: "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" },
-    gitlab: { color: "#fc6d26", path: "m23.6004 9.5927-.0337-.0862L20.3.9814a.851.851 0 0 0-.3362-.405.8748.8748 0 0 0-.9997.0539.8748.8748 0 0 0-.29.4399l-2.2055 6.748H7.5375l-2.2057-6.748a.8573.8573 0 0 0-.29-.4412.8748.8748 0 0 0-.9997-.0537.8585.8585 0 0 0-.3362.4049L.4332 9.5015l-.0325.0862a6.0657 6.0657 0 0 0 2.0119 7.0105l.0113.0087.03.0213 4.976 3.7264 2.462 1.8633 1.4995 1.1321a1.0085 1.0085 0 0 0 1.2197 0l1.4995-1.1321 2.4619-1.8633 5.006-3.7489.0125-.01a6.0682 6.0682 0 0 0 2.0094-7.003z" },
-  };
-  const URL_PLACEHOLDER = {
-    gitea: "https://gitea.example.com",
-    github: "https://github.com (default)",
-    gitlab: "https://gitlab.com (default)",
-  };
-  // The repositories the picker has touched, by name: whether each is in
-  // the sweep and the Set of tasks on it. Edited by the matrix, which has the
-  // tasks dialog to itself but is saved with the rest of the settings. Repos start
-  // out unchecked, so a fresh login sweeps nothing until repositories are
-  // picked by hand.
-  const repos = new Map();
-
-  // The choices from /api/options: the model IDs opencode can resolve right
-  // now, the providers routed through the proxy, and the tasks parsed out of
-  // the sweep command.
-  let options = { models: [], providers: [], tasks: [] };
-
-  // A stored value that is no longer on offer (auth that stopped loading, a
-  // task slug an older sweep.md defined) is kept as an extra choice rather
-  // than silently rewritten to something else. Only models of the providers
-  // routed through the proxy are offered: the selector lives in the proxy
-  // card, and whatever else opencode can resolve isn't backed by it.
-  function renderModels(selected) {
-    const offered = options.models.filter(id =>
-      (options.providers || []).includes(id.split("/")[0]));
-    const choices = offered.map(id => ({ value: id, textContent: id }));
-    if (selected && !offered.includes(selected))
-      choices.push({ value: selected, textContent: `${selected} (not offered)` });
-    if (!choices.length)
-      choices.push({ value: "", textContent: "none — is the proxy connected?", disabled: true });
-    $("s-model").replaceChildren(...choices.map(choice =>
-      Object.assign(document.createElement("option"), choice)));
-    $("s-model").value = selected;
-  }
-
-  // The task columns of the matrix: every task the sweep command defines,
-  // with its instructions as the tooltip, plus any slug a stored pick still
-  // names that the command no longer defines — kept as a column rather than
-  // silently dropped, so a hand-edited config.json isn't rewritten behind
-  // the user's back, and labelled as the no-op it is.
-  function taskColumns() {
-    const offered = new Map(options.tasks.map(t => [t.slug, t.description]));
-    for (const { tasks } of repos.values())
-      for (const slug of tasks)
-        if (!offered.has(slug))
-          offered.set(slug, "not in the sweep command — the runner skips it");
-    return [...offered];
-  }
-
-  // A task badge as a toggle. `state` is "on", "off", or "partial" (the
-  // header's word for a column that is on in some rows and off in others).
-  function taskToggle(slug, title, state, onclick) {
-    const button = badge(slug, "button");
-    button.type = "button";
-    if (title) button.title = title;
-    button.classList.toggle("off", state === "off");
-    button.classList.toggle("partial", state === "partial");
-    button.setAttribute("aria-pressed", state === "on");
-    button.onclick = onclick;
-    return button;
-  }
-
-  // The schedule is stored as minutes past local midnight, which is what a
-  // time input reads and writes once the two are spelled the same way. A
-  // cleared input has no minute to offer, so it stands for midnight.
-  const pad = n => String(n).padStart(2, "0");
-  const toClock = minutes => pad(Math.floor(minutes / 60)) + ":" + pad(minutes % 60);
-  function toMinutes(clock) {
-    const [hour, minute] = clock.split(":").map(Number);
-    return (hour > 0 ? hour * 60 : 0) + (minute > 0 ? minute : 0);
-  }
-
-  // A window nobody is keeping to shouldn't read as one: the ends grey out
-  // until the box is ticked.
-  function renderSchedule(schedule) {
-    $("s-schedule-enabled").checked = schedule.enabled;
-    $("s-schedule-start").value = toClock(schedule.start_minute);
-    $("s-schedule-end").value = toClock(schedule.end_minute);
-    paintSchedule();
-  }
-
-  function paintSchedule() {
-    const off = !$("s-schedule-enabled").checked;
-    $("s-schedule-start").disabled = off;
-    $("s-schedule-end").disabled = off;
-  }
-
-  // The dropdown's choices are the forges the runner knows, in the order
-  // the backend lists them; the brand mark beside it follows the choice.
-  function renderForgeKind(kind) {
-    const select = $("f-kind");
-    if (!select.options.length)
-      select.replaceChildren(...FORGES.map(name =>
-        Object.assign(document.createElement("option"), { value: name, textContent: name })));
-    select.value = kind;
-    const icon = $("f-icon");
-    icon.setAttribute("fill", FORGE_ICONS[kind].color);
-    icon.querySelector("path").setAttribute("d", FORGE_ICONS[kind].path);
-    $("f-url").placeholder = URL_PLACEHOLDER[kind];
-  }
-
-  // Switching forge is a clean slate: the token was the old forge's, the
-  // URL and repositories too. The server drops the stored token on its own
-  // when the kind changes; the form clears the rest so the next save
-  // doesn't send the old forge's picks under the new one's name.
-  function switchForge(kind) {
-    renderForgeKind(kind);
-    $("f-token").value = "";
-    $("f-token").placeholder = "no token";
-    $("f-url").value = "";
-    repos.clear();
-    loadedRepos = false;
-    $("repos-note").textContent = "";
-    renderRepos([]);
-  }
-
-  // Hide the rows the search box's text doesn't match. Unchecking a hidden
-  // row is impossible, so a filtered save can't silently drop repos. Matched
-  // on the repository's name alone: the row's own text has every task it
-  // could queue in it.
-  function applyRepoFilter() {
-    const needle = $("repos-filter").value.trim().toLowerCase();
-    const body = $("repos").querySelector("tbody");
-    if (!body) return;
-    for (const row of body.rows)
-      row.hidden = !row.dataset.repo.toLowerCase().includes(needle);
-  }
-
-  // The picker's state for one repository, made on first touch. It starts
-  // with nothing on, which is what an untouched row shows; ticking the row's
-  // box is what hands a fresh repository every task.
-  function repoState(name) {
-    if (!repos.has(name)) repos.set(name, { enabled: false, tasks: new Set() });
-    return repos.get(name);
-  }
-
-  // Ask for one turn by name. The queued request comes back over the event
-  // stream as a row in the turns list; the dialog's footer says it was taken,
-  // or why it wasn't.
-  async function queueTurn(task, repo) {
-    const note = $("queue-note");
-    note.className = "muted";
-    note.textContent = "";
-    try {
-      const response = await fetch("/api/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ task, repo }),
-      });
-      if (!response.ok) {
-        const refusal = await response.json().catch(() => ({}));
-        throw new Error(refusal.error || "the runner answered " + response.status);
+      const now = serverNow();
+      const span = w.hours * 3600;
+      const inside = w.completions.filter(t => t + span > now);
+      const per = w.hours === 1 ? "hour" : w.hours + " hours";
+      label.textContent = "Tasks per " + (w.hours === 1 ? "hour" : w.hours + "h");
+      let note = inside.length + " of " + w.tasks
+        + " completed tasks used in the last " + per;
+      if (inside.length >= w.tasks) {
+        // The server sends the newest `tasks` completions, so the first one
+        // still inside is the one whose ageing out frees the next slot.
+        const next = inside[inside.length - w.tasks] + span - now;
+        note += "; the next slot opens in " + fmtDuration(next);
       }
-      note.textContent = "queued " + task + " on " + repo;
-    } catch (err) {
-      note.className = "err-text";
-      note.textContent = "could not queue " + task + " on " + repo + ": " + (err.message || err);
+      value.textContent = inside.length + " / " + w.tasks;
+      value.title = note;
     }
-  }
 
-  // A list with a plus, for "add to the queue"; drawn over the select.
-  const QUEUE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 12H3M16 6H3M16 18H3M18 9v6M21 12h-6"/></svg>';
-
-  // The row's queue button: a select that reads as one and offers the tasks
-  // that are on for the repository, in the order the matrix lists them.
-  // Picking one queues it as the next turn and puts the blank label back.
-  // There is nothing to offer on a repository that isn't in the sweep — the
-  // runner would refuse it — or one with every task off.
-  function queueSelect(name, repo) {
-    const offered = repo?.enabled
-      ? options.tasks.map(task => task.slug).filter(slug => repo.tasks.has(slug)) : [];
-    const select = document.createElement("select");
-    select.className = "queue";
-    select.setAttribute("aria-label", "queue a turn on " + name);
-    const label = new Option("", "", true, true);
-    label.hidden = label.disabled = true;
-    select.append(label, ...offered.map(slug => new Option(slug, slug)));
-    select.disabled = !offered.length;
-    select.title = offered.length
-      ? "Queue one of this repository's tasks as the next turn. It waits for the running turn and the rate limit, not the schedule, and runs even where the task has skipped before."
-      : repo?.enabled ? "no task is on for this repository"
-        : "tick the repository to queue a turn on it";
-    select.onchange = () => {
-      const task = select.value;
-      select.value = "";
-      if (task) queueTurn(task, name);
-    };
-    const button = document.createElement("span");
-    button.className = "queue-button";
-    button.append(select);
-    button.insertAdjacentHTML("beforeend", QUEUE_ICON);
-    return button;
-  }
-
-  // The matrix: a header row of task toggles that act on every listed
-  // repository at once, then a row per repository with its queue button, its
-  // own checkbox and its own toggles. Rebuilt whole on every toggle — it is
-  // a few hundred cells at most, and repainting is simpler than keeping each
-  // header's partial state in step by hand.
-  function renderRepos(names) {
-    const box = $("repos");
-    if (!names.length) {
-      box.replaceChildren(Object.assign(document.createElement("span"), {
-        className: "muted",
-        textContent: loadedRepos ? "No repositories." : "Not loaded.",
-      }));
-      $("repos-search").hidden = true;
-      return;
+    function renderClock() {
+      const a = state.activity;
+      renderRunnerState();
+      renderAllowance();
+      const elapsed = $("running-elapsed");
+      if (elapsed && a.state === "running") {
+        // Tokens sit beside the clock because the row's other slot is the
+        // turn's identity; they only move when a new sample lands. The runner
+        // keeps the last good sample up through a failed read, so a figure
+        // that is there never blinks out.
+        elapsed.textContent = fmtDuration(serverNow() - a.started)
+          + (a.tokens ? " · " + fmtTokens(tokenTotal(a.tokens)) + " tokens" : "");
+      }
     }
-    const columns = taskColumns();
-    // A toggle is a setting, so it saves at once like a checkbox in the
-    // settings dialog would; this dialog has no autosave listeners of its
-    // own, so each control here says so itself.
-    const toggled = () => { renderRepos(names); scheduleSave(0); };
 
-    const table = document.createElement("table");
-    const head = table.createTHead().insertRow();
-    head.append(document.createElement("th"));
-    for (const [slug, description] of columns) {
-      const on = names.filter(name => repos.get(name)?.tasks.has(slug)).length;
-      const state = on === 0 ? "off" : on === names.length ? "on" : "partial";
-      const th = document.createElement("th");
-      // The column header selects all, or deselects all once it is all on.
-      th.append(taskToggle(slug, description, state, () => {
-        const all = state === "on";
-        for (const name of names) {
-          const repo = repoState(name);
-          all ? repo.tasks.delete(slug) : repo.tasks.add(slug);
+    const PAUSE_TIP = "Pause: let the running turn finish, then start no new turns until resumed.";
+    const RESUME_TIP = "Resume: let turns start again.";
+
+    function render() {
+      const a = state.activity;
+      markProblems(a.state === "unconfigured" ? a.problems : []);
+      // The proxy card's notes read the gate and the running turn off the
+      // status, so a status change repaints it too.
+      if (proxyHealth) renderProxy(proxyHealth);
+      // The pause is the runner's, not a turn's, so its button is always there
+      // and says which way it would go; the note spells out what a pause holds.
+      const pause = $("pause");
+      pause.classList.toggle("active", !!state.paused);
+      pause.setAttribute("aria-label", state.paused ? "resume" : "pause");
+      pause.title = state.paused ? RESUME_TIP : PAUSE_TIP;
+      $("pause-note").hidden = !state.paused;
+      $("pause-note").textContent = a.state === "running"
+        ? "Paused — the running turn will finish, and no turn starts after it."
+        : "Paused — no turn starts until resumed.";
+      renderClock();
+
+      $("stat-completed").textContent = state.totals.completed;
+      $("stat-skipped").textContent = state.totals.skipped;
+      $("stat-failed").textContent = state.totals.failed;
+      // The in-flight turn's tally is not in the totals yet, so it is added
+      // here; the stat then climbs during a turn instead of jumping at its end.
+      // Only a running activity carries these, so any other reads as none.
+      const running = a.tokens;
+      const spent = tokenTotal(state.totals.tokens)
+        + (running ? tokenTotal(running) : 0);
+      $("stat-tokens").textContent = spent ? fmtTokens(spent) : "–";
+      const rtk = {commands: 0, input: 0, output: 0};
+      for (const r of [state.totals.rtk, a.rtk]) {
+        if (!r) continue;
+        rtk.commands += r.commands;
+        rtk.input += r.input;
+        rtk.output += r.output;
+      }
+      $("stat-tokens").title = rtkNote(rtk);
+
+      const rows = turnHistory.map(turn => {
+        const row = turnRow(turn.task, turn.repo, turn.forge, turn.outcome,
+          new Date(turn.started * 1000).toLocaleString(),
+          fmtDuration(turn.duration_secs) +
+          (turn.tokens ? " · " + fmtTokens(tokenTotal(turn.tokens)) + " tokens" : ""));
+        row.className = "turn" + (viewing === turn.id ? " selected" : "");
+        // Clicking a turn shows its full log; clicking again goes back to live.
+        row.onclick = () => viewing === turn.id ? viewLive() : viewTurn(turn);
+        if (turn.tokens) row.title = tokenBreakdown(turn.tokens);
+        const opened = (turn.deliveries || []).map(d => deliveryLink(turn, d));
+        if (opened.length) row.querySelector(".turn-meta").firstChild.append(...opened);
+        return row;
+      });
+      // The in-flight turn leads the finished ones; its log is the live tail,
+      // so clicking it goes there. The elapsed time ticks from renderClock.
+      if (a.state === "running") {
+        const row = turnRow(a.task, a.repo, a.forge, "running",
+          new Date(a.started * 1000).toLocaleString(), "");
+        // The live log is this turn's log, so the row reads as selected while
+        // nothing older is being viewed.
+        if (viewing === null) row.className = "turn selected";
+        row.querySelector(".turn-meta").lastChild.id = "running-elapsed";
+        if (running) row.title = tokenBreakdown(running);
+        row.onclick = viewLive;
+        row.querySelector(".turn-end").append(cancelButton(a.id));
+        rows.unshift(row);
+      }
+      // What is waiting for a turn sits above it all, the next to run nearest
+      // the running one: the list reads newest first, and these are newer
+      // still. Pairs asked for by name are taken ahead of forge notifications.
+      const waiting = [...(state.requested || []), ...(state.notified || [])];
+      rows.unshift(...waiting.map(queuedRow).reverse());
+      if (rows.length) $("turns").replaceChildren(...rows);
+      else $("turns").replaceChildren(Object.assign(document.createElement("span"),
+        {className: "muted", textContent: "No turns yet."}));
+    }
+
+    // A turn that is waiting for the runner: one asked for by name — from the
+    // tasks dialog, or by a forge comment, which then says who asked and links
+    // to where — or a repository a forge notification landed on, whose task is
+    // only settled when its turn starts.
+    function queuedRow(entry) {
+      let origin = "forge notification";
+      if (entry.task) origin = "requested";
+      if (entry.focus) {
+        origin = "asked by @" + entry.focus.author;
+        if (/^https?:\/\//.test(entry.focus.url)) {
+          origin = Object.assign(document.createElement("a"), {
+            href: entry.focus.url, target: "_blank", rel: "noopener", textContent: origin,
+          });
         }
-        toggled();
-      }));
-      head.append(th);
+      }
+      const row = turnRow(entry.task, entry.repo, entry.forge, "queued", origin, "");
+      row.className = "turn queued";
+      row.title = entry.focus?.text
+        || (entry.task ? "" : "review or respond, whichever the notification turns out to need");
+      return row;
     }
 
-    const body = table.createTBody();
-    for (const name of names) {
-      const repo = repos.get(name);
-      const row = body.insertRow();
-      row.className = repo?.enabled ? "" : "off";
-      row.dataset.repo = name;
-      const label = document.createElement("label");
-      label.className = "check";
-      const check = document.createElement("input");
-      check.type = "checkbox";
-      check.checked = repo?.enabled ?? false;
-      check.onchange = () => {
-        // A repository ticked for the first time is swept for everything,
-        // as it was under the old global task pool; one ticked again keeps
-        // the picks it had when it was unticked.
-        const fresh = !repos.has(name);
-        const state = repoState(name);
-        state.enabled = check.checked;
-        if (fresh) state.tasks = new Set(options.tasks.map(t => t.slug));
-        toggled();
+    // The running turn's cancel, on its own row. The turn's end comes back
+    // over the event stream; the button only asks. It goes dead for this turn
+    // on the click, and a failed request revives it.
+    function cancelButton(id) {
+      const button = Object.assign(document.createElement("button"), {
+        type: "button", className: "turn-cancel", textContent: "×",
+        title: "cancel this turn", disabled: id === canceling,
+      });
+      button.setAttribute("aria-label", "cancel this turn");
+      button.onclick = event => {
+        // The row's own click would switch the log to the live tail.
+        event.stopPropagation();
+        canceling = id;
+        render();
+        fetch("/api/cancel", {method: "POST"}).then(response => {
+          if (!response.ok) throw response;
+        }).catch(() => {canceling = null; render();});
       };
-      label.append(check, name);
-      const cell = document.createElement("div");
-      cell.className = "repo-cell";
-      cell.append(queueSelect(name, repo), label);
-      row.insertCell().append(cell);
-      // The instructions tooltip lives on the column header only; repeating
-      // it on every cell would just get in the way of the pointer.
-      for (const [slug] of columns) {
-        const state = repo?.tasks.has(slug) ? "on" : "off";
-        row.insertCell().append(taskToggle(slug, null, state, () => {
-          const tasks = repoState(name).tasks;
-          tasks.has(slug) ? tasks.delete(slug) : tasks.add(slug);
+      return button;
+    }
+
+    // A link to a PR or issue a turn opened, colored by what became of it.
+    // Clicking it opens the forge rather than the turn's log.
+    function deliveryLink(turn, d) {
+      const key = [turn.forge, turn.repo, d.kind, d.number].join(":");
+      const status = deliveryView.states[key] || "open";
+      const link = Object.assign(document.createElement("a"), {
+        className: "delivery " + status,
+        href: d.url,
+        target: "_blank",
+        rel: "noopener",
+        textContent: (d.kind === "pr" ? "PR #" : "issue #") + d.number,
+        title: (d.kind === "pr" ? "PR" : "issue") + " " + status,
+      });
+      link.onclick = event => event.stopPropagation();
+      return link;
+    }
+
+    // A hue per task type, spaced around the wheel so the tasks the sweep
+    // command lists next to each other land far apart. Hues are handed out in
+    // pool order and remembered, so a task keeps its color across the page;
+    // past the palette they come back a shade deeper, which keeps every task
+    // distinct however many a sweep command grows to define.
+    const TASK_HUES = [205, 30, 155, 330, 265, 95, 0, 180, 240, 55, 300, 120];
+    const taskHues = new Map();
+
+    // A badge is a span wherever it is only read; the repository matrix asks
+    // for a button, which it is then free to toggle.
+    function badge(slug, tag = "span") {
+      if (!taskHues.has(slug)) taskHues.set(slug, taskHues.size);
+      const rank = taskHues.get(slug);
+      const el = document.createElement(tag);
+      el.className = "task";
+      el.textContent = slug;
+      el.style.setProperty("--task-hue", TASK_HUES[rank % TASK_HUES.length]);
+      el.style.setProperty("--task-light",
+        70 - 18 * Math.floor(rank / TASK_HUES.length) + "%");
+      return el;
+    }
+
+    // The forge as its brand mark: the turn's own facts are what the meta line
+    // is for, and the name is still there on hover. `FORGE_ICONS` is the same
+    // table the settings card draws from; a forge without one keeps its name.
+    function forgeIcon(forge) {
+      const icon = FORGE_ICONS[forge];
+      if (!icon) return forge + " · ";
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("class", "forge-icon");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute("fill", icon.color);
+      const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
+      title.textContent = forge;
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", icon.path);
+      svg.append(title, path);
+      return svg;
+    }
+
+    // One row of the turns list. `when` is text or a node; a row with no task
+    // is a queued notification, which gets a pill of no hue in its place.
+    function turnRow(task, repo, forge, outcome, when, cost) {
+      const row = document.createElement("div");
+      row.className = "turn";
+      const top = document.createElement("div");
+      top.className = "turn-top";
+      const title = document.createElement("span");
+      title.append(
+        task ? badge(task) : Object.assign(document.createElement("span"),
+          {className: "task any", textContent: "activity"}),
+        " on " + repo);
+      // The outcome's side of the row, where the running turn's cancel joins it.
+      const end = document.createElement("span");
+      end.className = "turn-end";
+      end.append(Object.assign(document.createElement("span"),
+        {className: "outcome " + outcome, textContent: outcome}));
+      top.append(title, end);
+      const meta = document.createElement("div");
+      meta.className = "turn-meta";
+      const stamp = document.createElement("span");
+      stamp.append(forgeIcon(forge), when);
+      meta.append(stamp,
+        Object.assign(document.createElement("span"), {textContent: cost}));
+      row.append(top, meta);
+      return row;
+    }
+
+    // ---- Log rendering ----
+    // Logs come off a terminal-oriented tool, so SGR escapes are rendered as
+    // colors and everything else terminal-shaped (cursor moves, OSC titles) is
+    // dropped.
+
+    // The standard 16 colors, tuned for the dark background.
+    const ANSI16 = [
+      "#5c6370", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d7dae0",
+      "#7f848e", "#ff7a85", "#a9dc76", "#ffd866", "#78c6ff", "#d88fff", "#66d9e8", "#ffffff",
+    ];
+
+    function ansi256(n) {
+      if (n < 16) return ANSI16[n];
+      if (n < 232) {
+        const level = i => (i ? i * 40 + 55 : 0);
+        n -= 16;
+        return `rgb(${level(Math.floor(n / 36))},${level(Math.floor(n / 6) % 6)},${level(n % 6)})`;
+      }
+      const gray = (n - 232) * 10 + 8;
+      return `rgb(${gray},${gray},${gray})`;
+    }
+
+    function applySgr(style, params) {
+      const codes = params.split(";").map(s => Number(s || "0"));
+      for (let i = 0; i < codes.length; i++) {
+        const code = codes[i];
+        if (code === 0) Object.assign(style, {fg: null, bg: null, bold: false, dim: false, italic: false, underline: false});
+        else if (code === 1) style.bold = true;
+        else if (code === 2) style.dim = true;
+        else if (code === 3) style.italic = true;
+        else if (code === 4) style.underline = true;
+        else if (code === 22) style.bold = style.dim = false;
+        else if (code === 23) style.italic = false;
+        else if (code === 24) style.underline = false;
+        else if (code === 39) style.fg = null;
+        else if (code === 49) style.bg = null;
+        else if (code >= 30 && code <= 37) style.fg = ANSI16[code - 30];
+        else if (code >= 90 && code <= 97) style.fg = ANSI16[code - 82];
+        else if (code >= 40 && code <= 47) style.bg = ANSI16[code - 40];
+        else if (code >= 100 && code <= 107) style.bg = ANSI16[code - 92];
+        else if (code === 38 || code === 48) {
+          // Extended colors: 38;5;n and 38;2;r;g;b, likewise for 48.
+          const target = code === 38 ? "fg" : "bg";
+          if (codes[i + 1] === 5) {style[target] = ansi256(codes[i + 2] ?? 0); i += 2;}
+          else if (codes[i + 1] === 2) {style[target] = `rgb(${codes[i + 2] ?? 0},${codes[i + 3] ?? 0},${codes[i + 4] ?? 0})`; i += 4;}
+          else break;
+        }
+      }
+    }
+
+    // Every escape sequence is consumed; only the SGR ones (first group) style
+    // the text that follows.
+    const ANSI_RE = /\x1b(?:\[([0-9;]*)m|\[[0-9;?]*[ -\/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])/g;
+
+    function renderLog(el, text) {
+      // A carriage return overwrites its line, the way spinners and progress
+      // bars use it; only what each line ends up as is kept.
+      text = text.replace(/\r\n/g, "\n").replace(/[^\n\r]*\r/g, "");
+      const style = {fg: null, bg: null, bold: false, dim: false, italic: false, underline: false};
+      const nodes = [];
+      let last = 0;
+      const flush = end => {
+        if (end <= last) return;
+        const chunk = text.slice(last, end);
+        if (!style.fg && !style.bg && !style.bold && !style.dim && !style.italic && !style.underline) {
+          nodes.push(document.createTextNode(chunk));
+          return;
+        }
+        const span = document.createElement("span");
+        if (style.fg) span.style.color = style.fg;
+        if (style.bg) span.style.backgroundColor = style.bg;
+        if (style.bold) span.style.fontWeight = "bold";
+        if (style.dim) span.style.opacity = "0.6";
+        if (style.italic) span.style.fontStyle = "italic";
+        if (style.underline) span.style.textDecoration = "underline";
+        span.textContent = chunk;
+        nodes.push(span);
+      };
+      for (const match of text.matchAll(ANSI_RE)) {
+        flush(match.index);
+        last = match.index + match[0].length;
+        if (match[1] !== undefined) applySgr(style, match[1]);
+      }
+      flush(text.length);
+      el.replaceChildren(...nodes);
+    }
+
+    // The live tail, or a finished turn's full log when one is selected;
+    // `viewing` holds the selected turn's id.
+    let liveLog = "";
+    let viewing = null;
+
+    // How much of a running turn's log the live view keeps, matching the
+    // window the server restates from. The stream sends only what the agent
+    // appended, so the trailing edge is grown here and the leading edge
+    // dropped; without the trim a page left open for a long turn would hold
+    // the whole thing.
+    const LOG_WINDOW = 16 * 1024;
+
+    // Stay pinned to the bottom unless the reader has scrolled up to look at
+    // something.
+    function setLog(text) {
+      liveLog = text;
+      if (viewing !== null) return;
+      const log = $("log");
+      const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+      renderLog(log, text);
+      if (follow) log.scrollTop = log.scrollHeight;
+    }
+
+    async function viewTurn(turn) {
+      viewing = turn.id;
+      $("log-title").replaceChildren("Log — ", badge(turn.task), " on " + turn.repo);
+      render();
+      let text;
+      try {
+        const res = await fetch(`/api/turns/${turn.id}/log`);
+        text = await res.text();
+        if (!res.ok) throw new Error(text || res.status);
+      } catch (err) {
+        text = String(err.message || err);
+      }
+      // Ignore a fetch that finished after the reader moved on.
+      if (viewing !== turn.id) return;
+      renderLog($("log"), text);
+      $("log").scrollTop = 0;
+    }
+
+    function viewLive() {
+      viewing = null;
+      $("log-title").textContent = "Log";
+      render();
+      setLog(liveLog);
+      $("log").scrollTop = $("log").scrollHeight;
+    }
+
+    function renderHost(h) {
+      const memory = h.mem_total
+        ? fmtBytes(h.mem_total - h.mem_available) + " / " + fmtBytes(h.mem_total) : "–";
+      // The workspace's filesystem: used against its size, like memory. Free
+      // space is what an unprivileged writer may take, so the used figure
+      // carries the root reserve with it.
+      const storage = h.disk_total
+        ? fmtBytes(h.disk_total - h.disk_available) + " / " + fmtBytes(h.disk_total) : "–";
+      const temp = h.temp_c == null ? "" : " (" + Math.round(h.temp_c) + " °C)";
+      const items = [
+        ["ip", h.ip || "–"],
+        ["cpu", Math.round(h.cpu_usage) + "%" + temp],
+        ["memory", memory],
+        ["storage", storage],
+        ["uptime", fmtDuration(h.uptime_secs)],
+      ];
+      $("host-panel").hidden = false;
+      $("host-name").textContent = h.hostname || "–";
+      if (h.hostname) document.title = "codemine - " + h.hostname;
+      $("host").replaceChildren(...items.map(([label, value]) => {
+        const item = document.createElement("div");
+        item.append(
+          Object.assign(document.createElement("div"),
+            {className: "stat-label", textContent: label}),
+          Object.assign(document.createElement("div"),
+            {className: "host-value", textContent: value}));
+        return item;
+      }));
+    }
+
+    // The server pushes status on every change, and the log and host details
+    // as they move; EventSource reconnects on its own, so a dropped stream
+    // only shows up as the disconnected marker until it comes back — and the
+    // reconnected stream opens with a `log` event, so a tail that drifted
+    // while the connection was down is replaced rather than appended to.
+    function listen() {
+      const events = new EventSource("/api/events");
+      events.addEventListener("status", event => {
+        state = JSON.parse(event.data);
+        state.received = Date.now();
+        render();
+      });
+      // Sent ahead of the first status and then only when a turn finishes, so
+      // the rows are repainted here rather than on every status event.
+      events.addEventListener("turns", event => {
+        turnHistory = JSON.parse(event.data);
+        if (state) render();
+      });
+      // Sent when a turn ends or a recheck finds a PR merged or closed.
+      events.addEventListener("deliveries", event => {
+        deliveryView = JSON.parse(event.data);
+        if (state) render();
+      });
+      events.addEventListener("log", event => setLog(JSON.parse(event.data)));
+      events.addEventListener("log-append", event =>
+        setLog((liveLog + JSON.parse(event.data)).slice(-LOG_WINDOW)));
+      events.addEventListener("host", event => renderHost(JSON.parse(event.data)));
+      events.addEventListener("proxy", event => renderProxy(JSON.parse(event.data)));
+      events.addEventListener("forge", event => renderForgeHealth(JSON.parse(event.data)));
+      events.onopen = () => $("disconnected").hidden = true;
+      events.onerror = () => $("disconnected").hidden = false;
+    }
+
+    // ---- Settings ----
+    // The settings form loads once, never on the status poll, and every edit
+    // saves itself; the form is not re-rendered afterwards, so a save can't
+    // clobber whatever is being edited next.
+
+    const FORGES = ["gitea", "github", "gitlab"];
+    // Brand marks from simple-icons, inlined; GitHub's near-black is swapped
+    // for a light fill that reads on the dark background.
+    const FORGE_ICONS = {
+      gitea: {color: "#609926", path: "M4.209 4.603c-.247 0-.525.02-.84.088-.333.07-1.28.283-2.054 1.027C-.403 7.25.035 9.685.089 10.052c.065.446.263 1.687 1.21 2.768 1.749 2.141 5.513 2.092 5.513 2.092s.462 1.103 1.168 2.119c.955 1.263 1.936 2.248 2.89 2.367 2.406 0 7.212-.004 7.212-.004s.458.004 1.08-.394c.535-.324 1.013-.893 1.013-.893s.492-.527 1.18-1.73c.21-.37.385-.729.538-1.068 0 0 2.107-4.471 2.107-8.823-.042-1.318-.367-1.55-.443-1.627-.156-.156-.366-.153-.366-.153s-4.475.252-6.792.306c-.508.011-1.012.023-1.512.027v4.474l-.634-.301c0-1.39-.004-4.17-.004-4.17-1.107.016-3.405-.084-3.405-.084s-5.399-.27-5.987-.324c-.187-.011-.401-.032-.648-.032zm.354 1.832h.111s.271 2.269.6 3.597C5.549 11.147 6.22 13 6.22 13s-.996-.119-1.641-.348c-.99-.324-1.409-.714-1.409-.714s-.73-.511-1.096-1.52C1.444 8.73 2.021 7.7 2.021 7.7s.32-.859 1.47-1.145c.395-.106.863-.12 1.072-.12zm8.33 2.554c.26.003.509.127.509.127l.868.422-.529 1.075a.686.686 0 0 0-.614.359.685.685 0 0 0 .072.756l-.939 1.924a.69.69 0 0 0-.66.527.687.687 0 0 0 .347.763.686.686 0 0 0 .867-.206.688.688 0 0 0-.069-.882l.916-1.874a.667.667 0 0 0 .237-.02.657.657 0 0 0 .271-.137 8.826 8.826 0 0 1 1.016.512.761.761 0 0 1 .286.282c.073.21-.073.569-.073.569-.087.29-.702 1.55-.702 1.55a.692.692 0 0 0-.676.477.681.681 0 1 0 1.157-.252c.073-.141.141-.282.214-.431.19-.397.515-1.16.515-1.16.035-.066.218-.394.103-.814-.095-.435-.48-.638-.48-.638-.467-.301-1.116-.58-1.116-.58s0-.156-.042-.27a.688.688 0 0 0-.148-.241l.516-1.062 2.89 1.401s.48.218.583.619c.073.282-.019.534-.069.657-.24.587-2.1 4.317-2.1 4.317s-.232.554-.748.588a1.065 1.065 0 0 1-.393-.045l-.202-.08-4.31-2.1s-.417-.218-.49-.596c-.083-.31.104-.691.104-.691l2.073-4.272s.183-.37.466-.497a.855.855 0 0 1 .35-.077z"},
+      github: {color: "#e8eaed", path: "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"},
+      gitlab: {color: "#fc6d26", path: "m23.6004 9.5927-.0337-.0862L20.3.9814a.851.851 0 0 0-.3362-.405.8748.8748 0 0 0-.9997.0539.8748.8748 0 0 0-.29.4399l-2.2055 6.748H7.5375l-2.2057-6.748a.8573.8573 0 0 0-.29-.4412.8748.8748 0 0 0-.9997-.0537.8585.8585 0 0 0-.3362.4049L.4332 9.5015l-.0325.0862a6.0657 6.0657 0 0 0 2.0119 7.0105l.0113.0087.03.0213 4.976 3.7264 2.462 1.8633 1.4995 1.1321a1.0085 1.0085 0 0 0 1.2197 0l1.4995-1.1321 2.4619-1.8633 5.006-3.7489.0125-.01a6.0682 6.0682 0 0 0 2.0094-7.003z"},
+    };
+    const URL_PLACEHOLDER = {
+      gitea: "https://gitea.example.com",
+      github: "https://github.com (default)",
+      gitlab: "https://gitlab.com (default)",
+    };
+    // The repositories the picker has touched, by name: whether each is in
+    // the sweep and the Set of tasks on it. Edited by the matrix, which has the
+    // tasks dialog to itself but is saved with the rest of the settings. Repos start
+    // out unchecked, so a fresh login sweeps nothing until repositories are
+    // picked by hand.
+    const repos = new Map();
+
+    // The choices from /api/options: the model IDs opencode can resolve right
+    // now, the providers routed through the proxy, and the tasks parsed out of
+    // the sweep command.
+    let options = {models: [], providers: [], tasks: []};
+
+    // A stored value that is no longer on offer (auth that stopped loading, a
+    // task slug an older sweep.md defined) is kept as an extra choice rather
+    // than silently rewritten to something else. Only models of the providers
+    // routed through the proxy are offered: the selector lives in the proxy
+    // card, and whatever else opencode can resolve isn't backed by it.
+    function renderModels(selected) {
+      const offered = options.models.filter(id =>
+        (options.providers || []).includes(id.split("/")[0]));
+      const choices = offered.map(id => ({value: id, textContent: id}));
+      if (selected && !offered.includes(selected))
+        choices.push({value: selected, textContent: `${selected} (not offered)`});
+      if (!choices.length)
+        choices.push({value: "", textContent: "none — is the proxy connected?", disabled: true});
+      $("s-model").replaceChildren(...choices.map(choice =>
+        Object.assign(document.createElement("option"), choice)));
+      $("s-model").value = selected;
+    }
+
+    // The task columns of the matrix: every task the sweep command defines,
+    // with its instructions as the tooltip, plus any slug a stored pick still
+    // names that the command no longer defines — kept as a column rather than
+    // silently dropped, so a hand-edited config.json isn't rewritten behind
+    // the user's back, and labelled as the no-op it is.
+    function taskColumns() {
+      const offered = new Map(options.tasks.map(t => [t.slug, t.description]));
+      for (const {tasks} of repos.values())
+        for (const slug of tasks)
+          if (!offered.has(slug))
+            offered.set(slug, "not in the sweep command — the runner skips it");
+      return [...offered];
+    }
+
+    // A task badge as a toggle. `state` is "on", "off", or "partial" (the
+    // header's word for a column that is on in some rows and off in others).
+    function taskToggle(slug, title, state, onclick) {
+      const button = badge(slug, "button");
+      button.type = "button";
+      if (title) button.title = title;
+      button.classList.toggle("off", state === "off");
+      button.classList.toggle("partial", state === "partial");
+      button.setAttribute("aria-pressed", state === "on");
+      button.onclick = onclick;
+      return button;
+    }
+
+    // The schedule is stored as minutes past local midnight, which is what a
+    // time input reads and writes once the two are spelled the same way. A
+    // cleared input has no minute to offer, so it stands for midnight.
+    const pad = n => String(n).padStart(2, "0");
+    const toClock = minutes => pad(Math.floor(minutes / 60)) + ":" + pad(minutes % 60);
+    function toMinutes(clock) {
+      const [hour, minute] = clock.split(":").map(Number);
+      return (hour > 0 ? hour * 60 : 0) + (minute > 0 ? minute : 0);
+    }
+
+    // A window nobody is keeping to shouldn't read as one: the ends grey out
+    // until the box is ticked.
+    function renderSchedule(schedule) {
+      $("s-schedule-enabled").checked = schedule.enabled;
+      $("s-schedule-start").value = toClock(schedule.start_minute);
+      $("s-schedule-end").value = toClock(schedule.end_minute);
+      paintSchedule();
+    }
+
+    function paintSchedule() {
+      const off = !$("s-schedule-enabled").checked;
+      $("s-schedule-start").disabled = off;
+      $("s-schedule-end").disabled = off;
+    }
+
+    // The dropdown's choices are the forges the runner knows, in the order
+    // the backend lists them; the brand mark beside it follows the choice.
+    function renderForgeKind(kind) {
+      const select = $("f-kind");
+      if (!select.options.length)
+        select.replaceChildren(...FORGES.map(name =>
+          Object.assign(document.createElement("option"), {value: name, textContent: name})));
+      select.value = kind;
+      const icon = $("f-icon");
+      icon.setAttribute("fill", FORGE_ICONS[kind].color);
+      icon.querySelector("path").setAttribute("d", FORGE_ICONS[kind].path);
+      $("f-url").placeholder = URL_PLACEHOLDER[kind];
+    }
+
+    // Switching forge is a clean slate: the token was the old forge's, the
+    // URL and repositories too. The server drops the stored token on its own
+    // when the kind changes; the form clears the rest so the next save
+    // doesn't send the old forge's picks under the new one's name.
+    function switchForge(kind) {
+      renderForgeKind(kind);
+      $("f-token").value = "";
+      $("f-token").placeholder = "no token";
+      $("f-url").value = "";
+      repos.clear();
+      loadedRepos = false;
+      $("repos-note").textContent = "";
+      renderRepos([]);
+    }
+
+    // Hide the rows the search box's text doesn't match. Unchecking a hidden
+    // row is impossible, so a filtered save can't silently drop repos. Matched
+    // on the repository's name alone: the row's own text has every task it
+    // could queue in it.
+    function applyRepoFilter() {
+      const needle = $("repos-filter").value.trim().toLowerCase();
+      const body = $("repos").querySelector("tbody");
+      if (!body) return;
+      for (const row of body.rows)
+        row.hidden = !row.dataset.repo.toLowerCase().includes(needle);
+    }
+
+    // The picker's state for one repository, made on first touch. It starts
+    // with nothing on, which is what an untouched row shows; ticking the row's
+    // box is what hands a fresh repository every task.
+    function repoState(name) {
+      if (!repos.has(name)) repos.set(name, {enabled: false, tasks: new Set()});
+      return repos.get(name);
+    }
+
+    // Ask for one turn by name. The queued request comes back over the event
+    // stream as a row in the turns list; the dialog's footer says it was taken,
+    // or why it wasn't.
+    async function queueTurn(task, repo) {
+      const note = $("queue-note");
+      note.className = "muted";
+      note.textContent = "";
+      try {
+        const response = await fetch("/api/run", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({task, repo}),
+        });
+        if (!response.ok) {
+          const refusal = await response.json().catch(() => ({}));
+          throw new Error(refusal.error || "the runner answered " + response.status);
+        }
+        note.textContent = "queued " + task + " on " + repo;
+      } catch (err) {
+        note.className = "err-text";
+        note.textContent = "could not queue " + task + " on " + repo + ": " + (err.message || err);
+      }
+    }
+
+    // A list with a plus, for "add to the queue"; drawn over the select.
+    const QUEUE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 12H3M16 6H3M16 18H3M18 9v6M21 12h-6"/></svg>';
+
+    // The row's queue button: a select that reads as one and offers the tasks
+    // that are on for the repository, in the order the matrix lists them.
+    // Picking one queues it as the next turn and puts the blank label back.
+    // There is nothing to offer on a repository that isn't in the sweep — the
+    // runner would refuse it — or one with every task off.
+    function queueSelect(name, repo) {
+      const offered = repo?.enabled
+        ? options.tasks.map(task => task.slug).filter(slug => repo.tasks.has(slug)) : [];
+      const select = document.createElement("select");
+      select.className = "queue";
+      select.setAttribute("aria-label", "queue a turn on " + name);
+      const label = new Option("", "", true, true);
+      label.hidden = label.disabled = true;
+      select.append(label, ...offered.map(slug => new Option(slug, slug)));
+      select.disabled = !offered.length;
+      select.title = offered.length
+        ? "Queue one of this repository's tasks as the next turn. It waits for the running turn and the rate limit, not the schedule, and runs even where the task has skipped before."
+        : repo?.enabled ? "no task is on for this repository"
+          : "tick the repository to queue a turn on it";
+      select.onchange = () => {
+        const task = select.value;
+        select.value = "";
+        if (task) queueTurn(task, name);
+      };
+      const button = document.createElement("span");
+      button.className = "queue-button";
+      button.append(select);
+      button.insertAdjacentHTML("beforeend", QUEUE_ICON);
+      return button;
+    }
+
+    // The matrix: a header row of task toggles that act on every listed
+    // repository at once, then a row per repository with its queue button, its
+    // own checkbox and its own toggles. Rebuilt whole on every toggle — it is
+    // a few hundred cells at most, and repainting is simpler than keeping each
+    // header's partial state in step by hand.
+    function renderRepos(names) {
+      const box = $("repos");
+      if (!names.length) {
+        box.replaceChildren(Object.assign(document.createElement("span"), {
+          className: "muted",
+          textContent: loadedRepos ? "No repositories." : "Not loaded.",
+        }));
+        $("repos-search").hidden = true;
+        return;
+      }
+      const columns = taskColumns();
+      // A toggle is a setting, so it saves at once like a checkbox in the
+      // settings dialog would; this dialog has no autosave listeners of its
+      // own, so each control here says so itself.
+      const toggled = () => {renderRepos(names); scheduleSave(0);};
+
+      const table = document.createElement("table");
+      const head = table.createTHead().insertRow();
+      head.append(document.createElement("th"));
+      for (const [slug, description] of columns) {
+        const on = names.filter(name => repos.get(name)?.tasks.has(slug)).length;
+        const state = on === 0 ? "off" : on === names.length ? "on" : "partial";
+        const th = document.createElement("th");
+        // The column header selects all, or deselects all once it is all on.
+        th.append(taskToggle(slug, description, state, () => {
+          const all = state === "on";
+          for (const name of names) {
+            const repo = repoState(name);
+            all ? repo.tasks.delete(slug) : repo.tasks.add(slug);
+          }
           toggled();
         }));
+        head.append(th);
+      }
+
+      const body = table.createTBody();
+      for (const name of names) {
+        const repo = repos.get(name);
+        const row = body.insertRow();
+        row.className = repo?.enabled ? "" : "off";
+        row.dataset.repo = name;
+        const label = document.createElement("label");
+        label.className = "check";
+        const check = document.createElement("input");
+        check.type = "checkbox";
+        check.checked = repo?.enabled ?? false;
+        check.onchange = () => {
+          // A repository ticked for the first time is swept for everything,
+          // as it was under the old global task pool; one ticked again keeps
+          // the picks it had when it was unticked.
+          const fresh = !repos.has(name);
+          const state = repoState(name);
+          state.enabled = check.checked;
+          if (fresh) state.tasks = new Set(options.tasks.map(t => t.slug));
+          toggled();
+        };
+        label.append(check, name);
+        const cell = document.createElement("div");
+        cell.className = "repo-cell";
+        cell.append(queueSelect(name, repo), label);
+        row.insertCell().append(cell);
+        // The instructions tooltip lives on the column header only; repeating
+        // it on every cell would just get in the way of the pointer.
+        for (const [slug] of columns) {
+          const state = repo?.tasks.has(slug) ? "on" : "off";
+          row.insertCell().append(taskToggle(slug, null, state, () => {
+            const tasks = repoState(name).tasks;
+            tasks.has(slug) ? tasks.delete(slug) : tasks.add(slug);
+            toggled();
+          }));
+        }
+      }
+      box.replaceChildren(table);
+      // The search box only appears once the list is long enough to want one.
+      const search = $("repos-search");
+      search.hidden = names.length <= 10;
+      if (search.hidden) $("repos-filter").value = "";
+      applyRepoFilter();
+    }
+
+    // Whether the live listing already came in, so edits and saves don't
+    // refetch it on every keystroke. Reset when the forge changes.
+    let loadedRepos = false;
+
+    async function loadRepos() {
+      const note = $("repos-note");
+      const button = $("repos-refresh");
+      const asked = $("f-kind").value;
+      button.disabled = true;
+      button.classList.add("loading");
+      note.textContent = "loading…";
+      note.title = "";
+      try {
+        const res = await fetch("/api/repos");
+        const body = await res.json();
+        if (!res.ok) throw new Error(body.error || res.status);
+        // The dropdown may have moved on while the old forge was answering;
+        // its listing is not the new forge's.
+        if (body.forge !== asked || $("f-kind").value !== asked) return;
+        note.textContent = "";
+        loadedRepos = true;
+        renderRepos(body.repos);
+      } catch (err) {
+        // The forge's own complaint can run to a CLI's whole stderr; the card
+        // says that the listing failed and the hover says why.
+        note.textContent = "could not load repositories";
+        note.title = String(err.message || err);
+      } finally {
+        button.disabled = false;
+        button.classList.remove("loading");
       }
     }
-    box.replaceChildren(table);
-    // The search box only appears once the list is long enough to want one.
-    const search = $("repos-search");
-    search.hidden = names.length <= 10;
-    if (search.hidden) $("repos-filter").value = "";
-    applyRepoFilter();
-  }
 
-  // Whether the live listing already came in, so edits and saves don't
-  // refetch it on every keystroke. Reset when the forge changes.
-  let loadedRepos = false;
-
-  async function loadRepos() {
-    const note = $("repos-note");
-    const button = $("repos-refresh");
-    const asked = $("f-kind").value;
-    button.disabled = true;
-    button.classList.add("loading");
-    note.textContent = "loading…";
-    note.title = "";
-    try {
-      const res = await fetch("/api/repos");
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error || res.status);
-      // The dropdown may have moved on while the old forge was answering;
-      // its listing is not the new forge's.
-      if (body.forge !== asked || $("f-kind").value !== asked) return;
-      note.textContent = "";
-      loadedRepos = true;
-      renderRepos(body.repos);
-    } catch (err) {
-      // The forge's own complaint can run to a CLI's whole stderr; the card
-      // says that the listing failed and the hover says why.
-      note.textContent = "could not load repositories";
-      note.title = String(err.message || err);
-    } finally {
-      button.disabled = false;
-      button.classList.remove("loading");
+    // Fetch the forge's repositories as soon as its settings allow it: on page
+    // load, and again after a save makes the forge newly listable.
+    function autoLoadRepos(s) {
+      const f = s.forge;
+      const listable = f.token_set && (f.kind !== "gitea" || f.url);
+      if (listable && !loadedRepos) loadRepos();
     }
-  }
 
-  // Fetch the forge's repositories as soon as its settings allow it: on page
-  // load, and again after a save makes the forge newly listable.
-  function autoLoadRepos(s) {
-    const f = s.forge;
-    const listable = f.token_set && (f.kind !== "gitea" || f.url);
-    if (listable && !loadedRepos) loadRepos();
-  }
-
-  function renderSettings(s) {
-    renderModels(s.model);
-    $("proxy-base-url").value = s.proxy.base_url;
-    // Both keys are optional, and each is useless for a different reason
-    // when unset, so the empty placeholder says which.
-    const UNSET = {
-      "api-key": "none — a keyless proxy takes any key",
-      "management-key": "none — no account status",
-    };
-    for (const key of ["api-key", "management-key"]) {
-      const input = $(`proxy-${key}`);
-      input.value = "";
-      input.placeholder = s.proxy[key.replace("-", "_") + "_set"]
-        ? "key set — leave blank to keep" : UNSET[key];
-    }
-    $("s-rate-tasks").value = s.rate_limit?.tasks ?? "";
-    $("s-rate-hours").value = s.rate_limit?.hours ?? "";
-    $("s-max-open-prs").value = s.max_open_prs ?? "";
-    $("s-timeout").value = Math.max(1, Math.round(s.turn_timeout_secs / 60));
-    renderSchedule(s.schedule);
-    renderSigning(s);
-    $("s-forge-commands").checked = !!s.forge_commands;
-    $("s-post-receipts").checked = s.post_receipts !== false;
-    const f = s.forge;
-    renderForgeKind(f.kind);
-    const token = $("f-token");
-    token.value = "";
-    token.placeholder = f.token_set ? "token set — leave blank to keep" : "no token";
-    $("f-url").value = f.url;
-    repos.clear();
-    for (const [name, repo] of Object.entries(f.repos))
-      repos.set(name, { enabled: repo.enabled, tasks: new Set(repo.tasks) });
-    // Show the stored picks even before a live listing is loaded, so an
-    // unreachable forge can't silently drop them.
-    renderRepos([...repos.keys()].sort());
-    autoLoadRepos(s);
-  }
-
-  // The key's card appears once signing is on: the server makes the key on
-  // first ask, so the public half is there to register before the first
-  // signed commit. The checkbox itself sits with the other switches.
-  function renderSigning(s) {
-    $("s-sign-commits").checked = s.sign_commits;
-    $("signing-card").hidden = !s.sign_commits;
-    const key = s.signing_key;
-    $("signing-key").hidden = !key?.public;
-    $("signing-public").value = key?.public ?? "";
-    $("signing-error").hidden = !key?.error;
-    $("signing-error").textContent = key?.error ? "no signing key: " + key.error : "";
-  }
-
-  async function loadSettings() {
-    const res = await fetch("/api/options");
-    if (res.ok) {
-      options = await res.json();
-      // Re-hand the hues in pool order: a turn rendered before this landed
-      // took whatever came first, and the colors are easier to learn when a
-      // task's hue is the same on every page load. Slugs the pool no longer
-      // offers are handed theirs on sight, after the pool's.
-      taskHues.clear();
-      for (const task of options.tasks) taskHues.set(task.slug, taskHues.size);
-      if (state) render();
-    }
-    const settings = await fetch("/api/settings");
-    if (settings.ok) renderSettings(await settings.json());
-  }
-
-  function settingsBody() {
-    const num = value => value === "" ? null : Number(value);
-    const minutes = num($("s-timeout").value);
-    // No task count means no limit, whatever the window says; an empty
-    // window is an hour.
-    const tasks = num($("s-rate-tasks").value);
-    const hours = num($("s-rate-hours").value);
-    // The server reads both as whole numbers and would refuse a fraction
-    // with a parse error nobody can act on, so say what is wrong here.
-    // The range itself is the server's to check.
-    for (const n of [tasks, hours])
-      if (n !== null && !Number.isInteger(n))
-        throw new Error("the rate limit takes whole numbers of tasks and hours");
-    const maxOpenPrs = num($("s-max-open-prs").value);
-    if (maxOpenPrs !== null && !Number.isInteger(maxOpenPrs))
-      throw new Error("the open-PR budget takes a whole number of PRs");
-    const body = {
-      proxy: {
-        base_url: $("proxy-base-url").value,
-        // Empty means "keep the stored key"; the server never sends it back.
-        api_key: $("proxy-api-key").value,
-        management_key: $("proxy-management-key").value,
-      },
-      model: $("s-model").value,
-      rate_limit: tasks === null ? null : { tasks, hours: hours ?? 1 },
-      max_open_prs: maxOpenPrs,
-      turn_timeout_secs: minutes === null ? 0 : minutes * 60,
-      sign_commits: $("s-sign-commits").checked,
-      schedule: {
-        enabled: $("s-schedule-enabled").checked,
-        start_minute: toMinutes($("s-schedule-start").value),
-        end_minute: toMinutes($("s-schedule-end").value),
-      },
-      forge_commands: $("s-forge-commands").checked,
-      post_receipts: $("s-post-receipts").checked,
-      forge: {
-        kind: $("f-kind").value,
-        // Empty means "keep the stored token"; the server never sends it
-        // back — unless the kind changed, when it drops the old one.
-        token: $("f-token").value,
-        url: $("f-url").value,
-        repos: Object.fromEntries([...repos].map(([name, repo]) =>
-          [name, { enabled: repo.enabled, tasks: [...repo.tasks].sort() }])),
-      },
-    };
-    return body;
-  }
-
-  // Edits save themselves. A save in flight sets `again` instead of racing a
-  // second PUT, so the last edit always wins and the form is never rewritten
-  // under the cursor.
-  let timer = null, saving = false, again = false;
-
-  // How the save went, on both dialogs: the task matrix is saved with the
-  // settings, and whichever is open is where the edit was made.
-  function saveStatus(outcome, text) {
-    for (const id of ["settings-status", "tasks-status"]) {
-      $(id).className = "save-status " + outcome;
-      $(id).textContent = text;
-    }
-  }
-
-  function scheduleSave(delay) {
-    clearTimeout(timer);
-    timer = setTimeout(save, delay);
-  }
-
-  async function save() {
-    clearTimeout(timer);
-    if (saving) {
-      again = true;
-      return;
-    }
-    saving = true;
-    saveStatus("saving", "saving…");
-    try {
-      const res = await fetch("/api/settings", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(settingsBody()),
-      });
-      const returned = await res.json();
-      if (!res.ok) throw new Error(returned.error || res.status);
-      // The token is write-only: once stored, drop what was typed and say so.
+    function renderSettings(s) {
+      renderModels(s.model);
+      $("proxy-base-url").value = s.proxy.base_url;
+      // Both keys are optional, and each is useless for a different reason
+      // when unset, so the empty placeholder says which.
+      const UNSET = {
+        "api-key": "none — a keyless proxy takes any key",
+        "management-key": "none — no account status",
+      };
+      for (const key of ["api-key", "management-key"]) {
+        const input = $(`proxy-${key}`);
+        input.value = "";
+        input.placeholder = s.proxy[key.replace("-", "_") + "_set"]
+          ? "key set — leave blank to keep" : UNSET[key];
+      }
+      $("s-rate-tasks").value = s.rate_limit?.tasks ?? "";
+      $("s-rate-hours").value = s.rate_limit?.hours ?? "";
+      $("s-max-open-prs").value = s.max_open_prs ?? "";
+      $("s-timeout").value = Math.max(1, Math.round(s.turn_timeout_secs / 60));
+      renderSchedule(s.schedule);
+      renderSigning(s);
+      $("s-forge-commands").checked = !!s.forge_commands;
+      $("s-post-receipts").checked = s.post_receipts !== false;
+      const f = s.forge;
+      renderForgeKind(f.kind);
       const token = $("f-token");
-      if (token.value) {
-        token.value = "";
-        token.placeholder = returned.forge.token_set
-          ? "token set — leave blank to keep" : "no token";
+      token.value = "";
+      token.placeholder = f.token_set ? "token set — leave blank to keep" : "no token";
+      $("f-url").value = f.url;
+      repos.clear();
+      for (const [name, repo] of Object.entries(f.repos))
+        repos.set(name, {enabled: repo.enabled, tasks: new Set(repo.tasks)});
+      // Show the stored picks even before a live listing is loaded, so an
+      // unreachable forge can't silently drop them.
+      renderRepos([...repos.keys()].sort());
+      autoLoadRepos(s);
+    }
+
+    // The key's card appears once signing is on: the server makes the key on
+    // first ask, so the public half is there to register before the first
+    // signed commit. The checkbox itself sits with the other switches.
+    function renderSigning(s) {
+      $("s-sign-commits").checked = s.sign_commits;
+      $("signing-card").hidden = !s.sign_commits;
+      const key = s.signing_key;
+      $("signing-key").hidden = !key?.public;
+      $("signing-public").value = key?.public ?? "";
+      $("signing-error").hidden = !key?.error;
+      $("signing-error").textContent = key?.error ? "no signing key: " + key.error : "";
+    }
+
+    async function loadSettings() {
+      const res = await fetch("/api/options");
+      if (res.ok) {
+        options = await res.json();
+        // Re-hand the hues in pool order: a turn rendered before this landed
+        // took whatever came first, and the colors are easier to learn when a
+        // task's hue is the same on every page load. Slugs the pool no longer
+        // offers are handed theirs on sight, after the pool's.
+        taskHues.clear();
+        for (const task of options.tasks) taskHues.set(task.slug, taskHues.size);
+        if (state) render();
       }
-      saveStatus("ok", "saved — applies from the next turn");
-      // A save can make the forge newly listable (token stored, URL set).
-      autoLoadRepos(returned);
-      // Turning signing on is what makes the key; show it at once.
-      renderSigning(returned);
-    } catch (err) {
-      saveStatus("err", String(err.message || err));
-    } finally {
-      saving = false;
-      if (again) {
-        again = false;
-        scheduleSave(0);
+      const settings = await fetch("/api/settings");
+      if (settings.ok) renderSettings(await settings.json());
+    }
+
+    function settingsBody() {
+      const num = value => value === "" ? null : Number(value);
+      const minutes = num($("s-timeout").value);
+      // No task count means no limit, whatever the window says; an empty
+      // window is an hour.
+      const tasks = num($("s-rate-tasks").value);
+      const hours = num($("s-rate-hours").value);
+      // The server reads both as whole numbers and would refuse a fraction
+      // with a parse error nobody can act on, so say what is wrong here.
+      // The range itself is the server's to check.
+      for (const n of [tasks, hours])
+        if (n !== null && !Number.isInteger(n))
+          throw new Error("the rate limit takes whole numbers of tasks and hours");
+      const maxOpenPrs = num($("s-max-open-prs").value);
+      if (maxOpenPrs !== null && !Number.isInteger(maxOpenPrs))
+        throw new Error("the open-PR budget takes a whole number of PRs");
+      const body = {
+        proxy: {
+          base_url: $("proxy-base-url").value,
+          // Empty means "keep the stored key"; the server never sends it back.
+          api_key: $("proxy-api-key").value,
+          management_key: $("proxy-management-key").value,
+        },
+        model: $("s-model").value,
+        rate_limit: tasks === null ? null : {tasks, hours: hours ?? 1},
+        max_open_prs: maxOpenPrs,
+        turn_timeout_secs: minutes === null ? 0 : minutes * 60,
+        sign_commits: $("s-sign-commits").checked,
+        schedule: {
+          enabled: $("s-schedule-enabled").checked,
+          start_minute: toMinutes($("s-schedule-start").value),
+          end_minute: toMinutes($("s-schedule-end").value),
+        },
+        forge_commands: $("s-forge-commands").checked,
+        post_receipts: $("s-post-receipts").checked,
+        forge: {
+          kind: $("f-kind").value,
+          // Empty means "keep the stored token"; the server never sends it
+          // back — unless the kind changed, when it drops the old one.
+          token: $("f-token").value,
+          url: $("f-url").value,
+          repos: Object.fromEntries([...repos].map(([name, repo]) =>
+            [name, {enabled: repo.enabled, tasks: [...repo.tasks].sort()}])),
+        },
+      };
+      return body;
+    }
+
+    // Edits save themselves. A save in flight sets `again` instead of racing a
+    // second PUT, so the last edit always wins and the form is never rewritten
+    // under the cursor.
+    let timer = null, saving = false, again = false;
+
+    // How the save went, on both dialogs: the task matrix is saved with the
+    // settings, and whichever is open is where the edit was made.
+    function saveStatus(outcome, text) {
+      for (const id of ["settings-status", "tasks-status"]) {
+        $(id).className = "save-status " + outcome;
+        $(id).textContent = text;
       }
     }
-  }
 
-  // ---- CLIProxyAPI ----
-  // The account itself lives in CLIProxyAPI, which owns the subscription
-  // login and refresh; the card only shows what the proxy's management API
-  // reports. Logging in happens out of band, wherever the proxy runs and
-  // against the config it was started with (in the Docker image, through
-  // `docker exec`; see the README), so there is no login flow here. The
-  // command itself is in the blocking problem the settings button carries,
-  // where there is room for it.
+    function scheduleSave(delay) {
+      clearTimeout(timer);
+      timer = setTimeout(save, delay);
+    }
 
-  let proxyHealth = null;
+    async function save() {
+      clearTimeout(timer);
+      if (saving) {
+        again = true;
+        return;
+      }
+      saving = true;
+      saveStatus("saving", "saving…");
+      try {
+        const res = await fetch("/api/settings", {
+          method: "PUT",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(settingsBody()),
+        });
+        const returned = await res.json();
+        if (!res.ok) throw new Error(returned.error || res.status);
+        // The token is write-only: once stored, drop what was typed and say so.
+        const token = $("f-token");
+        if (token.value) {
+          token.value = "";
+          token.placeholder = returned.forge.token_set
+            ? "token set — leave blank to keep" : "no token";
+        }
+        saveStatus("ok", "saved — applies from the next turn");
+        // A save can make the forge newly listable (token stored, URL set).
+        autoLoadRepos(returned);
+        // Turning signing on is what makes the key; show it at once.
+        renderSigning(returned);
+      } catch (err) {
+        saveStatus("err", String(err.message || err));
+      } finally {
+        saving = false;
+        if (again) {
+          again = false;
+          scheduleSave(0);
+        }
+      }
+    }
 
-  function renderProxy(h) {
-    proxyHealth = h;
-    let text, cls;
-    if (!h || !h.proxy_up) {
-      text = "unreachable";
-      cls = "err";
-    } else if (h.error) {
-      text = "reachable; " + h.error;
-      cls = "warn";
-    } else if (!h.managed) {
-      text = "reachable — add the management key for account status";
-      cls = "warn";
-    } else if (!h.connected) {
-      text = "reachable, but no account is logged in — log in to CLIProxyAPI "
-        + "where it runs; the README has the command";
-      cls = "err";
-    } else if (!h.refresh_ok) {
-      text = "reachable; refresh failing — log in to CLIProxyAPI again";
-      cls = "err";
-    } else {
-      // Connected: the dot's tooltip is the only place the account's own
-      // details show, so it carries the refresh and call counts too.
-      text = ["connected" + (h.login ? " to " + h.login : "")
+    // ---- CLIProxyAPI ----
+    // The account itself lives in CLIProxyAPI, which owns the subscription
+    // login and refresh; the card only shows what the proxy's management API
+    // reports. Logging in happens out of band, wherever the proxy runs and
+    // against the config it was started with (in the Docker image, through
+    // `docker exec`; see the README), so there is no login flow here. The
+    // command itself is in the blocking problem the settings button carries,
+    // where there is room for it.
+
+    let proxyHealth = null;
+
+    function renderProxy(h) {
+      proxyHealth = h;
+      let text, cls;
+      if (!h || !h.proxy_up) {
+        text = "unreachable";
+        cls = "err";
+      } else if (h.error) {
+        text = "reachable; " + h.error;
+        cls = "warn";
+      } else if (!h.managed) {
+        text = "reachable — add the management key for account status";
+        cls = "warn";
+      } else if (!h.connected) {
+        text = "reachable, but no account is logged in — log in to CLIProxyAPI "
+          + "where it runs; the README has the command";
+        cls = "err";
+      } else if (!h.refresh_ok) {
+        text = "reachable; refresh failing — log in to CLIProxyAPI again";
+        cls = "err";
+      } else {
+        // Connected: the dot's tooltip is the only place the account's own
+        // details show, so it carries the refresh and call counts too.
+        text = ["connected" + (h.login ? " to " + h.login : "")
           + (h.email ? " as " + h.email : ""),
         h.last_refresh ? "last refresh " + new Date(h.last_refresh).toLocaleString() : "",
         h.success != null ? `${h.success} ok / ${h.failed ?? 0} failed` : "",
-      ].filter(Boolean).join(" · ");
-      cls = "ok";
+        ].filter(Boolean).join(" · ");
+        cls = "ok";
+      }
+      const dot = $("proxy-health");
+      dot.className = "health " + cls;
+      dot.title = text;
+      dot.setAttribute("aria-label", "proxy " + text);
+      $("proxy-note").textContent = h && state?.oauth_gated_until
+        ? "turns held until " + new Date(state.oauth_gated_until * 1000).toLocaleString() : "";
+      renderUsage(h);
     }
-    const dot = $("proxy-health");
-    dot.className = "health " + cls;
-    dot.title = text;
-    dot.setAttribute("aria-label", "proxy " + text);
-    $("proxy-note").textContent = h && state?.oauth_gated_until
-      ? "turns held until " + new Date(state.oauth_gated_until * 1000).toLocaleString() : "";
-    renderUsage(h);
-  }
 
-  // The subscription's 5-hour and 7-day usage windows, as bars. They are
-  // read through the management API, so they show only with its key set and
-  // an account logged in whose provider reports them (Claude's); a reading
-  // that failed says so rather than leaving the bars out without a word.
-  function renderUsage(h) {
-    const box = $("proxy-usage");
-    const managed = !!(h && h.proxy_up && h.managed && h.connected && h.usage_tracked);
-    box.hidden = !managed;
-    if (!managed) return;
-    const windows = [["5h", h.usage?.five_hour], ["7d", h.usage?.seven_day]]
-      .filter(([, usage]) => usage);
-    if (!windows.length) {
-      box.replaceChildren(Object.assign(document.createElement("span"),
-        { className: "muted", textContent: "usage limits unavailable" }));
-      return;
+    // The subscription's 5-hour and 7-day usage windows, as bars. They are
+    // read through the management API, so they show only with its key set and
+    // an account logged in whose provider reports them (Claude's); a reading
+    // that failed says so rather than leaving the bars out without a word.
+    function renderUsage(h) {
+      const box = $("proxy-usage");
+      const managed = !!(h && h.proxy_up && h.managed && h.connected && h.usage_tracked);
+      box.hidden = !managed;
+      if (!managed) return;
+      const windows = [["5h", h.usage?.five_hour], ["7d", h.usage?.seven_day]]
+        .filter(([, usage]) => usage);
+      if (!windows.length) {
+        box.replaceChildren(Object.assign(document.createElement("span"),
+          {className: "muted", textContent: "usage limits unavailable"}));
+        return;
+      }
+      box.replaceChildren(...windows.map(([label, usage]) => usageBar(label, usage)));
     }
-    box.replaceChildren(...windows.map(([label, usage]) => usageBar(label, usage)));
-  }
 
-  function usageBar(label, usage) {
-    const used = Math.max(0, Math.min(100, usage.utilization));
-    const resets = usage.resets_at ? new Date(usage.resets_at) : null;
-    const row = document.createElement("div");
-    row.className = "usage";
-    const meter = document.createElement("div");
-    meter.className = "meter";
-    meter.setAttribute("role", "progressbar");
-    meter.setAttribute("aria-label", label + " usage limit");
-    meter.setAttribute("aria-valuemin", 0);
-    meter.setAttribute("aria-valuemax", 100);
-    meter.setAttribute("aria-valuenow", Math.round(used));
-    const fill = document.createElement("div");
-    fill.className = "meter-fill" + (used >= 90 ? " err" : used >= 70 ? " warn" : "");
-    fill.style.width = used + "%";
-    meter.append(fill);
-    row.append(
-      Object.assign(document.createElement("span"),
-        { className: "usage-label", textContent: label }),
-      meter,
-      Object.assign(document.createElement("span"), {
-        className: "usage-figure",
-        textContent: Math.round(used) + "%" + (resets && !isNaN(resets)
-          ? " · resets " + resets.toLocaleString([],
-            { weekday: "short", hour: "2-digit", minute: "2-digit" })
-          : ""),
-      }));
-    row.title = Math.round(used) + "% of the " + (label === "5h" ? "5-hour" : "7-day")
-      + " usage limit used" + (resets && !isNaN(resets)
-        ? "; resets " + resets.toLocaleString() : "");
-    return row;
-  }
+    function usageBar(label, usage) {
+      const used = Math.max(0, Math.min(100, usage.utilization));
+      const resets = usage.resets_at ? new Date(usage.resets_at) : null;
+      const row = document.createElement("div");
+      row.className = "usage";
+      const meter = document.createElement("div");
+      meter.className = "meter";
+      meter.setAttribute("role", "progressbar");
+      meter.setAttribute("aria-label", label + " usage limit");
+      meter.setAttribute("aria-valuemin", 0);
+      meter.setAttribute("aria-valuemax", 100);
+      meter.setAttribute("aria-valuenow", Math.round(used));
+      const fill = document.createElement("div");
+      fill.className = "meter-fill" + (used >= 90 ? " err" : used >= 70 ? " warn" : "");
+      fill.style.width = used + "%";
+      meter.append(fill);
+      row.append(
+        Object.assign(document.createElement("span"),
+          {className: "usage-label", textContent: label}),
+        meter,
+        Object.assign(document.createElement("span"), {
+          className: "usage-figure",
+          textContent: Math.round(used) + "%" + (resets && !isNaN(resets)
+            ? " · resets " + resets.toLocaleString([],
+              {weekday: "short", hour: "2-digit", minute: "2-digit"})
+            : ""),
+        }));
+      row.title = Math.round(used) + "% of the " + (label === "5h" ? "5-hour" : "7-day")
+        + " usage limit used" + (resets && !isNaN(resets)
+          ? "; resets " + resets.toLocaleString() : "");
+      return row;
+    }
 
-  // The forge's reachability, as the dot beside its URL: the server asks the
-  // forge who its token is, so a dead host and a rejected token both show,
-  // and the forge's own complaint is the tooltip rather than card text.
-  const FORGE_REACH = {
-    "ok": ["ok", h => "connected as " + h.account],
-    "unauthorized": ["err", h => "token rejected: " + h.error],
-    "unreachable": ["err", h => "can't connect: " + h.error],
-    "incomplete": ["warn", h => "connected, but " + h.error],
-    "checking": ["", () => "checking…"],
-    "no-token": ["", () => "no token"],
-    "no-url": ["", () => "needs a URL"],
-  };
+    // The forge's reachability, as the dot beside its URL: the server asks the
+    // forge who its token is, so a dead host and a rejected token both show,
+    // and the forge's own complaint is the tooltip rather than card text.
+    const FORGE_REACH = {
+      "ok": ["ok", h => "connected as " + h.account],
+      "unauthorized": ["err", h => "token rejected: " + h.error],
+      "unreachable": ["err", h => "can't connect: " + h.error],
+      "incomplete": ["warn", h => "connected, but " + h.error],
+      "checking": ["", () => "checking…"],
+      "no-token": ["", () => "no token"],
+      "no-url": ["", () => "needs a URL"],
+    };
 
-  function renderForgeHealth(h) {
-    h = h ?? { state: "checking" };
-    const [cls, describe] = FORGE_REACH[h.state] ?? FORGE_REACH.checking;
-    const text = describe(h);
-    const dot = $("f-health");
-    dot.className = "health " + cls;
-    dot.title = text;
-    dot.setAttribute("aria-label", "forge " + text);
-  }
+    function renderForgeHealth(h) {
+      h = h ?? {state: "checking"};
+      const [cls, describe] = FORGE_REACH[h.state] ?? FORGE_REACH.checking;
+      const text = describe(h);
+      const dot = $("f-health");
+      dot.className = "health " + cls;
+      dot.title = text;
+      dot.setAttribute("aria-label", "forge " + text);
+    }
 
-  // The search box narrows the list client-side.
-  $("repos-filter").addEventListener("input", applyRepoFilter);
-  // The auto-load only runs once per forge, so a listing fetched when the
-  // page opened goes stale; the button re-fetches it on demand.
-  $("repos-refresh").onclick = loadRepos;
-  $("signing-copy").onclick = () =>
-    navigator.clipboard?.writeText($("signing-public").value);
-  // Delegated to the settings dialog. Typing debounces; committed choices
-  // save at once. Secret fields (the forge token, proxy keys) are left to
-  // `change` alone, so a partial secret is never stored. The tasks dialog's
-  // controls save themselves.
-  $("settings").addEventListener("input", event => {
-    if (event.target.type !== "password") scheduleSave(600);
-  });
-  $("settings").addEventListener("change", event => {
-    if (event.target.id === "s-schedule-enabled") paintSchedule();
-    if (event.target.id === "f-kind") switchForge(event.target.value);
-    scheduleSave(0);
-  });
-  // The octocat is already inlined for the forge card; reuse it.
-  $("github-link").querySelector("path").setAttribute("d", FORGE_ICONS.github.path);
-  for (const name of ["settings", "tasks"]) {
-    const dialog = $(name);
-    $(name + "-open").onclick = () => dialog.showModal();
-    $(name + "-close").onclick = () => dialog.close();
-    // A click on the backdrop closes the dialog; real clicks inside land on
-    // a child, so a click whose target is the dialog itself and whose point
-    // is outside its box can only be the backdrop.
-    dialog.addEventListener("click", event => {
-      const box = dialog.getBoundingClientRect();
-      const outside = event.clientX < box.left || event.clientX > box.right
-        || event.clientY < box.top || event.clientY > box.bottom;
-      if (event.target === dialog && outside) dialog.close();
+    // The search box narrows the list client-side.
+    $("repos-filter").addEventListener("input", applyRepoFilter);
+    // The auto-load only runs once per forge, so a listing fetched when the
+    // page opened goes stale; the button re-fetches it on demand.
+    $("repos-refresh").onclick = loadRepos;
+    $("signing-copy").onclick = () =>
+      navigator.clipboard?.writeText($("signing-public").value);
+    // Delegated to the settings dialog. Typing debounces; committed choices
+    // save at once. Secret fields (the forge token, proxy keys) are left to
+    // `change` alone, so a partial secret is never stored. The tasks dialog's
+    // controls save themselves.
+    $("settings").addEventListener("input", event => {
+      if (event.target.type !== "password") scheduleSave(600);
     });
-  }
-  // The new state comes right back over the event stream, which repaints the
-  // button; nothing to do here beyond sending the toggle.
-  $("pause").title = PAUSE_TIP;
-  $("pause").onclick = () => fetch("/api/paused", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ paused: !state?.paused }),
-  }).catch(() => {});
-  loadSettings();
+    $("settings").addEventListener("change", event => {
+      if (event.target.id === "s-schedule-enabled") paintSchedule();
+      if (event.target.id === "f-kind") switchForge(event.target.value);
+      scheduleSave(0);
+    });
+    // The octocat is already inlined for the forge card; reuse it.
+    $("github-link").querySelector("path").setAttribute("d", FORGE_ICONS.github.path);
+    for (const name of ["settings", "tasks"]) {
+      const dialog = $(name);
+      $(name + "-open").onclick = () => dialog.showModal();
+      $(name + "-close").onclick = () => dialog.close();
+      // A click on the backdrop closes the dialog; real clicks inside land on
+      // a child, so a click whose target is the dialog itself and whose point
+      // is outside its box can only be the backdrop.
+      dialog.addEventListener("click", event => {
+        const box = dialog.getBoundingClientRect();
+        const outside = event.clientX < box.left || event.clientX > box.right
+          || event.clientY < box.top || event.clientY > box.bottom;
+        if (event.target === dialog && outside) dialog.close();
+      });
+    }
+    // The new state comes right back over the event stream, which repaints the
+    // button; nothing to do here beyond sending the toggle.
+    $("pause").title = PAUSE_TIP;
+    $("pause").onclick = () => fetch("/api/paused", {
+      method: "PUT",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({paused: !state?.paused}),
+    }).catch(() => { });
+    loadSettings();
 
-  setInterval(() => { if (state) renderClock(); }, 1000);
-  listen();
+    setInterval(() => {if (state) renderClock();}, 1000);
+    listen();
 
-  // Grid squares lighting up is how the page says a turn is under way: the
-  // background stirs while the agent works and settles back to a static
-  // grid the moment it stops. Skipped while the tab is hidden or when
-  // motion is unwelcome, since it is decoration either way.
-  const GRID = 80;
-  const LIT_CAP = 24;
-  const glow = $("glow");
-  const dimmed = matchMedia("(prefers-reduced-motion: reduce)");
-  const working = () => state && state.activity.state === "running";
-  setInterval(() => {
-    if (!working() || document.hidden || dimmed.matches) return;
-    if (glow.childElementCount >= LIT_CAP) return;
-    const cell = document.createElement("div");
-    cell.className = "glow-cell";
-    // Offset by one so the fill starts after the line that opens the square.
-    cell.style.left = Math.floor(Math.random() * glow.offsetWidth / GRID) * GRID + 1 + "px";
-    cell.style.top = Math.floor(Math.random() * glow.offsetHeight / GRID) * GRID + 1 + "px";
-    cell.style.animationDelay = (Math.random() * 0.6).toFixed(2) + "s";
-    cell.onanimationend = () => cell.remove();
-    glow.append(cell);
-  }, 300);
-</script>
+    // Grid squares lighting up is how the page says a turn is under way: the
+    // background stirs while the agent works and settles back to a static
+    // grid the moment it stops. Skipped while the tab is hidden or when
+    // motion is unwelcome, since it is decoration either way.
+    const GRID = 80;
+    const LIT_CAP = 24;
+    const glow = $("glow");
+    const dimmed = matchMedia("(prefers-reduced-motion: reduce)");
+    const working = () => state && state.activity.state === "running";
+    setInterval(() => {
+      if (!working() || document.hidden || dimmed.matches) return;
+      if (glow.childElementCount >= LIT_CAP) return;
+      const cell = document.createElement("div");
+      cell.className = "glow-cell";
+      // Offset by one so the fill starts after the line that opens the square.
+      cell.style.left = Math.floor(Math.random() * glow.offsetWidth / GRID) * GRID + 1 + "px";
+      cell.style.top = Math.floor(Math.random() * glow.offsetHeight / GRID) * GRID + 1 + "px";
+      cell.style.animationDelay = (Math.random() * 0.6).toFixed(2) + "s";
+      cell.onanimationend = () => cell.remove();
+      glow.append(cell);
+    }, 300);
+  </script>
 </body>
+
 </html>
