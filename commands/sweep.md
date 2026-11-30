@@ -138,6 +138,38 @@ the user decide what to do.
 - Clear the review request's notification once the review is submitted, as the
   `$3` skill describes
 
+## "triage"
+<!-- cache: issues -->
+
+- Answer the open issues that are owed an answer: those where the last word —
+  the newest comment, or the issue itself when nobody has commented — isn't
+  yours, whoever filed them. Issues assigned to you are the `respond` task's:
+  leave them. Work oldest first and stop after five, so a backlog is spread
+  over several turns
+- Read each one, look through the open and closed issues and PRs for prior art,
+  try what it describes against the default branch, then leave one comment
+  saying what you found:
+  - A bug you can reproduce: the exact commands or steps, the output, and where
+    the fault lives (`path:line` and the call path that reaches it). If the fix
+    is small and obvious, say so
+  - A bug you can't reproduce: what you tried (commit, platform, command), and
+    the specific information missing from the report that would let you try
+    again
+  - A feature request or a question: whether the code already does it (the
+    flag, setting, or doc section that does), whether an open issue or PR
+    already covers it (link it), or a short sketch of where it would go
+- Close an issue only on evidence, stated in the comment you close it with:
+  - Complete: a merged PR or a commit on the default branch already does what
+    it asks (link it, or cite `path:line`)
+  - No longer valid: the code it is about is gone, it no longer reproduces on
+    the default branch (name the commit), or it duplicates another issue (link
+    it)
+  Anything less clear-cut gets a comment and stays open
+- Apply labels the repository already uses (bug, needs-info, duplicate) when
+  they fit; never create new ones
+- Never assign an issue, edit its description, or open a PR for it in this
+  task: comments, labels and the closing above are the whole delivery
+
 ## "bump"
 
 - Bump the project's dependencies to the latest releases in `Cargo.toml`

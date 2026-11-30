@@ -19,6 +19,7 @@ Each "turn" does one of the following on a repo:
 | `respond`   | Responds to reviewer comments on its PRs and opens PRs for issues it's assigned            |
 | `rebase`    | Resolves merge conflicts on its own PRs, or closes PRs that have gone obsolete             |
 | `review`    | Reviews any PR it's asked to review, commenting inline and approving or requesting changes |
+| `triage`    | Answers open issues it hasn't replied to, and closes ones that are done or no longer valid |
 | `bump`      | Updates dependencies, handling any migration issues                                        |
 | `simplify`  | Removes dead code, simplifies implementations, drops trivial tests                         |
 | `todo`      | Handles a TODO comment in the code, or an item from the repo's `AGENTS.md` TODO list       |

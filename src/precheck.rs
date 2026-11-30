@@ -303,6 +303,148 @@ pub fn review_requests(
     Ok(keys)
 }
 
+/// Open issues examined per repository by `triage`'s probe. A backlog past
+/// one page is still the agent's to find; the probe only has to tell
+/// whether anything is waiting.
+pub const ISSUE_LIMIT: usize = 50;
+
+/// One page of the repository's open issues, oldest first where the forge
+/// can sort them (Gitea's listing can't, and answers newest first). Gitea's
+/// and GitHub's issue listings hold PRs too; those are dropped here.
+pub fn open_issues(forge: &Forge, repo: &str) -> Result<Vec<serde_json::Value>> {
+    login(forge)?;
+    let rows = forge_rows(
+        forge,
+        &format!("repos/{repo}/issues?state=open&type=issues&limit={ISSUE_LIMIT}"),
+        &format!(
+            "repos/{repo}/issues?state=open&sort=created&direction=asc&per_page={ISSUE_LIMIT}"
+        ),
+        &format!(
+            "projects/{}/issues?state=opened&order_by=created_at&sort=asc&per_page={ISSUE_LIMIT}",
+            project(repo)
+        ),
+    )?;
+    Ok(rows.into_iter().filter(|row| !is_pr(row)).collect())
+}
+
+/// Whether an issue-listing row is a PR: Gitea and GitHub mark one with a
+/// `pull_request` object, which Gitea writes as null on a plain issue.
+fn is_pr(row: &serde_json::Value) -> bool {
+    row.get("pull_request").is_some_and(|pr| !pr.is_null())
+}
+
+/// The open issues `triage` owes an answer, as sorted `number@updated_at`
+/// keys, read off the page [`open_issues`] fetched. An issue is owed one
+/// when the last word on it — its newest comment, or the issue itself when
+/// nobody has commented — isn't the bot's, whoever filed it. Issues assigned
+/// to the bot are left out: those are `respond`'s. `last_word` names who had
+/// the last word on an issue; the caller remembers its answers, since each
+/// can cost a request.
+///
+/// The set doubles as the precondition — non-empty means work — and as the
+/// state a skip is remembered against: a new issue, a new comment, or an
+/// edit moves `updated_at`, and the bot's own answer drops the issue out.
+pub fn untriaged_issues(
+    forge: &Forge,
+    open: &[serde_json::Value],
+    mut last_word: impl FnMut(&serde_json::Value) -> Result<String>,
+) -> Result<Vec<String>> {
+    let login = login(forge)?;
+    let mut keys = Vec::new();
+    for issue in open {
+        if assigned_to(issue, login) {
+            continue;
+        }
+        let Some(key) = issue_key(issue) else {
+            continue;
+        };
+        if last_word(issue)? != login {
+            keys.push(key);
+        }
+    }
+    keys.sort();
+    Ok(keys)
+}
+
+/// Who had the last word on one of the repository's issues: the author of
+/// its newest comment, or the issue's own author when it has no comments.
+/// One request for an issue with comments, none for one without. GitLab's
+/// system notes (label changes, mentions) aren't anybody's word and are
+/// skipped.
+pub fn last_word(forge: &Forge, repo: &str, issue: &serde_json::Value) -> Result<String> {
+    let author = issue["user"]["login"]
+        .as_str()
+        .or_else(|| issue["author"]["username"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let count = issue["comments"]
+        .as_u64()
+        .or_else(|| issue["user_notes_count"].as_u64())
+        .unwrap_or(0);
+    let number = issue["number"].as_u64().or_else(|| issue["iid"].as_u64());
+    if let (1.., Some(number)) = (count, number) {
+        // Gitea answers every comment at once, oldest first; GitHub pages
+        // them oldest first, so the newest is on the page the count puts
+        // last; GitLab can sort its notes newest first.
+        let comments = forge_rows(
+            forge,
+            &format!("repos/{repo}/issues/{number}/comments"),
+            &format!(
+                "repos/{repo}/issues/{number}/comments?per_page=100&page={}",
+                count.div_ceil(100)
+            ),
+            &format!(
+                "projects/{}/issues/{number}/notes?sort=desc&order_by=created_at&per_page=100",
+                project(repo)
+            ),
+        )?;
+        let newest_first = forge.kind == ForgeKind::Gitlab;
+        return Ok(newest_author(&comments, newest_first).map_or(author, str::to_owned));
+    }
+    Ok(author)
+}
+
+/// The author of the newest comment in a listing that is in time order,
+/// newest first or oldest first, under either forge spelling. System notes
+/// don't count; None when no comment is left.
+fn newest_author(comments: &[serde_json::Value], newest_first: bool) -> Option<&str> {
+    match newest_first {
+        true => comments.iter().find_map(comment_author),
+        false => comments.iter().rev().find_map(comment_author),
+    }
+}
+
+/// Who wrote a comment, under either forge spelling; None for a GitLab
+/// system note or an entry that names nobody.
+fn comment_author(comment: &serde_json::Value) -> Option<&str> {
+    if comment["system"].as_bool() == Some(true) {
+        return None;
+    }
+    comment["user"]["login"]
+        .as_str()
+        .or_else(|| comment["author"]["username"].as_str())
+}
+
+/// Whether `login` is among the issue's assignees, under either forge
+/// spelling (`assignees[].login` on Gitea and GitHub, `assignees[].username`
+/// on GitLab).
+fn assigned_to(issue: &serde_json::Value, login: &str) -> bool {
+    issue["assignees"].as_array().is_some_and(|assignees| {
+        assignees
+            .iter()
+            .any(|a| a["login"].as_str().or_else(|| a["username"].as_str()) == Some(login))
+    })
+}
+
+/// `number@updated_at` naming the issue's current revision, under either
+/// forge spelling (`number` on Gitea and GitHub, `iid` on GitLab). None for
+/// a malformed entry, which is dropped rather than failing the whole probe.
+pub fn issue_key(issue: &serde_json::Value) -> Option<String> {
+    let number = issue["number"].as_u64().or_else(|| issue["iid"].as_u64())?;
+    let updated = issue["updated_at"].as_str()?;
+    Some(format!("{number}@{updated}"))
+}
+
 /// The PRs and issues the bot opened on the repository at or after `since`
 /// (epoch seconds): what a completed turn delivered. Asked after the turn
 /// rather than diffed against a listing taken before it, so it costs one
@@ -754,6 +896,100 @@ mod tests {
             conflicting_prs(&gitea("bot"), "me/repo", prs.as_array().unwrap()).unwrap(),
             ["12@ccc", "15@eee"]
         );
+    }
+
+    /// `triage` owes an answer on every open issue where the last word isn't
+    /// the bot's, whoever filed it, except those assigned to the bot
+    /// (`respond`'s). Keyless entries are dropped, the keys come back
+    /// sorted, and a failed comment read fails the whole probe rather than
+    /// reading as "answered".
+    #[test]
+    fn untriaged_issues_are_the_ones_without_the_bots_last_word() {
+        let issues = json!([
+            // A person's issue, nobody has answered.
+            {"number": 9, "updated_at": "t9", "last": "alice"},
+            // The bot answered it.
+            {"number": 3, "updated_at": "t3", "last": "bot"},
+            // The bot's own issue, and someone has replied since.
+            {"number": 5, "updated_at": "t5", "last": "carol"},
+            // Assigned to the bot: `respond` owns it.
+            {"number": 6, "updated_at": "t6", "last": "alice", "assignees": [{"login": "bot"}]},
+            // Assigned to someone else on GitLab's spelling: still triage's.
+            {"iid": 4, "updated_at": "t4", "last": "dan", "assignees": [{"username": "dan"}]},
+            // No stamp to key it on.
+            {"number": 8, "last": "alice"},
+        ]);
+        let open = issues.as_array().unwrap();
+        let last = |issue: &serde_json::Value| Ok(issue["last"].as_str().unwrap().to_owned());
+        assert_eq!(
+            untriaged_issues(&gitea("bot"), open, last).unwrap(),
+            ["4@t4", "5@t5", "9@t9"]
+        );
+        let broken = |_: &serde_json::Value| -> Result<String> { bail!("no comments page") };
+        assert!(untriaged_issues(&gitea("bot"), open, broken).is_err());
+        assert!(untriaged_issues(&gitea(""), open, last).is_err());
+    }
+
+    /// Gitea's and GitHub's issue listings carry PRs too, marked by a
+    /// `pull_request` object that Gitea writes as null on a plain issue.
+    #[test]
+    fn issue_listings_tell_prs_apart() {
+        assert!(is_pr(&json!({"pull_request": {"merged": false}})));
+        assert!(!is_pr(&json!({"pull_request": null})));
+        assert!(!is_pr(&json!({"number": 1})));
+    }
+
+    /// An issue with no comments is answered by its author without a
+    /// request, so the probe costs nothing on a quiet backlog.
+    #[test]
+    fn an_uncommented_issue_has_its_authors_last_word() {
+        let issue = json!({"number": 1, "comments": 0, "user": {"login": "alice"}});
+        assert_eq!(
+            last_word(&gitea("bot"), "me/repo", &issue).unwrap(),
+            "alice"
+        );
+        let issue = json!({"iid": 1, "user_notes_count": 0, "author": {"username": "bob"}});
+        assert_eq!(last_word(&gitea("bot"), "me/repo", &issue).unwrap(), "bob");
+    }
+
+    /// The newest comment's author, in either listing order, skipping
+    /// GitLab's system notes.
+    #[test]
+    fn newest_author_reads_either_order_and_skips_system_notes() {
+        let oldest_first = json!([
+            {"user": {"login": "alice"}},
+            {"user": {"login": "bot"}},
+        ]);
+        assert_eq!(
+            newest_author(oldest_first.as_array().unwrap(), false),
+            Some("bot")
+        );
+        let newest_first = json!([
+            {"system": true, "author": {"username": "gitlab"}},
+            {"system": false, "author": {"username": "carol"}},
+            {"system": false, "author": {"username": "bot"}},
+        ]);
+        assert_eq!(
+            newest_author(newest_first.as_array().unwrap(), true),
+            Some("carol")
+        );
+        let only_system = json!([{"system": true, "author": {"username": "gitlab"}}]);
+        assert_eq!(newest_author(only_system.as_array().unwrap(), true), None);
+        assert_eq!(newest_author(&[], false), None);
+    }
+
+    #[test]
+    fn issue_key_reads_either_forge_spelling() {
+        assert_eq!(
+            issue_key(&json!({"number": 12, "updated_at": "2026-11-30T10:00:00Z"})),
+            Some("12@2026-11-30T10:00:00Z".to_owned())
+        );
+        assert_eq!(
+            issue_key(&json!({"iid": 7, "updated_at": "x"})),
+            Some("7@x".to_owned())
+        );
+        assert_eq!(issue_key(&json!({"updated_at": "x"})), None);
+        assert_eq!(issue_key(&json!({"number": 12})), None);
     }
 
     /// A Gitea forge with `login` as its resolved account. Gitea is the kind

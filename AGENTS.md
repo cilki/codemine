@@ -34,7 +34,7 @@ token counts approximate.
 - Pause lets the running turn finish and blocks every other turn, queued ones
   included. It isn't persisted across restarts.
 - The open-PR budget (1–20) holds back tasks that would open another PR.
-  `respond`, `rebase`, `review` and `feature` are exempt, as is any custom task
+  `respond`, `rebase`, `review`, `triage` and `feature` are exempt, as is any custom task
   marked `<!-- delivers: issue -->` under its heading.
 
 ### Queued turns
@@ -96,6 +96,12 @@ prompt. Without one, a task is never cached.
   precondition.
 - `reviews`: the set of pending review requests (`review`), also its
   precondition. Submitting a review clears the request.
+- `issues`: the open issues the bot owes an answer (`triage`), also its
+  precondition: those where the newest comment, or the issue itself when it
+  has none, isn't the bot's. Issues assigned to the bot are `respond`'s and
+  left out. Who had the last word is remembered per issue and `updated_at`
+  for the life of the process, so a draw pays one comment read per issue
+  that moved.
 
 Any other outcome retires the memory. `bump`, `todo`, `roleplay` and `feature`
 can become actionable without anything observable moving, so they are never
@@ -109,8 +115,8 @@ the file is cut to its first 8 KiB of whole lines.
 
 ### Drawing turns
 
-Each pass first probes `respond`, `rebase` and `review` on every repository;
-the first with work gets the turn. Otherwise a turn is drawn from the rest,
+Each pass first probes `respond`, `rebase`, `review` and `triage` on every
+repository; the first with work gets the turn. Otherwise a turn is drawn from the rest,
 weighted by how long the (task, repository) pair has gone without a turn (up to
 a week) and how often its turns completed rather than skipped. Never-run pairs
 outrank just-run ones; skipping pairs sink but never drop out. History lives in

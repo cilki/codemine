@@ -264,3 +264,11 @@ glab issue note <number> --message "<what you found>" --repo <namespace>/<projec
 Write the body to a file and pass it so the report keeps its formatting. Say
 what is wrong, where, and what you think should happen — the user is deciding
 from what you wrote, so leave out nothing they would need.
+
+To label an issue with labels the project already has, or to close one once
+your note has said why:
+
+```sh
+glab issue update <number> --label "<label>" --repo <namespace>/<project>
+glab issue close <number> --repo <namespace>/<project>
+```

@@ -203,3 +203,11 @@ gh issue comment <number> --body "<what you found>" --repo <owner>/<repo>
 Write the body to a file and pass it so the report keeps its formatting. Say
 what is wrong, where, and what you think should happen — the user is deciding
 from what you wrote, so leave out nothing they would need.
+
+To label an issue with labels the repository already has, or to close one
+once your comment has said why:
+
+```sh
+gh issue edit <number> --add-label "<label>" --repo <owner>/<repo>
+gh issue close <number> --repo <owner>/<repo>
+```

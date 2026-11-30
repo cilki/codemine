@@ -10,7 +10,9 @@
 //! forge's view of the bot's own open PRs, so its answer holds until one of
 //! those branches or the conflict set moves. `review` reads the forge's view
 //! of the PRs the bot has been asked to review, so its answer holds until a
-//! request is made, withdrawn, or the branch under it moves. Drawing any of
+//! request is made, withdrawn, or the branch under it moves. `triage` reads
+//! the open issues nobody has had an answer on from the bot, so its answer
+//! holds until an issue is filed, commented on or edited. Drawing any of
 //! them meanwhile buys a session's worth of tokens and another
 //! `TASK SKIPPED`.
 //! Each skip is remembered against that state and the task's own
@@ -23,6 +25,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -59,6 +62,11 @@ pub enum Basis {
     /// to say about and didn't submit on (or couldn't — a draft, a branch
     /// that won't build) would otherwise keep the probe true forever.
     Reviews,
+    /// The open issues the bot owes an answer, as `triage` sees them: those
+    /// where the last word isn't the bot's. Same duality again: an issue the
+    /// agent found nothing to say about would otherwise keep the probe true
+    /// until someone else touched it.
+    Issues,
 }
 
 impl Basis {
@@ -69,6 +77,7 @@ impl Basis {
             "feed" => Some(Basis::Feed),
             "prs" => Some(Basis::Prs),
             "reviews" => Some(Basis::Reviews),
+            "issues" => Some(Basis::Issues),
             _ => None,
         }
     }
@@ -91,7 +100,10 @@ pub fn basis(task: &str) -> Option<Basis> {
 /// something there, so only its memory holds it back. Every other task is
 /// always drawable.
 pub fn gated(task: &str) -> bool {
-    matches!(basis(task), Some(Basis::Feed | Basis::Prs | Basis::Reviews))
+    matches!(
+        basis(task),
+        Some(Basis::Feed | Basis::Prs | Basis::Reviews | Basis::Issues)
+    )
 }
 
 /// The state a skip was remembered against. Both halves have to still match
@@ -109,6 +121,14 @@ struct Mark {
 /// The remembered skips, keyed by forge, repository, and task.
 pub struct Cache {
     marks: JsonStore<BTreeMap<String, Mark>>,
+    /// Who had the last word on each issue `triage` has probed, keyed by
+    /// forge, repository and issue number, with the `updated_at` the answer
+    /// was read at. A comment moves `updated_at`, so an answer for the same
+    /// stamp still stands, and the probe pays one request per issue that
+    /// moved rather than one per issue with comments on every draw. Kept
+    /// for the life of the process only: losing it costs one round of
+    /// requests.
+    last_words: Mutex<BTreeMap<String, (String, String)>>,
 }
 
 impl Cache {
@@ -118,6 +138,7 @@ impl Cache {
     pub fn load(path: PathBuf) -> Cache {
         Cache {
             marks: JsonStore::load(path),
+            last_words: Mutex::default(),
         }
     }
 
@@ -147,6 +168,29 @@ impl Cache {
 
     fn marked(&self, key: &str) -> Option<Mark> {
         self.marks.lock().get(key).cloned()
+    }
+
+    /// Who had the last word on the issue, as `read` answers it, unless an
+    /// answer for the issue at its current `updated_at` is remembered.
+    fn last_word(
+        &self,
+        forge: ForgeKind,
+        repo: &str,
+        issue: &serde_json::Value,
+        read: impl FnOnce() -> Result<String>,
+    ) -> Result<String> {
+        let number = issue["number"].as_u64().or_else(|| issue["iid"].as_u64());
+        let stamp = issue["updated_at"].as_str().unwrap_or_default();
+        let key = format!("{}:{repo}#{}", forge.name(), number.unwrap_or_default());
+        let words = || self.last_words.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, login)) = words().get(&key)
+            && at == stamp
+        {
+            return Ok(login.clone());
+        }
+        let login = read()?;
+        words().insert(key, (stamp.to_owned(), login.clone()));
+        Ok(login)
     }
 }
 
@@ -192,6 +236,8 @@ pub struct Probe<'a> {
     listings: RefCell<BTreeMap<String, Option<OpenPrs>>>,
     conflicts: RefCell<BTreeMap<String, Option<PrKeys>>>,
     reviews: RefCell<BTreeMap<String, Option<PrKeys>>>,
+    /// The issues `triage` owes an answer, read off a listing of their own.
+    issues: RefCell<BTreeMap<String, Option<PrKeys>>>,
     /// The most open PRs of the bot's a repository may have before the tasks
     /// that open more are held back there; `None` is no budget.
     pr_budget: Option<usize>,
@@ -210,6 +256,7 @@ impl<'a> Probe<'a> {
             listings: RefCell::default(),
             conflicts: RefCell::default(),
             reviews: RefCell::default(),
+            issues: RefCell::default(),
             pr_budget: None,
             held: RefCell::default(),
         }
@@ -256,6 +303,9 @@ impl<'a> Probe<'a> {
             Some(basis @ (Basis::Prs | Basis::Reviews)) => {
                 self.pr_keys(basis, repo).is_some_and(|prs| !prs.is_empty())
             }
+            // `triage` has work only when an open issue is owed an answer;
+            // fail-closed for the same reason.
+            Some(Basis::Issues) => self.issue_keys(repo).is_some_and(|keys| !keys.is_empty()),
             // Every other task is always worth a turn; only the memory above
             // holds one back.
             _ => true,
@@ -272,6 +322,7 @@ impl<'a> Probe<'a> {
             basis @ (Basis::Prs | Basis::Reviews) => {
                 self.pr_keys(basis, repo).map(|prs| prs.join(" "))
             }
+            Basis::Issues => self.issue_keys(repo).map(|keys| keys.join(" ")),
         }
     }
 
@@ -300,8 +351,9 @@ impl<'a> Probe<'a> {
             // move off the remembered one is news. The same goes for the
             // conflict set: a force-push, a close, a conflict appearing or
             // resolving under base movement all change the string. And for
-            // the request set: a push, a re-request, a review submitted.
-            Basis::Head | Basis::Prs | Basis::Reviews => state == mark.state,
+            // the request set: a push, a re-request, a review submitted. And
+            // for the issue set: an issue filed, commented on, or answered.
+            Basis::Head | Basis::Prs | Basis::Reviews | Basis::Issues => state == mark.state,
             // Stamps from one server, only ever compared to each other, so
             // string order is time order — the same test `events::fresh`
             // makes. A stamp moving backward is a thread being read or
@@ -331,7 +383,9 @@ impl<'a> Probe<'a> {
         let (memo, what, read): (_, _, fn(&Forge, &str, &_) -> _) = match basis {
             Basis::Prs => (&self.conflicts, "conflicting PRs", conflicting_prs),
             Basis::Reviews => (&self.reviews, "review requests", review_requests),
-            Basis::Head | Basis::Feed => unreachable!("{basis:?} is not read off the PR page"),
+            Basis::Head | Basis::Feed | Basis::Issues => {
+                unreachable!("{basis:?} is not read off the PR page")
+            }
         };
         if let Some(keys) = memo.borrow().get(repo) {
             return keys.clone();
@@ -339,6 +393,23 @@ impl<'a> Probe<'a> {
         let open = self.open_prs(repo)?;
         once(memo, repo, || {
             read(self.forge, repo, &open).with_context(|| format!("failed to read {repo}'s {what}"))
+        })
+    }
+
+    /// The open issues `triage` owes an answer on the repository, answered
+    /// once per draw. `None` when the listing or a comment page couldn't be
+    /// read.
+    fn issue_keys(&self, repo: &str) -> Option<PrKeys> {
+        let read = || {
+            let open = crate::precheck::open_issues(self.forge, repo)?;
+            crate::precheck::untriaged_issues(self.forge, &open, |issue| {
+                self.cache.last_word(self.forge.kind, repo, issue, || {
+                    crate::precheck::last_word(self.forge, repo, issue)
+                })
+            })
+        };
+        once(&self.issues, repo, || {
+            read().with_context(|| format!("failed to read {repo}'s untriaged issues"))
         })
     }
 
@@ -455,16 +526,17 @@ mod tests {
         probe
     }
 
-    /// And for the PR keys `rebase` and `review` are probed out of — the
-    /// bot's conflicting PRs for the one, its review requests for the other.
-    /// `None` is a listing that couldn't be read.
+    /// And for the keys `rebase`, `review` and `triage` are probed out of —
+    /// the bot's conflicting PRs, its review requests, and the issues it owes
+    /// an answer. `None` is a listing that couldn't be read.
     fn pr_probe<'a>(cache: &'a Cache, task: &str, prs: Option<&[&str]>) -> Probe<'a> {
         let probe = Probe::new(cache, &GITHUB);
         let keys = prs.map(|prs| prs.iter().map(|pr| (*pr).to_owned()).collect());
         match task {
             "rebase" => &probe.conflicts,
             "review" => &probe.reviews,
-            other => panic!("{other} is not probed out of the PR page"),
+            "triage" => &probe.issues,
+            other => panic!("{other} is not probed out of a listing"),
         }
         .borrow_mut()
         .insert("me/repo".into(), keys);
@@ -492,6 +564,7 @@ mod tests {
         assert_eq!(basis("respond"), Some(Basis::Feed));
         assert_eq!(basis("rebase"), Some(Basis::Prs));
         assert_eq!(basis("review"), Some(Basis::Reviews));
+        assert_eq!(basis("triage"), Some(Basis::Issues));
         for task in unremembered {
             assert_eq!(basis(task), None, "{task}");
         }
@@ -499,7 +572,7 @@ mod tests {
         let declared: BTreeSet<&str> = head
             .into_iter()
             .chain(unremembered)
-            .chain(["respond", "rebase", "review"])
+            .chain(["respond", "rebase", "review", "triage"])
             .collect();
         for task in &declared {
             assert!(crate::prompts::defines(task), "{task} is gone");
@@ -600,8 +673,9 @@ mod tests {
         assert!(!probe.actionable("respond", "me/repo"));
     }
 
-    /// `rebase` is drawn only when the bot has an open conflicting PR, and
-    /// `review` only when someone has asked it for a review it hasn't given.
+    /// `rebase` is drawn only when the bot has an open conflicting PR,
+    /// `review` only when someone has asked it for a review it hasn't given,
+    /// and `triage` only when an open issue is owed an answer.
     /// Unlike the feed, an unreadable listing holds both back rather than
     /// drawing them: with nothing to remember a skip against, a probe that
     /// stayed broken used to cost an agent session per draw, forever.
@@ -609,7 +683,7 @@ mod tests {
     fn a_pr_task_is_drawn_only_when_the_listing_names_a_pr() {
         let root = tempfile::tempdir().unwrap();
         let cache = cache(&root);
-        for task in ["rebase", "review"] {
+        for task in ["rebase", "review", "triage"] {
             let probe = |prs| pr_probe(&cache, task, prs);
             assert!(
                 probe(Some(&["12@abc"])).actionable(task, "me/repo"),
@@ -633,7 +707,7 @@ mod tests {
     fn a_pr_skip_stands_until_its_pr_set_moves() {
         let root = tempfile::tempdir().unwrap();
         let cache = cache(&root);
-        for task in ["rebase", "review"] {
+        for task in ["rebase", "review", "triage"] {
             cache.remember(task, ForgeKind::Github, "me/repo", "12@abc");
             let probe = |prs| pr_probe(&cache, task, prs);
 
@@ -681,8 +755,8 @@ mod tests {
             )
         });
         probe.listings.borrow_mut().insert("me/repo".into(), page);
-        // `rebase` and `review` have work, so only the budget can hold them.
-        for memo in [&probe.conflicts, &probe.reviews] {
+        // The gated tasks have work, so only the budget could hold them.
+        for memo in [&probe.conflicts, &probe.reviews, &probe.issues] {
             memo.borrow_mut()
                 .insert("me/repo".into(), Some(vec!["12@abc".into()]));
         }
@@ -700,7 +774,7 @@ mod tests {
         for task in ["docs", "bump", "simplify"] {
             assert!(!full.actionable(task, "me/repo"), "{task}");
         }
-        for task in ["rebase", "review", "feature"] {
+        for task in ["rebase", "review", "triage", "feature"] {
             assert!(full.actionable(task, "me/repo"), "{task}");
         }
         let room = budget_probe(&cache, 3, Some(&["bot", "bot"]));
@@ -741,6 +815,7 @@ mod tests {
         assert!(probe.unread.get().is_none());
         assert!(probe.conflicts.borrow().is_empty());
         assert!(probe.reviews.borrow().is_empty());
+        assert!(probe.issues.borrow().is_empty());
     }
 
     #[test]
@@ -795,6 +870,7 @@ mod tests {
         assert!(probe.unread.get().is_none());
         assert!(probe.conflicts.borrow().is_empty());
         assert!(probe.reviews.borrow().is_empty());
+        assert!(probe.issues.borrow().is_empty());
     }
 
     /// A skip remembered under one wording of the task doesn't gate the next.
@@ -818,6 +894,41 @@ mod tests {
         let probe = Probe::new(&cache, &GITHUB);
         probe.heads.borrow_mut().insert("me/repo".into(), None);
         assert!(!probe.remembered("docs", "me/repo"));
+    }
+
+    /// Who had the last word on an issue is asked once per `updated_at`: the
+    /// same stamp is answered from memory, a moved one (a new comment) is
+    /// asked again, and a failed read is neither remembered nor fatal to the
+    /// next attempt.
+    #[test]
+    fn last_words_are_asked_once_per_issue_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = cache(&root);
+        let issue = |updated: &str| serde_json::json!({"number": 7, "updated_at": updated});
+        let asked = std::cell::Cell::new(0);
+        let ask = |who: &str| {
+            asked.set(asked.get() + 1);
+            Ok(who.to_owned())
+        };
+        let word = |updated, who| {
+            cache
+                .last_word(ForgeKind::Gitea, "me/repo", &issue(updated), || ask(who))
+                .unwrap()
+        };
+        assert_eq!(word("t1", "alice"), "alice");
+        assert_eq!(word("t1", "bot"), "alice");
+        assert_eq!(asked.get(), 1);
+        assert_eq!(word("t2", "bot"), "bot");
+        assert_eq!(asked.get(), 2);
+        // Another repository's issue 7 is another issue.
+        let other = cache.last_word(ForgeKind::Gitea, "me/other", &issue("t2"), || ask("carol"));
+        assert_eq!(other.unwrap(), "carol");
+
+        let failed = cache.last_word(ForgeKind::Gitea, "me/repo", &issue("t3"), || {
+            anyhow::bail!("unreachable forge")
+        });
+        assert!(failed.is_err());
+        assert_eq!(word("t3", "dave"), "dave");
     }
 
     #[test]

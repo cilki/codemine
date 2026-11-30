@@ -541,7 +541,7 @@ fn section(slug: &str, lines: &[&str]) -> Result<Task> {
             basis = Some(Basis::from_name(name).with_context(|| {
                 format!(
                     "task \"{slug}\" declares an unknown cache basis \"{name}\" \
-                     (expected one of head, feed, prs, reviews)"
+                     (expected one of head, feed, prs, reviews, issues)"
                 )
             })?);
         } else if let Some(name) = directive(line, "delivers") {
@@ -762,13 +762,13 @@ mod tests {
             assert_eq!(task.opens_prs(), task.slug != "feature", "{}", task.slug);
         }
         let pool = merged(
-            "## \"feature\"\n<!-- delivers: pr -->\n\n## \"triage\"\n<!-- delivers: issue -->\n\
+            "## \"feature\"\n<!-- delivers: pr -->\n\n## \"labels\"\n<!-- delivers: issue -->\n\
              - Label new issues\n\n## \"changelog\"\n- Keep CHANGELOG.md\n",
         )
         .unwrap();
         let by_slug = |slug| pool.tasks.iter().find(|t| t.slug == slug).unwrap();
         assert!(by_slug("feature").opens_prs());
-        assert!(!by_slug("triage").opens_prs());
+        assert!(!by_slug("labels").opens_prs());
         assert!(by_slug("changelog").opens_prs());
         assert!(!pool.rendered.contains("delivers"), "{}", pool.rendered);
     }
@@ -777,11 +777,11 @@ mod tests {
     fn a_custom_section_for_a_new_slug_is_a_new_task() {
         let pool = merged(
             "## \"changelog\"\n<!-- cache: head -->\n\n- Keep CHANGELOG.md in step \
-             with the\n  merged PRs on $2\n\n## \"triage\"\n\n- Label new issues\n",
+             with the\n  merged PRs on $2\n\n## \"labels\"\n\n- Label new issues\n",
         )
         .unwrap();
         let slugs: Vec<&str> = pool.tasks.iter().map(|t| t.slug.as_str()).collect();
-        assert_eq!(&slugs[slugs.len() - 2..], ["changelog", "triage"]);
+        assert_eq!(&slugs[slugs.len() - 2..], ["changelog", "labels"]);
         let changelog = &pool.tasks[slugs.len() - 2];
         assert_eq!(changelog.basis, Some(Basis::Head));
         assert_eq!(
@@ -793,7 +793,7 @@ mod tests {
         assert!(
             pool.rendered.contains(
                 "## \"changelog\"\n\n- Keep CHANGELOG.md in step with the\n  merged PRs on \
-                 $2\n\n## \"triage\"\n\n- Label new issues\n\n# General information"
+                 $2\n\n## \"labels\"\n\n- Label new issues\n\n# General information"
             ),
             "{}",
             pool.rendered

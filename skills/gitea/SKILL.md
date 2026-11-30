@@ -193,3 +193,11 @@ tea comment <number> "<what you found>" --repo <owner>/<repo>
 Write the body to a file and pass it so the report keeps its formatting. Say
 what is wrong, where, and what you think should happen — the user is deciding
 from what you wrote, so leave out nothing they would need.
+
+To label an issue with labels the repository already has, or to close one
+once your comment has said why:
+
+```sh
+tea issues edit <number> --add-labels "<label>,<label>" --repo <owner>/<repo>
+tea issues close <number> --repo <owner>/<repo>
+```
