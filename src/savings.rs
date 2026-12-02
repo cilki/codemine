@@ -2,7 +2,8 @@
 //! runs in place of the agent's records a row in the `commands` table of its
 //! `history.db`, stamped with the time, the directory it ran in, and the
 //! bytes/4 estimate of the output before and after filtering. A turn's
-//! savings are the rows from its start onwards that ran inside its clone.
+//! savings are the rows from its start onwards that ran inside its clone, or
+//! inside the scratch directory it clones other repositories into.
 //! Like `usage`, anything unexpected — most often rtk not being installed,
 //! so there is no database at all — degrades to None.
 
@@ -33,22 +34,26 @@ fn history_db() -> PathBuf {
 pub struct Sampler {
     /// The turn's start, in epoch seconds: rtk stamps its rows to the second.
     since: i64,
-    /// The clone, as rtk records it: rtk canonicalizes the directory a
+    /// The directories that are the turn's — its clone, and its scratch
+    /// directory — as rtk records them: rtk canonicalizes the directory a
     /// command ran in, so the comparison has to be against the same form.
-    dir: String,
+    dirs: Vec<String>,
     db: PathBuf,
 }
 
 impl Sampler {
-    pub fn new(since: SystemTime, dir: &Path) -> Sampler {
-        Sampler::at(since, dir, history_db())
+    pub fn new(since: SystemTime, dirs: &[&Path]) -> Sampler {
+        Sampler::at(since, dirs, history_db())
     }
 
-    fn at(since: SystemTime, dir: &Path, db: PathBuf) -> Sampler {
-        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    fn at(since: SystemTime, dirs: &[&Path], db: PathBuf) -> Sampler {
+        let canonical = |dir: &&Path| {
+            let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+            dir.to_string_lossy().into_owned()
+        };
         Sampler {
             since: since.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64),
-            dir: dir.to_string_lossy().into_owned(),
+            dirs: dirs.iter().map(canonical).collect(),
             db,
         }
     }
@@ -69,23 +74,29 @@ impl Sampler {
         // against them as plain strings — and so as a range on rtk's own
         // index. Rows from a command run in a subdirectory of the clone
         // count too; GLOB rather than LIKE, as rtk queries it, because `_`
-        // is common in paths and LIKE would read it as a wildcard.
-        db.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
-             FROM commands
-             WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%S', ?1, 'unixepoch')
-               AND (project_path = ?2 OR project_path GLOB ?3)",
-            rusqlite::params![self.since, self.dir, format!("{}/*", glob_escape(&self.dir))],
-            |row| {
-                let count = |i| row.get::<_, i64>(i).map(|n| n.max(0) as u64);
-                Ok(Savings {
-                    commands: count(0)?,
-                    input: count(1)?,
-                    output: count(2)?,
-                })
-            },
-        )
-        .ok()
+        // is common in paths and LIKE would read it as a wildcard. One
+        // aggregate per directory: neither is inside the other, so no row is
+        // counted twice.
+        let mut saved = Savings::default();
+        for dir in &self.dirs {
+            let within = db.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
+                 FROM commands
+                 WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%S', ?1, 'unixepoch')
+                   AND (project_path = ?2 OR project_path GLOB ?3)",
+                rusqlite::params![self.since, dir, format!("{}/*", glob_escape(dir))],
+                |row| {
+                    let count = |i| row.get::<_, i64>(i).map(|n| n.max(0) as u64);
+                    Ok(Savings {
+                        commands: count(0)?,
+                        input: count(1)?,
+                        output: count(2)?,
+                    })
+                },
+            );
+            saved.add(&within.ok()?);
+        }
+        Some(saved)
     }
 }
 
@@ -143,7 +154,8 @@ mod tests {
     }
 
     /// Only the turn's rows count: from its start on, in its clone or below
-    /// it. Rows before the start, in another directory, or in a sibling
+    /// it, or below the scratch directory it cloned another repository
+    /// into. Rows before the start, in another directory, or in a sibling
     /// whose name merely begins with the clone's, are someone else's.
     #[test]
     fn sums_the_turns_rows_alone() {
@@ -152,6 +164,9 @@ mod tests {
         std::fs::create_dir(&clone).unwrap();
         let clone = clone.canonicalize().unwrap();
         let path = clone.to_str().unwrap();
+        let scratch = tmp.path().join("scratch/4");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let scratch = scratch.canonicalize().unwrap();
         let db_path = tmp.path().join("history.db");
         let db = rusqlite::Connection::open(&db_path).unwrap();
         db.execute_batch(SCHEMA).unwrap();
@@ -166,6 +181,15 @@ mod tests {
         );
         // A row that grew rather than shrank still counts as it is.
         insert(&db, "2026-11-01T14:00:00+00:00", path, 10, 12);
+        // In the clone of another repository the turn made for itself.
+        let other = format!("{}/me/lib", scratch.display());
+        insert(&db, "2026-11-01T14:30:00+00:00", &other, 300, 30);
+        // In another turn's scratch directory.
+        let theirs = format!(
+            "{}/scratch/41/me/lib",
+            tmp.path().canonicalize().unwrap().display()
+        );
+        insert(&db, "2026-11-01T14:30:00+00:00", &theirs, 9000, 1);
         // Before the turn started.
         insert(&db, "2026-11-01T11:59:59.999999+00:00", path, 9000, 1);
         // Elsewhere, and in a sibling that shares the clone's prefix.
@@ -181,13 +205,13 @@ mod tests {
         insert(&db, "2026-11-01T12:30:00+00:00", "", 9000, 1);
         drop(db);
 
-        let sampler = Sampler::at(noon(), &clone, db_path);
+        let sampler = Sampler::at(noon(), &[&clone, &scratch], db_path);
         assert_eq!(
             sampler.sample(),
             Some(Savings {
-                commands: 3,
-                input: 1410,
-                output: 162,
+                commands: 4,
+                input: 1710,
+                output: 192,
             })
         );
     }
@@ -202,7 +226,7 @@ mod tests {
             .unwrap()
             .execute_batch(SCHEMA)
             .unwrap();
-        let sampler = Sampler::at(noon(), tmp.path(), db_path);
+        let sampler = Sampler::at(noon(), &[tmp.path()], db_path);
         assert_eq!(sampler.sample(), Some(Savings::default()));
     }
 
@@ -211,7 +235,7 @@ mod tests {
     fn missing_history_is_none() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("rtk/history.db");
-        let sampler = Sampler::at(noon(), tmp.path(), db_path.clone());
+        let sampler = Sampler::at(noon(), &[tmp.path()], db_path.clone());
         assert_eq!(sampler.sample(), None);
         assert!(!db_path.exists());
     }

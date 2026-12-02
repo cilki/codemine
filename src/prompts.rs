@@ -99,20 +99,21 @@ pub fn other_tasks(task: &str, enabled: impl Fn(&str) -> bool) -> Vec<&'static s
         .collect()
 }
 
-/// The `$6` a prompt carries: the other tasks as a list of code spans, or
-/// `none`, so the sentence around it reads either way.
-fn task_list(slugs: &[&str]) -> String {
-    if slugs.is_empty() {
+/// The `$6` and `$7` a prompt carries: the other tasks, or the other
+/// repositories, as a list of code spans, or `none`, so the sentence around
+/// it reads either way.
+fn code_list(names: &[&str]) -> String {
+    if names.is_empty() {
         return "none".to_owned();
     }
-    slugs
+    names
         .iter()
-        .map(|slug| format!("`{slug}`"))
+        .map(|name| format!("`{name}`"))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// What fills in the sweep prompt's `$1`–`$6`, in that order.
+/// What fills in the sweep prompt's `$1`–`$8`, in that order.
 pub struct Assignment<'a> {
     pub task: &'a str,
     pub repo: &'a str,
@@ -126,15 +127,23 @@ pub struct Assignment<'a> {
     /// The tasks the turn may take on as part of its own: see
     /// [`other_tasks`].
     pub others: &'a [&'a str],
+    /// The other repositories the turn may carry its change into: the rest
+    /// of the pool. With none, the prompt doesn't raise the subject.
+    pub repos: &'a [&'a str],
+    /// Where the turn clones the ones it needs: see
+    /// `workspace::scratch_dir`.
+    pub scratch: &'a Path,
 }
 
 /// The sweep prompt for one turn: `SWEEP`, with the user's own tasks merged
 /// into its task sections and its cache lines dropped, without its front matter, with
-/// `$1`–`$6` replaced by the turn's [`Assignment`], and the paragraph between
+/// `$1`–`$8` replaced by the turn's [`Assignment`], and the paragraph between
 /// the `codegraph` markers kept only when the tool it recommends is there to
 /// use — `install_mcp` wires `codegraph_explore` in on the same condition,
 /// and a prompt that prefers a tool the session doesn't have is a prompt the
-/// agent has to read past.
+/// agent has to read past. The paragraphs between the `repos` markers are
+/// kept on the same terms: only when there is another repository to carry a
+/// change into.
 ///
 /// Replaced in a single pass, so a value that itself contains `$2` and the
 /// like is inserted as it is rather than expanded again. A turn a forge
@@ -149,7 +158,9 @@ pub fn sweep_prompt(
     let source = sweep().rendered.as_str();
     let dir = turn.dir.display().to_string();
     let notes = turn.notes.display().to_string();
-    let others = task_list(turn.others);
+    let others = code_list(turn.others);
+    let repos = code_list(turn.repos);
+    let scratch = turn.scratch.display().to_string();
     let args = [
         turn.task,
         turn.repo,
@@ -157,9 +168,12 @@ pub fn sweep_prompt(
         dir.as_str(),
         notes.as_str(),
         others.as_str(),
+        repos.as_str(),
+        scratch.as_str(),
     ];
     let mut prompt = String::with_capacity(source.len());
-    let source = without_codegraph_markers(strip_front_matter(source), codegraph);
+    let source = without_markers(strip_front_matter(source), "codegraph", codegraph);
+    let source = without_markers(&source, "repos", !turn.repos.is_empty());
     let mut rest = source.as_str();
     while let Some(at) = rest.find('$') {
         prompt.push_str(&rest[..at]);
@@ -218,17 +232,16 @@ fn focus_section(focus: &crate::events::Focus) -> String {
     section
 }
 
-/// The sweep command with its `<!-- codegraph -->` … `<!-- /codegraph -->`
-/// block either kept (without the marker lines) or dropped whole, blank line
-/// after it included. A source with no block, or a half of one, is returned
-/// as it is.
-fn without_codegraph_markers(source: &str, keep: bool) -> String {
-    const OPEN: &str = "<!-- codegraph -->\n";
-    const CLOSE: &str = "<!-- /codegraph -->\n";
-    let Some((before, rest)) = source.split_once(OPEN) else {
+/// The sweep command with its `<!-- name -->` … `<!-- /name -->` block
+/// either kept (without the marker lines) or dropped whole, blank line after
+/// it included. A source with no block, or a half of one, is returned as it
+/// is.
+fn without_markers(source: &str, name: &str, keep: bool) -> String {
+    let (open, close) = (format!("<!-- {name} -->\n"), format!("<!-- /{name} -->\n"));
+    let Some((before, rest)) = source.split_once(&open) else {
         return source.to_owned();
     };
-    let Some((body, after)) = rest.split_once(CLOSE) else {
+    let Some((body, after)) = rest.split_once(&close) else {
         return source.to_owned();
     };
     match keep {
@@ -895,6 +908,8 @@ mod tests {
                 dir: Path::new("/work/some dir/repo"),
                 notes: Path::new("/work/notes/gitea/cilki/$2-repo/rebase.md"),
                 others: &["docs", "investor"],
+                repos: &["cilki/lib", "cilki/$4-site"],
+                scratch: Path::new("/work/scratch/12"),
             },
             true,
             None,
@@ -917,7 +932,9 @@ mod tests {
             "leave notes for the next one at\n`/work/notes/gitea/cilki/$2-repo/rebase.md`"
         ));
         assert!(prompt.contains("enabled on this repository: `docs`, `investor`."));
-        for placeholder in ["$1", "$3", "$4", "$5", "$6"] {
+        assert!(prompt.contains("and no others: `cilki/lib`, `cilki/$4-site`.\n"));
+        assert!(prompt.contains("Clone the one you need to `/work/scratch/12/<owner>/<repo>`"));
+        for placeholder in ["$1", "$3", "$5", "$6", "$7", "$8"] {
             assert!(
                 !prompt.contains(placeholder),
                 "{placeholder} left in the prompt"
@@ -947,6 +964,8 @@ mod tests {
                 dir: Path::new("/r"),
                 notes: Path::new("/n/respond.md"),
                 others: &[],
+                repos: &[],
+                scratch: Path::new("/s"),
             },
             true,
             None,
@@ -972,6 +991,8 @@ mod tests {
                 dir: Path::new("/r"),
                 notes,
                 others: &[],
+                repos: &[],
+                scratch: Path::new("/s"),
             },
             true,
             None,
@@ -984,6 +1005,8 @@ mod tests {
                 dir: Path::new("/r"),
                 notes,
                 others: &[],
+                repos: &[],
+                scratch: Path::new("/s"),
             },
             true,
             Some(&focus),
@@ -1007,6 +1030,8 @@ mod tests {
                 dir: Path::new("/r"),
                 notes,
                 others: &[],
+                repos: &[],
+                scratch: Path::new("/s"),
             },
             true,
             Some(&bare),
@@ -1031,6 +1056,8 @@ mod tests {
                 dir: Path::new("/r"),
                 notes,
                 others: &[],
+                repos: &[],
+                scratch: Path::new("/s"),
             },
             true,
             None,
@@ -1043,6 +1070,8 @@ mod tests {
                 dir: Path::new("/r"),
                 notes,
                 others: &[],
+                repos: &[],
+                scratch: Path::new("/s"),
             },
             false,
             None,
@@ -1064,6 +1093,45 @@ mod tests {
             ),
             without
         );
+    }
+
+    /// A turn is told about carrying a change into another repository only
+    /// when there is one to carry it into: with the assigned repository the
+    /// only one enabled, the paragraphs go whole, markers and all, and
+    /// nothing else in the prompt moves.
+    #[test]
+    fn sweep_prompt_offers_other_repositories_only_when_there_are_some() {
+        let prompt = |repos: &[&str]| {
+            sweep_prompt(
+                &Assignment {
+                    task: "docs",
+                    repo: "me/repo",
+                    forge: "gitea",
+                    dir: Path::new("/r"),
+                    notes: Path::new("/n/docs.md"),
+                    others: &[],
+                    repos,
+                    scratch: Path::new("/s/3"),
+                },
+                true,
+                None,
+            )
+        };
+        let (alone, among) = (prompt(&[]), prompt(&["me/lib"]));
+        assert!(among.contains("and no others: `me/lib`."), "{among}");
+        assert!(among.contains("`/s/3/<owner>/<repo>`"), "{among}");
+        for gone in ["another of our repositories", "/s/3", "$7", "$8"] {
+            assert!(!alone.contains(gone), "{gone} in:\n{alone}");
+        }
+        for prompt in [&alone, &among] {
+            assert!(!prompt.contains("<!--"), "{prompt}");
+            assert!(!prompt.contains("\n\n\n"), "{prompt}");
+        }
+        let (before, rest) = among
+            .split_once("A change that cannot be made whole")
+            .unwrap();
+        let (_, after) = rest.split_once("the turn is still skipped.\n\n").unwrap();
+        assert_eq!(format!("{before}{after}"), alone);
     }
 
     #[test]

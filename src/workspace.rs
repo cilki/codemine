@@ -39,6 +39,19 @@ pub fn repo_dir(root: &Path, forge_slug: &str, repo: &str) -> PathBuf {
     root.join(forge_slug).join(repo)
 }
 
+/// Where turn `id` clones the repositories other than its own that its
+/// change reaches into. One directory per turn rather than the other
+/// repository's [`repo_dir`]: that clone is reset by the next turn drawn on
+/// it, and is not this turn's to leave a branch checked out in. Made when the
+/// turn starts and removed when it ends; what a killed runner leaves behind
+/// goes at the next startup, with the clones.
+pub fn scratch_dir(root: &Path, id: u64) -> PathBuf {
+    root.join(SCRATCH).join(id.to_string())
+}
+
+/// The directory of the workspace the [`scratch_dir`]s live in.
+pub const SCRATCH: &str = "scratch";
+
 /// The most a notes file keeps once its turn is over. Every later turn of
 /// the task on the repository reads the whole file, so a runaway one would
 /// tax them all; 8 KiB is several times the 60 lines the prompt asks for.
@@ -614,11 +627,17 @@ fn fast_forward_branches(workspace: &Path, dir: &Path, current: &str, log: &File
 /// ones. Between turns a clone is brought forward by [`update`]; across
 /// restarts it is not kept at all, which is what bounds the build outputs,
 /// stale local branches, and clones of since-disabled repositories that
-/// would otherwise pile up in it. Only the forge directories go: the rest of
-/// the workspace root is settings and state the runner keeps on purpose.
+/// would otherwise pile up in it. Only the forge directories go, and with
+/// them the [`scratch_dir`]s, which hold clones too — a turn's own, that a
+/// runner killed mid-turn never got to remove. The rest of the workspace
+/// root is settings and state the runner keeps on purpose.
 pub fn clear_clones(workspace: &Path) -> Result<()> {
-    for kind in ForgeKind::ALL {
-        let path = workspace.join(kind.name());
+    for dir in ForgeKind::ALL
+        .map(ForgeKind::name)
+        .into_iter()
+        .chain([SCRATCH])
+    {
+        let path = workspace.join(dir);
         // Not followed through a symlink: one is removed like a file.
         let removed = match path.symlink_metadata() {
             Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
@@ -1260,6 +1279,10 @@ mod tests {
         }
         // GitLab nests namespaces, so the tree under it can be deeper.
         std::fs::create_dir_all(ws.join("gitlab/g/sub/repo/.git")).unwrap();
+        // What a turn cloned for itself and a killed runner left behind.
+        let scratch = scratch_dir(ws, 7);
+        assert_eq!(scratch, ws.join("scratch/7"));
+        std::fs::create_dir_all(scratch.join("owner/other/.git")).unwrap();
         for dir in ["logs", "cliproxyapi/auth"] {
             std::fs::create_dir_all(ws.join(dir)).unwrap();
         }
@@ -1277,6 +1300,7 @@ mod tests {
         for kind in ForgeKind::ALL {
             assert!(!ws.join(kind.name()).exists(), "{} survived", kind.name());
         }
+        assert!(!ws.join(SCRATCH).exists(), "the scratch clones survived");
         assert!(notes.exists(), "the notes were removed");
         for kept in ["logs", "cliproxyapi/auth", "config.json", "skips.json"] {
             assert!(ws.join(kept).exists(), "{kept} was removed");

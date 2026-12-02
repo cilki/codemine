@@ -86,6 +86,12 @@ struct Turn<'a> {
     focus: Option<crate::events::Focus>,
     /// The repository's persistent clone: the agent's working directory.
     dir: PathBuf,
+    /// The rest of the pool: the repositories a change that can't be made
+    /// whole in `repo` may be carried into, each as a PR of its own.
+    others: Vec<&'a str>,
+    /// Where the agent clones the ones it needs: see
+    /// `workspace::scratch_dir`.
+    scratch: PathBuf,
     /// What earlier turns of the task on the repository left for this one,
     /// and what this one leaves for the next: see `workspace::notes_path`.
     notes: PathBuf,
@@ -187,8 +193,9 @@ impl Turn<'_> {
     }
 
     /// Append the turn's receipt to the description of each PR and issue it
-    /// opened. Best-effort like `delivered`: a forge that refuses the edit
-    /// costs the receipt, never the turn.
+    /// opened, on whichever repository that was. Best-effort like
+    /// `delivered`: a forge that refuses the edit costs the receipt, never
+    /// the turn.
     fn post_receipts(&self, model: &str, spent: &Spent, own: &[Opened]) {
         if own.is_empty() {
             return;
@@ -204,10 +211,13 @@ impl Turn<'_> {
         }
         .render();
         for opened in own {
-            let edited =
-                precheck::edit_body(self.forge, self.repo, opened.kind, opened.number, |body| {
-                    crate::receipt::append(body, &receipt)
-                });
+            let edited = precheck::edit_body(
+                self.forge,
+                &opened.repo,
+                opened.kind,
+                opened.number,
+                |body| crate::receipt::append(body, &receipt),
+            );
             if let Err(err) = edited {
                 warn!("failed to add the turn receipt to {}: {err:#}", opened.url);
             }
@@ -281,6 +291,12 @@ pub fn run(
         repo,
         focus,
         dir: workspace::repo_dir(&cfg.workspace, forge.kind.name(), repo),
+        others: pool
+            .iter()
+            .map(String::as_str)
+            .filter(|other| *other != repo)
+            .collect(),
+        scratch: workspace::scratch_dir(&cfg.workspace, id),
         notes: workspace::notes_path(&cfg.workspace, forge.kind.name(), repo, task),
         log_path,
         id,
@@ -333,9 +349,22 @@ pub fn run(
     if let Err(err) = workspace::prepare_notes(&turn.notes) {
         warn!("{err:#}");
     }
+    // Likewise the scratch directory, which only a turn whose change spans
+    // repositories ever clones into: without it that turn has to make the
+    // directory itself.
+    if let Err(err) = workspace::private_dir(&turn.scratch) {
+        warn!("{err:#}");
+    }
     let mut child = spawn_agent(cfg, opencode, &turn, &log)?;
     let (exit, canceled, spent) = supervise(cfg, status, &turn, &mut child)?;
     let elapsed = turn.elapsed();
+    // The clones in it were the turn's alone, and whatever it meant to keep
+    // of them it pushed: left behind they are a build tree per turn.
+    if let Err(err) = std::fs::remove_dir_all(&turn.scratch)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!("failed to remove {}: {err}", turn.scratch.display());
+    }
     if let Err(err) = workspace::cap_notes(&turn.notes, workspace::NOTES_CAP) {
         warn!("{err:#}");
     }
@@ -368,20 +397,36 @@ pub fn run(
     Ok(Report::Ran { verdict, outcome })
 }
 
-/// What a completed turn delivered: the PRs and issues the bot opened on the
-/// repository since the turn started. Only a completed turn is asked about,
-/// since only one of those claims to have changed anything on the forge.
-/// Best-effort: a forge that can't answer costs the turn its links, not the
-/// turn.
+/// What a completed turn delivered: the PRs and issues the bot opened since
+/// the turn started, on its own repository and on every other one in the
+/// pool — a change that spans repositories is delivered as a PR on each, and
+/// nothing but the forge says which ones the agent went to. Only a completed
+/// turn is asked about, since only one of those claims to have changed
+/// anything on the forge, so the request per repository is paid once per
+/// turn that counts toward the rate limit.
 fn delivered(turn: &Turn) -> Vec<Opened> {
     let since = turn.started().saturating_sub(CLOCK_SLACK_SECS);
-    precheck::opened_since(turn.forge, turn.repo, since).unwrap_or_else(|err| {
-        warn!(
-            "failed to list what the turn opened on {}: {err:#}",
-            turn.repo
-        );
-        Vec::new()
+    let repos = std::iter::once(turn.repo).chain(turn.others.iter().copied());
+    opened_across(repos, |repo| {
+        precheck::opened_since(turn.forge, repo, since)
     })
+}
+
+/// What `opened` finds on each of `repos`, the turn's own first. Best-effort
+/// one repository at a time: a listing the forge can't answer costs the turn
+/// its links there, not the ones on the other repositories, and not the turn.
+fn opened_across<'a>(
+    repos: impl Iterator<Item = &'a str>,
+    opened: impl Fn(&str) -> Result<Vec<Opened>>,
+) -> Vec<Opened> {
+    repos
+        .flat_map(|repo| {
+            opened(repo).unwrap_or_else(|err| {
+                warn!("failed to list what the turn opened on {repo}: {err:#}");
+                Vec::new()
+            })
+        })
+        .collect()
 }
 
 /// Everything the draw may choose from: every enabled repository the forge
@@ -568,6 +613,8 @@ fn spawn_agent(
                 others: &crate::prompts::other_tasks(turn.task, |task| {
                     turn.forge.runs(task, turn.repo)
                 }),
+                repos: &turn.others,
+                scratch: &turn.scratch,
             },
             crate::workspace::codegraph_available(),
             turn.focus.as_ref(),
@@ -633,7 +680,7 @@ fn supervise(
 ) -> Result<(Option<ExitStatus>, bool, Spent)> {
     let run_start = Instant::now();
     let mut usage = crate::usage::Sampler::new(turn.wall);
-    let savings = crate::savings::Sampler::new(turn.wall, &turn.dir);
+    let savings = crate::savings::Sampler::new(turn.wall, &[&turn.dir, &turn.scratch]);
     // Each figure resampled over the last good one, so a failed read
     // (opencode mid-write, say) leaves that up rather than blinking the
     // figure away — on the page as much as in the record.
@@ -883,8 +930,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Draw, ExitStatus, Outcome, PAGE_SIZE, Verdict, listed_repo, note, open_log, outcome_of,
-        paginate, pick, put_back, read_tail, safe_repo_path,
+        Draw, ExitStatus, Outcome, PAGE_SIZE, Verdict, listed_repo, note, open_log, opened_across,
+        outcome_of, paginate, pick, put_back, read_tail, safe_repo_path,
     };
     use crate::config::{Forge, ForgeKind};
     use crate::events::Pending;
@@ -1301,6 +1348,38 @@ mod tests {
         ] {
             assert!(!safe_repo_path(repo), "{repo:?} should be rejected");
         }
+    }
+
+    /// A turn's deliveries are gathered off every repository it could have
+    /// gone to, its own first, and a repository the forge can't answer for
+    /// costs only its own links: the PR the turn opened elsewhere to finish
+    /// its change is still the turn's.
+    #[test]
+    fn deliveries_are_gathered_across_repositories_one_failure_at_a_time() {
+        let pr = |repo: &str, number| crate::deliveries::Opened {
+            repo: repo.into(),
+            kind: crate::deliveries::Kind::Pr,
+            number,
+            url: format!("https://forge.example/{repo}/pulls/{number}"),
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let opened = opened_across(
+            ["me/app", "me/gone", "me/lib", "me/idle"].into_iter(),
+            |repo| {
+                asked.borrow_mut().push(repo.to_owned());
+                match repo {
+                    "me/app" => Ok(vec![pr(repo, 12)]),
+                    "me/lib" => Ok(vec![pr(repo, 3)]),
+                    "me/gone" => bail!("404"),
+                    _ => Ok(Vec::new()),
+                }
+            },
+        );
+        assert_eq!(opened, [pr("me/app", 12), pr("me/lib", 3)]);
+        assert_eq!(
+            asked.into_inner(),
+            ["me/app", "me/gone", "me/lib", "me/idle"]
+        );
     }
 
     /// Archived repositories are never shown or worked on, so every listing

@@ -6,6 +6,10 @@
 //! forge now and then what became of the ones still open, so the page can
 //! color each turn's links by it and a settled PR's branch can be deleted.
 //!
+//! A delivery is the turn's wherever it was opened: a change that spans
+//! repositories leaves a PR on each, and every one of them is followed under
+//! the repository it lives on.
+//!
 //! Kept in `deliveries.json` at the workspace root, next to the skip cache,
 //! since the turn list is gone with every restart and this is worth keeping
 //! across them. Losing it costs the history and nothing else, so a malformed
@@ -53,6 +57,9 @@ pub enum State {
 /// A PR or issue a turn opened, as the turn's record names it.
 #[derive(Serialize, Clone, PartialEq, Eq, Debug)]
 pub struct Opened {
+    /// The repository it was opened on: the turn's own, or another one a
+    /// change that spans repositories took the turn to.
+    pub repo: String,
     pub kind: Kind,
     pub number: u64,
     pub url: String,
@@ -137,8 +144,9 @@ impl Deliveries {
         self.revision.load(Ordering::Relaxed)
     }
 
-    /// Keep what a finished turn opened. A delivery already on record — one
-    /// an earlier turn opened inside the clock slack — stays that turn's.
+    /// Keep what a finished turn of `task` on `repo` opened, each under the
+    /// repository it was opened on. A delivery already on record — one an
+    /// earlier turn opened inside the clock slack — stays that turn's.
     /// Returns the deliveries that are this turn's, which are the ones that
     /// get its receipt.
     pub fn record_turn(
@@ -155,7 +163,7 @@ impl Deliveries {
         let mut ledger = self.ledger.lock();
         let mut own = Vec::new();
         for opened in opened {
-            let fresh = key(forge, repo, opened.kind, opened.number);
+            let fresh = key(forge, &opened.repo, opened.kind, opened.number);
             if ledger.deliveries.iter().any(|d| d.key() == fresh) {
                 continue;
             }
@@ -163,7 +171,7 @@ impl Deliveries {
             own.push(opened.clone());
             ledger.deliveries.push(Delivery {
                 forge,
-                repo: repo.to_owned(),
+                repo: opened.repo.clone(),
                 task: task.to_owned(),
                 kind: opened.kind,
                 number: opened.number,
@@ -276,12 +284,13 @@ impl Deliveries {
     }
 }
 
-/// The PRs and issues in one page of a forge listing that `login` opened at
-/// or after `since`. `kind` is the listing's when it holds one kind only
-/// (GitLab's two); Gitea's and GitHub's issue listings hold both, and mark a
-/// PR by its `pull_request` member.
+/// The PRs and issues in one page of `repo`'s forge listing that `login`
+/// opened at or after `since`. `kind` is the listing's when it holds one kind
+/// only (GitLab's two); Gitea's and GitHub's issue listings hold both, and
+/// mark a PR by its `pull_request` member.
 pub fn opened_in(
     rows: &[serde_json::Value],
+    repo: &str,
     login: &str,
     since: u64,
     kind: Option<Kind>,
@@ -296,6 +305,7 @@ pub fn opened_in(
         })
         .filter_map(|row| {
             Some(Opened {
+                repo: repo.to_owned(),
                 kind: kind.unwrap_or(match row["pull_request"].is_null() {
                     true => Kind::Issue,
                     false => Kind::Pr,
@@ -449,6 +459,7 @@ mod tests {
 
     fn pr(number: u64) -> Opened {
         Opened {
+            repo: "me/repo".into(),
             kind: Kind::Pr,
             number,
             url: format!("https://forge.example/me/repo/pulls/{number}"),
@@ -593,14 +604,16 @@ mod tests {
             json!({"number": 110, "user": {"login": "bot"}}),
         ];
         assert_eq!(
-            opened_in(&rows, "bot", since, None),
+            opened_in(&rows, "me/repo", "bot", since, None),
             [
                 Opened {
+                    repo: "me/repo".into(),
                     kind: Kind::Pr,
                     number: 107,
                     url: "https://forge.example/me/repo/pulls/107".into()
                 },
                 Opened {
+                    repo: "me/repo".into(),
                     kind: Kind::Issue,
                     number: 108,
                     url: "https://forge.example/me/repo/issues/108".into()
@@ -610,8 +623,9 @@ mod tests {
         let gitlab = [json!({"iid": 4, "id": 9000, "author": {"username": "bot"},
                              "created_at": "2026-11-22T19:00:00.123Z", "web_url": "https://gl/mr/4"})];
         assert_eq!(
-            opened_in(&gitlab, "bot", since, Some(Kind::Pr)),
+            opened_in(&gitlab, "group/sub/project", "bot", since, Some(Kind::Pr)),
             [Opened {
+                repo: "group/sub/project".into(),
                 kind: Kind::Pr,
                 number: 4,
                 url: "https://gl/mr/4".into()
@@ -729,6 +743,40 @@ mod tests {
         assert_eq!(
             ledger.view(),
             json!({"states": {"gitea:me/repo:pr:3": "open", "gitea:me/repo:pr:4": "open"}})
+        );
+    }
+
+    /// A turn's deliveries are kept under the repositories they were opened
+    /// on, not the one the turn ran on: the two halves of a change that
+    /// spans repositories carry the same number without being the same
+    /// delivery, and each is asked about where it lives.
+    #[test]
+    fn a_delivery_on_another_repository_is_kept_under_that_repository() {
+        let (_dir, ledger) = ledger();
+        let elsewhere = Opened {
+            repo: "me/lib".into(),
+            url: "https://forge.example/me/lib/pulls/3".into(),
+            ..pr(3)
+        };
+        let opened = [pr(3), elsewhere];
+        let own = ledger.record_turn(ForgeKind::Gitea, "me/repo", "respond", 0, &opened);
+        assert_eq!(own, opened);
+
+        let asked = RefCell::new(Vec::new());
+        ledger.settle_states(ForgeKind::Gitea, RECHECK_SECS, |repo, _, number| {
+            asked.borrow_mut().push((repo.to_owned(), number));
+            Ok(match repo {
+                "me/lib" => State::Merged,
+                _ => State::Open,
+            })
+        });
+        assert_eq!(
+            asked.into_inner(),
+            [("me/repo".to_owned(), 3), ("me/lib".to_owned(), 3)]
+        );
+        assert_eq!(
+            ledger.view(),
+            json!({"states": {"gitea:me/lib:pr:3": "merged", "gitea:me/repo:pr:3": "open"}})
         );
     }
 

@@ -54,6 +54,23 @@ Execute only the assigned task, described below. If there is nothing to do for
 it on the assigned repository, skip the turn — do not switch to a different task
 or repository.
 
+<!-- repos -->
+A change that cannot be made whole in the assigned repository — the fix belongs
+in a library another of our repositories owns, or what you change here breaks a
+consumer there until it changes too — may be carried into that repository in the
+same turn, as a pull request of its own there. That is allowed on these
+repositories and no others: $7.
+
+None of them is cloned for you. Clone the one you need to `$8/<owner>/<repo>`,
+from the same forge as the assigned clone (its `origin` URL with the repository
+path swapped), and deliver from that clone as the `$3` skill describes, by that
+repository's own conventions. The directory is removed when the turn ends, so
+nothing left unpushed in it survives. Say in each pull request's description
+which others it belongs with and which has to merge first. This is a way to
+finish a change, not to find one: with nothing to do on the assigned repository
+the turn is still skipped.
+<!-- /repos -->
+
 Once you've identified a potential item to work on, read open issues and PRs for
 prior art before embarking. This avoids wasting time working on something that
 already exists.

@@ -63,14 +63,32 @@ feed, polled once a minute.
 provided that task is on for the repository and isn't `review` (which gets its
 own turn).
 
+### Cross-repository changes
+
+A turn starts on one repository, but a change that can't be made whole there
+(a fix that belongs in a library another repository owns, a consumer that has
+to move with it) may be carried into the other enabled repositories, as a PR of
+its own on each. The prompt lists them; with only one repository enabled it
+doesn't raise the subject.
+
+- The agent clones the ones it needs into `scratch/<turn id>/` in the
+  workspace, never into the other repository's own clone, which the next turn
+  drawn there resets. The directory is removed when the turn ends.
+- The open-PR budget is checked for the repository a turn is drawn on. A PR
+  opened elsewhere isn't held back by that repository's budget, but counts
+  toward it from then on.
+- Whether anyone answers review comments on such a PR is up to the tasks
+  enabled on the repository it was opened on.
+
 ### Deliveries
 
 After a turn, the runner asks the forge which PRs and issues the bot's account
-opened on the repository since the turn started; all of them count as that
-turn's. Open ones are rechecked about hourly until merged or closed, and the
-outcome is kept in `deliveries.json`.
+opened since the turn started, on the turn's repository and on every other
+enabled one; all of them count as that turn's. Open ones are rechecked about
+hourly until merged or closed, and the outcome is kept in `deliveries.json`.
 
-Each delivery gets one turn receipt from the turn that opened it. The runner
+Each delivery gets one turn receipt from the turn that opened it, naming the
+task and the repository the turn ran on. The runner
 (not the agent) appends it to the PR's or issue's description, below a rule,
 rather than commenting, so it notifies nobody. An agent that later rewrites the
 description is told to carry the receipt over.

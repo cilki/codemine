@@ -1673,16 +1673,19 @@
     }
 
     // A link to a PR or issue a turn opened, colored by what became of it.
-    // Clicking it opens the forge rather than the turn's log.
+    // Clicking it opens the forge rather than the turn's log. One opened on
+    // another repository than the turn's — the other half of a change that
+    // spans two — is keyed by that repository and names it.
     function deliveryLink(turn, d) {
-      const key = [turn.forge, turn.repo, d.kind, d.number].join(":");
+      const key = [turn.forge, d.repo, d.kind, d.number].join(":");
       const status = deliveryView.states[key] || "open";
+      const where = d.repo === turn.repo ? "" : d.repo;
       const link = Object.assign(document.createElement("a"), {
         className: "delivery " + status,
         href: d.url,
         target: "_blank",
         rel: "noopener",
-        textContent: (d.kind === "pr" ? "PR #" : "issue #") + d.number,
+        textContent: (d.kind === "pr" ? "PR " : "issue ") + where + "#" + d.number,
         title: (d.kind === "pr" ? "PR" : "issue") + " " + status,
       });
       link.onclick = event => event.stopPropagation();

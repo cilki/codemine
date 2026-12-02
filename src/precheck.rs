@@ -484,7 +484,7 @@ pub fn opened_since(
                 project(repo)
             ),
         )?;
-        opened.extend(opened_in(&rows, login, since, kind));
+        opened.extend(opened_in(&rows, repo, login, since, kind));
     }
     Ok(opened)
 }
