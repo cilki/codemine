@@ -83,8 +83,11 @@ fn client() -> Result<&'static Client> {
             // reqwest is built without a rustls provider (see `Cargo.toml`),
             // so one has to be in place before the first handshake. An `Err`
             // here only means something else installed one first, which is
-            // just as good.
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            // just as good. aws-lc-rs rather than ring: rustls deprecated
+            // ring's provider in 0.23.48 for lacking post-quantum key
+            // exchange, and aws-lc-sys now builds with the plain C compiler
+            // `rusqlite = ["bundled"]` already needs, no cmake.
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let builder = Client::builder()
                 // No redirect following, which is also curl's default and
                 // what the previous implementation therefore did. Both
