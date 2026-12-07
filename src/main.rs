@@ -212,7 +212,7 @@ fn main() -> Result<()> {
         // so nothing is cleared under a running agent.
         let workspace = &cli.workspace;
         if let Some(problem) = disk::guard(
-            settings.min_free_gib,
+            disk::MIN_FREE_GIB,
             || {
                 let scratch = workspace.join(workspace::SCRATCH);
                 disk::plan(
@@ -225,8 +225,8 @@ fn main() -> Result<()> {
         ) {
             report_blocker(&cli, &mut blocked, &status, vec![problem])?;
             // Re-asked on a slow beat: every pass under the floor clears the
-            // clones' caches again. Cut short by an edit, so a lowered floor
-            // applies at once.
+            // clones' caches again. Cut short by an edit, so a repository
+            // just disabled has its clone reclaimed at once.
             wait(DISK_RETRY, 5, edited);
             continue;
         }

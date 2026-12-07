@@ -6,8 +6,8 @@
 //! way — a build dying with "No space left on device", a log or a store that
 //! can't be written — rather than the runner saying once what is wrong.
 //!
-//! So before each turn the main loop asks [`guard`]: below the configured
-//! floor, it reclaims what the runner's own clones hold, cheapest to rebuild
+//! So before each turn the main loop asks [`guard`]: below [`MIN_FREE_GIB`],
+//! it reclaims what the runner's own clones hold, cheapest to rebuild
 //! first, and holds turns with a [`Problem`] if that isn't enough. Nothing
 //! runs in the clones meanwhile: turns are serial, and the guard runs between
 //! them.
@@ -23,8 +23,10 @@ use crate::settings::Problem;
 
 const GIB: u64 = 1 << 30;
 
-/// The settings field the blocker is shown against.
-pub const FIELD: &str = "s-min-free";
+/// The free space, in GiB, the runner keeps on the workspace's filesystem.
+/// Fixed rather than a setting: below it, clearing build caches is always
+/// the right call, and above it nothing is touched.
+pub const MIN_FREE_GIB: u64 = 5;
 
 /// Bytes an unprivileged writer may still use on the filesystem holding
 /// `path` — the root reserve left out, since the runner can't use it either.
@@ -128,23 +130,20 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Keep at least `min_free_gib` GiB free on the workspace's filesystem, or
-/// say why turns can't run. `free` reads the free space and `run` carries out
-/// a step, both injected so the decision can be tested without a full disk.
-/// Free space is re-read after every step, and reclaiming stops as soon as
-/// it is back above the floor. A floor of 0 turns the guard off, and an
-/// unreadable reading lets turns run: the guard is there to explain a full
-/// disk, not to hold turns on a guess.
+/// Keep at least `min_free_gib` GiB free on the workspace's filesystem
+/// ([`MIN_FREE_GIB`] outside tests), or say why turns can't run. `free` reads
+/// the free space and `run` carries out a step, both injected so the decision
+/// can be tested without a full disk. Free space is re-read after every step,
+/// and reclaiming stops as soon as it is back above the floor. An unreadable
+/// reading lets turns run: the guard is there to explain a full disk, not to
+/// hold turns on a guess.
 pub fn guard(
-    min_free_gib: u32,
+    min_free_gib: u64,
     steps: impl FnOnce() -> Vec<Step>,
     mut free: impl FnMut() -> Option<u64>,
     mut run: impl FnMut(&Step) -> Result<()>,
 ) -> Option<Problem> {
-    if min_free_gib == 0 {
-        return None;
-    }
-    let floor = u64::from(min_free_gib) * GIB;
+    let floor = min_free_gib * GIB;
     let mut available = free()?;
     if available >= floor {
         return None;
@@ -173,13 +172,13 @@ pub fn guard(
             return None;
         }
     }
+    // No settings field fixes this, so the blocker is tied to none.
     Some(Problem::new(
-        FIELD,
+        "",
         format!(
             "the workspace has {} free, below the {min_free_gib} GiB floor, even with \
              every clone's build caches cleared; free up space on its disk (tool caches \
-             such as ~/.cargo or the nix store are not the runner's to clear) or lower \
-             the floor",
+             such as ~/.cargo or the nix store are not the runner's to clear)",
             gib(available)
         ),
     ))
@@ -251,7 +250,7 @@ mod tests {
     /// Runs the guard against free-space readings that grow by `gain` GiB per
     /// step taken, starting at `start` GiB; returns what it decided and the
     /// steps it took.
-    fn simulate(floor: u32, start: u64, gain: u64) -> (Option<Problem>, Vec<Step>) {
+    fn simulate(floor: u64, start: u64, gain: u64) -> (Option<Problem>, Vec<Step>) {
         let taken = RefCell::new(Vec::new());
         let problem = guard(
             floor,
@@ -281,14 +280,14 @@ mod tests {
         assert_eq!(taken, steps()[..2]);
     }
 
-    /// With every step taken and still short, turns are held, with the
-    /// blocker shown against the floor's field.
+    /// With every step taken and still short, turns are held, with a
+    /// blocker no settings field can fix.
     #[test]
     fn still_short_after_every_step_holds_turns() {
         let (problem, taken) = simulate(10, 1, 1);
         assert_eq!(taken, steps());
         let problem = problem.expect("still under the floor");
-        assert_eq!(problem.field, FIELD);
+        assert_eq!(problem.field, "");
         assert!(
             problem.message.contains("4.0 GiB free"),
             "{}",
@@ -319,10 +318,9 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_floor_or_an_unreadable_disk_never_holds_turns() {
+    fn an_unreadable_disk_never_holds_turns() {
         let never = |_: &Step| -> Result<()> { panic!("nothing to reclaim") };
-        assert!(guard(0, steps, || Some(0), never).is_none());
-        assert!(guard(5, steps, || None, never).is_none());
+        assert!(guard(MIN_FREE_GIB, steps, || None, never).is_none());
     }
 
     #[test]
