@@ -582,14 +582,21 @@ fn put_back(
     }
 }
 
-/// A fresh turn id: 1 for the process's first turn, one more for each after.
-/// The start second used to double as the id, which only held while turns
-/// never start within the same second of each other; a counter keeps holding
-/// once they can. Nothing outlives the process — the history and the logs
-/// behind it are both gone on restart — so the count need not either.
+/// The next turn id `next_id` hands out.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A fresh turn id: one more than the last, whether this process or an
+/// earlier one handed it out (see `resume_ids_after`). The start second used
+/// to double as the id, which only held while turns never start within the
+/// same second of each other; a counter keeps holding once they can.
 fn next_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Carry on counting past `last`, the largest id the restored history holds,
+/// so a new turn never takes the name of a log a kept record still points at.
+pub fn resume_ids_after(last: u64) {
+    NEXT_ID.fetch_max(last + 1, Ordering::Relaxed);
 }
 
 /// Create the turn's log and the directory it lives in. Opened for reading as
@@ -601,9 +608,9 @@ fn next_id() -> u64 {
 /// every command it ran, and whatever of its environment a tool happened to
 /// print — and the runner's own secrets are already kept out of reach of
 /// other local users, so this must not be the way back in. The mode applies
-/// only on creation, which is every log: `setup` clears the directory at
-/// startup and `next_id` never hands out the same id twice in a process, so
-/// a name can never be reused.
+/// only on creation, which is every log: `Status::restore` deletes the logs
+/// no kept record names at startup, and `next_id` never hands out an id at
+/// or below one on record, so a name can never be reused.
 fn open_log(logs_dir: &Path, id: u64) -> Result<(PathBuf, File)> {
     workspace::private_dir(logs_dir)?;
     let path = logs_dir.join(format!("{id}.log"));
@@ -965,11 +972,24 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Draw, ExitStatus, Outcome, PAGE_SIZE, Verdict, listed_repo, note, open_log, opened_across,
-        outcome_of, paginate, pick, put_back, read_tail, safe_repo_path,
+        Draw, ExitStatus, Outcome, PAGE_SIZE, Verdict, listed_repo, next_id, note, open_log,
+        opened_across, outcome_of, paginate, pick, put_back, read_tail, resume_ids_after,
+        safe_repo_path,
     };
     use crate::config::{Forge, ForgeKind};
     use crate::events::Pending;
+
+    /// After a restart, ids carry on past the restored history's, so a new
+    /// turn can't truncate a log a kept record still points at; and a
+    /// history behind the counter never winds it back.
+    #[test]
+    fn ids_carry_on_past_the_restored_history() {
+        resume_ids_after(5_000);
+        let first = next_id();
+        assert!(first > 5_000, "{first}");
+        resume_ids_after(10);
+        assert!(next_id() > first);
+    }
 
     /// A pick with nothing due on the clock and every pair weighted alike,
     /// where `check` answers for the forge triggers and the random pass

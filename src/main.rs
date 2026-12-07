@@ -100,6 +100,15 @@ fn main() -> Result<()> {
     // daily, weekly and monthly tasks and weighs the random draw.
     let weights = ledger::Ledger::load(cli.workspace.join("ledger.json"));
     let status = Shared::new();
+    // The turn list, its totals and the rate limit's completions, as the
+    // previous process left them; new turn ids carry on past the old ones.
+    let last_id = Status::update(&status, |s| {
+        s.restore(
+            cli.workspace.join("history.json"),
+            &cli.workspace.join("logs"),
+        )
+    });
+    turn::resume_ids_after(last_id);
     // The stored limit, from here on kept current by the web UI's settings
     // edits, which are the only way the settings change.
     Status::update(&status, |s| {
@@ -374,13 +383,9 @@ fn main() -> Result<()> {
                     rejected_model = Some((cfg.model.clone(), complaint));
                 }
                 if outcome == Outcome::Completed {
-                    // Recorded with or without a limit, so one set later
-                    // counts what actually ran; only logged under one.
-                    let now = status::epoch_now();
-                    let used = Status::update(&status, |s| {
-                        s.allowance.record(now);
-                        s.allowance.used(now)
-                    });
+                    // The turn's record already put it in the window; this
+                    // only logs where that leaves the limit.
+                    let used = status.lock().allowance.used(status::epoch_now());
                     if let Some((used, limit)) = used {
                         info!(
                             "{used} of {} completed tasks in the last {}h",
@@ -683,19 +688,12 @@ fn setup(cli: &mut Cli) -> Result<File> {
     // other thread can be touching the environment.
     unsafe { std::env::set_var("PWD", &cli.workspace) };
 
-    // Claim the workspace before the two steps below throw its contents
-    // away: on a workspace another runner is already using, they delete the
-    // clone its turn is working in and the logs its web UI is still serving.
+    // Claim the workspace before the step below throws its contents away
+    // (and `Status::restore` prunes its logs): on a workspace another runner
+    // is already using, they delete the clone its turn is working in and the
+    // logs its web UI is still serving.
     let held = workspace::hold(&cli.workspace)?;
 
-    // Turn logs are only reachable through the in-memory turn list, which
-    // starts empty, so whatever a previous process left behind is
-    // unreachable garbage.
-    let logs = cli.workspace.join("logs");
-    if logs.exists() {
-        std::fs::remove_dir_all(&logs)
-            .with_context(|| format!("failed to clear {}", logs.display()))?;
-    }
     // Every process starts from fresh clones: whatever earlier turns built,
     // branched, or left behind in them goes, as do clones of repositories
     // no longer enabled. Nothing is running in them yet.

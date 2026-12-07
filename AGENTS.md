@@ -4,10 +4,17 @@
 
 Everything that must survive the container lives in the workspace volume:
 settings, the CLIProxyAPI config and login, `ledger.json`, `deliveries.json`,
-`heads.json`, `notes/`, `signing/id_ed25519`, and the user's `tasks.md`.
-Repository clones live there too but are recloned fresh on every start, so one
-runner owns a workspace: a second runner pointed at the same one refuses to
-start rather than clearing the clones and turn logs the first is using.
+`heads.json`, `history.json` with the turn `logs/` it points at, `notes/`,
+`signing/id_ed25519`, and the user's `tasks.md`. Repository clones live there
+too but are recloned fresh on every start, so one runner owns a workspace: a
+second runner pointed at the same one refuses to start rather than clearing
+the clones and turn logs the first is using.
+
+`history.json` holds the page's turn list (the last 200 turns), its totals, and
+the rate limit's recent completions, so a restart keeps all three: a restart
+mid-window doesn't hand out a fresh set of N tasks. It is rewritten after each
+turn; a file that can't be read is logged and started over. At startup, logs
+no kept turn points at (a turn the process died during, say) are deleted.
 
 Clones keep their build caches (ignored files) between turns. Before each
 turn, if the workspace's filesystem has less than 5 GiB free (a fixed floor,
