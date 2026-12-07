@@ -236,8 +236,8 @@ async fn pump(state: AppState, tx: Events) -> Option<()> {
         // newest turn's id is what decides whether to send, rather than
         // the JSON the others compare: building those 44 KB every tick
         // just to find them unchanged is the cost this is here to avoid.
-        // A turn joins the list at the front and ids never repeat within
-        // the process (`turn::next_id`), so the front id moves exactly
+        // A turn joins the list at the front and ids never repeat, across
+        // restarts included (`turn::next_id`), so the front id moves exactly
         // when the list does; ageing out only trims the back.
         let revision = state.status.lock().turns.front().map(|turn| turn.id);
         if sent_turns != Some(revision) {

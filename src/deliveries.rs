@@ -56,7 +56,7 @@ pub enum State {
 }
 
 /// A PR or issue a turn opened, as the turn's record names it.
-#[derive(Serialize, Clone, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Opened {
     /// The repository it was opened on: the turn's own, or another one a
     /// change that spans repositories took the turn to.

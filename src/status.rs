@@ -2,14 +2,14 @@
 //! runner write into it; the web server only reads, and is woken on every
 //! write so it can push updates instead of polling.
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::settings::{MAX_WINDOW_HOURS, RateLimit};
 
@@ -34,7 +34,7 @@ impl Shared {
     }
 }
 
-#[derive(Serialize, Clone, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq, Debug)]
 pub struct TokenUsage {
     pub input: u64,
     pub output: u64,
@@ -62,7 +62,7 @@ impl TokenUsage {
 /// it: `input` is the raw output and `output` what the agent got instead,
 /// both in rtk's bytes/4 estimate, so the ratio between them is reliable
 /// and the absolute figures approximate.
-#[derive(Serialize, Clone, Default, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq, Debug)]
 pub struct Savings {
     pub commands: u64,
     pub input: u64,
@@ -79,7 +79,7 @@ impl Savings {
 
 /// How a finished turn went: what its record shows, and what the main loop
 /// acts on — only a completed turn counts toward the rate limit.
-#[derive(Serialize, Clone, Copy, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Completed,
@@ -90,13 +90,14 @@ pub enum Outcome {
     Canceled,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct TurnRecord {
     pub task: String,
     pub repo: String,
     pub forge: String,
-    /// The turn's identifier, unique within the process: what the page asks
-    /// for the turn's log by.
+    /// The turn's identifier, never reused in this workspace (see
+    /// `turn::next_id`): what the page asks for the turn's log by, and what
+    /// the log is named after.
     pub id: u64,
     /// Epoch seconds.
     pub started: u64,
@@ -108,15 +109,17 @@ pub struct TurnRecord {
     /// colors by what has since become of them; empty for any turn that
     /// didn't complete.
     pub deliveries: Vec<crate::deliveries::Opened>,
-    /// The turn's full log on disk, kept until the record ages out.
+    /// The turn's full log on disk, kept until the record ages out. Not
+    /// stored in `history.json`: it is rebuilt from the id on load, so the
+    /// file names nothing absolute.
     #[serde(skip)]
     pub log_path: PathBuf,
 }
 
 /// How many finished turns are remembered. The list is the whole of the
-/// runner's history — nothing survives a restart — but it is also carried in
-/// full by every status event, rebuilt as DOM rows by every page that
-/// receives one, and backed by one log file per record in the workspace, so
+/// runner's history, kept across restarts in `history.json`, but it is also
+/// carried in full by every status event, rebuilt as DOM rows by every page
+/// that receives one, and backed by one log file per record in the workspace, so
 /// an unbounded one grows all three for as long as the process runs. This
 /// runner takes a turn every twenty minutes or so and is meant to be left
 /// alone for weeks, which is where that stops being theoretical: measured on
@@ -206,8 +209,9 @@ pub enum Activity {
 /// window only ever reads the completion times against whatever limit is
 /// current, an edit is nothing more than swapping the limit.
 ///
-/// The default is no completions and no limit; a restart starts there, so
-/// nothing that ran before it counts.
+/// The default is no completions and no limit. The completions are kept
+/// across restarts in `history.json`, so a restart partway through a window
+/// doesn't hand out a fresh set of tasks; the limit comes from the settings.
 #[derive(Default)]
 pub struct Window {
     /// Completion epochs, oldest first, kept as far back as the widest
@@ -301,7 +305,7 @@ impl Window {
 /// that have aged out of `Status::turns`. A cancelled turn counts in none of
 /// them: the page shows completed, skipped, and failed, and a turn somebody
 /// stopped by hand is none of those.
-#[derive(Serialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 pub struct Totals {
     pub completed: u64,
     pub skipped: u64,
@@ -324,9 +328,10 @@ pub struct Status {
     /// or null when no limit is configured and turns run back to back.
     pub allowance: Window,
     pub totals: Totals,
-    /// The last `HISTORY` turns to finish, newest first; the process owns no
-    /// history across restarts, so this is the whole list the UI shows.
-    /// `totals` counts every turn, including the ones that have aged out.
+    /// The last `HISTORY` turns to finish, newest first, kept across
+    /// restarts with the totals and the window's completions in
+    /// `history.json`. `totals` counts every turn, including the ones that
+    /// have aged out.
     ///
     /// Skipped by the derived serialization, because the list is two orders
     /// of magnitude bigger than everything else here put together and moves
@@ -345,6 +350,30 @@ pub struct Status {
     /// When set, turns are held after one died on proxy auth: the epoch at
     /// which the main loop will try again even without a fresh login.
     pub oauth_gated_until: Option<u64>,
+    /// Where the turn list, the totals and the window's completions are
+    /// written after every finished turn; None keeps them in memory only, as
+    /// the tests do. Set by [`Status::restore`].
+    #[serde(skip)]
+    history: Option<PathBuf>,
+}
+
+/// `history.json` as it is read back.
+#[derive(Deserialize, Default)]
+struct History {
+    #[serde(default)]
+    turns: VecDeque<TurnRecord>,
+    #[serde(default)]
+    totals: Totals,
+    #[serde(default)]
+    completions: VecDeque<u64>,
+}
+
+/// ...and as it is written, borrowing rather than cloning the list.
+#[derive(Serialize)]
+struct HistoryRef<'a> {
+    turns: &'a VecDeque<TurnRecord>,
+    totals: &'a Totals,
+    completions: &'a VecDeque<u64>,
 }
 
 impl Shared {
@@ -369,12 +398,18 @@ impl Status {
         value
     }
 
-    /// Add a finished turn to the list and the totals. What rtk saved it goes
-    /// into the totals alone: the page shows savings as one running sum,
-    /// never per turn.
+    /// Add a finished turn to the list and the totals, and a completed one
+    /// to the rate limit's window, then write the lot to `history.json`. What
+    /// rtk saved it goes into the totals alone: the page shows savings as one
+    /// running sum, never per turn.
     pub fn record_turn(&mut self, record: TurnRecord, rtk: Option<&Savings>) {
         match record.outcome {
-            Outcome::Completed => self.totals.completed += 1,
+            Outcome::Completed => {
+                self.totals.completed += 1;
+                // Recorded with or without a limit, so one set later counts
+                // what actually ran.
+                self.allowance.record(epoch_now());
+            }
             Outcome::Skipped => self.totals.skipped += 1,
             Outcome::Failed | Outcome::Timeout => self.totals.failed += 1,
             Outcome::Canceled => {}
@@ -399,6 +434,87 @@ impl Status {
             if let Err(err) = std::fs::remove_file(&aged.log_path) {
                 debug!("failed to remove {}: {err}", aged.log_path.display());
             }
+        }
+        self.save_history();
+    }
+
+    /// Write the turn list, the totals and the window's completions to
+    /// `history.json`, if there is one. Losing the file costs only the page's
+    /// record, so a failed write is logged rather than propagated.
+    fn save_history(&self) {
+        let Some(path) = &self.history else {
+            return;
+        };
+        let history = HistoryRef {
+            turns: &self.turns,
+            totals: &self.totals,
+            completions: &self.allowance.completions,
+        };
+        if let Err(err) = crate::workspace::write_json(path, &history) {
+            warn!("failed to save {}: {err:#}", path.display());
+        }
+    }
+
+    /// Take back what `history` (the workspace's `history.json`) kept from
+    /// the previous process, and write to it from here on. Each record's log
+    /// is `logs/<id>.log`; any other log there — a turn the process died
+    /// during, say — is deleted, since no record leads to it. Completions too
+    /// old for any window are dropped. Like the skip cache, a file that is
+    /// missing or can't be read is logged and started over: it isn't the
+    /// user's to fix. Returns the largest turn id on record, for
+    /// `turn::resume_ids_after`.
+    pub fn restore(&mut self, history: PathBuf, logs: &Path) -> u64 {
+        let loaded: History = match std::fs::read(&history) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+                warn!("ignoring {}: {err}", history.display());
+                History::default()
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => History::default(),
+            Err(err) => {
+                warn!("failed to read {}: {err}", history.display());
+                History::default()
+            }
+        };
+        let mut turns = loaded.turns;
+        turns.truncate(HISTORY);
+        for record in &mut turns {
+            record.log_path = logs.join(format!("{}.log", record.id));
+        }
+        let kept: HashSet<&Path> = turns.iter().map(|r| r.log_path.as_path()).collect();
+        prune_logs(logs, &kept);
+        let now = epoch_now();
+        let horizon = u64::from(MAX_WINDOW_HOURS) * 3600;
+        self.allowance.completions = loaded
+            .completions
+            .into_iter()
+            .filter(|&t| t + horizon > now)
+            .collect();
+        let last = turns.iter().map(|r| r.id).max().unwrap_or(0);
+        self.turns = turns;
+        self.totals = loaded.totals;
+        self.history = Some(history);
+        last
+    }
+}
+
+/// Delete every log under `logs` that isn't `kept`. A failure is logged and
+/// skipped: an orphaned log costs disk, not correctness.
+fn prune_logs(logs: &Path, kept: &HashSet<&Path>) {
+    let entries = match std::fs::read_dir(logs) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            warn!("failed to list {}: {err}", logs.display());
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "log")
+            && !kept.contains(path.as_path())
+            && let Err(err) = std::fs::remove_file(&path)
+        {
+            warn!("failed to remove {}: {err}", path.display());
         }
     }
 }
@@ -516,6 +632,131 @@ mod tests {
             }
         });
         assert_eq!(shared.lock().turns.len(), HISTORY);
+    }
+
+    /// What one process records comes back in the next: the list with its
+    /// logs, the totals, and the window's completions, so a restart mid-window
+    /// still holds the next turn once N completions are inside W hours.
+    #[test]
+    fn a_restart_keeps_the_history_totals_and_window() {
+        let root = tempfile::tempdir().unwrap();
+        let (history, logs) = (root.path().join("history.json"), root.path().join("logs"));
+        let limit = Some(RateLimit { tasks: 2, hours: 1 });
+
+        let before = Shared::new();
+        Status::update(&before, |s| {
+            assert_eq!(s.restore(history.clone(), &logs), 0);
+            s.allowance.set_limit(limit);
+            for (id, outcome) in [
+                (1, Outcome::Completed),
+                (2, Outcome::Skipped),
+                (3, Outcome::Completed),
+            ] {
+                let mut turn = record(outcome);
+                turn.id = id;
+                turn.deliveries = vec![crate::deliveries::Opened {
+                    repo: "owner/repo".into(),
+                    kind: crate::deliveries::Kind::Pr,
+                    number: id,
+                    url: format!("https://forge/owner/repo/pulls/{id}"),
+                }];
+                turn.log_path = logs.join(format!("{id}.log"));
+                std::fs::create_dir_all(&logs).unwrap();
+                std::fs::write(&turn.log_path, b"agent output").unwrap();
+                let saved = Savings {
+                    commands: 1,
+                    input: 8,
+                    output: 2,
+                };
+                s.record_turn(turn, Some(&saved));
+            }
+        });
+        let now = epoch_now();
+        assert!(before.lock().allowance.hold(now).is_some());
+
+        let after = Shared::new();
+        let last = Status::update(&after, |s| {
+            s.allowance.set_limit(limit);
+            s.restore(history.clone(), &logs)
+        });
+        assert_eq!(last, 3);
+        let (before, after) = (before.lock(), after.lock());
+        assert_eq!(after.totals, before.totals);
+        assert_eq!(after.totals.completed, 2);
+        assert_eq!(after.totals.rtk.commands, 3);
+        let ids: Vec<_> = after.turns.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [3, 2, 1]);
+        assert_eq!(after.turns[0].deliveries, before.turns[0].deliveries);
+        assert_eq!(after.turns[1].outcome, Outcome::Skipped);
+        assert_eq!(after.turns[0].tokens, before.turns[0].tokens);
+        // Each log is found again by the id alone.
+        for turn in &after.turns {
+            assert_eq!(turn.log_path, logs.join(format!("{}.log", turn.id)));
+            assert!(turn.log_path.exists());
+        }
+        // Two completions inside the hour: the restarted window still holds.
+        assert_eq!(after.allowance.used(now).map(|(used, _)| used), Some(2));
+        assert!(after.allowance.hold(now).is_some());
+    }
+
+    /// Logs no kept record names — the turn the previous process died
+    /// during, or a record that has since aged out — are deleted at startup;
+    /// the ones a record names stay, as does anything that isn't a log.
+    #[test]
+    fn restore_prunes_the_logs_no_record_names() {
+        let root = tempfile::tempdir().unwrap();
+        let (history, logs) = (root.path().join("history.json"), root.path().join("logs"));
+        std::fs::create_dir_all(&logs).unwrap();
+        let mut kept = record(Outcome::Completed);
+        kept.id = 7;
+        let saved = HistoryRef {
+            turns: &VecDeque::from([kept]),
+            totals: &Totals::default(),
+            completions: &VecDeque::new(),
+        };
+        crate::workspace::write_json(&history, &saved).unwrap();
+        for name in ["7.log", "8.log", "1700000000.log", "notes.txt"] {
+            std::fs::write(logs.join(name), b"x").unwrap();
+        }
+
+        let last = Shared::new().lock().restore(history, &logs);
+        assert_eq!(last, 7);
+        let mut left: Vec<_> = std::fs::read_dir(&logs)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["7.log", "notes.txt"]);
+    }
+
+    /// The file isn't the user's to fix, so one that can't be parsed starts
+    /// the history over — and clears the stale logs — rather than stopping
+    /// the runner. Completions too old for any window are dropped on load.
+    #[test]
+    fn an_unreadable_history_starts_over() {
+        let root = tempfile::tempdir().unwrap();
+        let (history, logs) = (root.path().join("history.json"), root.path().join("logs"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("3.log"), b"x").unwrap();
+        std::fs::write(&history, b"{ not json").unwrap();
+        let shared = Shared::new();
+        assert_eq!(shared.lock().restore(history.clone(), &logs), 0);
+        assert!(shared.lock().turns.is_empty());
+        assert!(!logs.join("3.log").exists());
+
+        let horizon = u64::from(MAX_WINDOW_HOURS) * HOUR;
+        let now = epoch_now();
+        std::fs::write(
+            &history,
+            serde_json::json!({ "completions": [now - horizon - 1, now - 60] }).to_string(),
+        )
+        .unwrap();
+        let shared = Shared::new();
+        shared.lock().restore(history, &logs);
+        assert_eq!(
+            Vec::from(shared.lock().allowance.completions.clone()),
+            [now - 60]
+        );
     }
 
     const HOUR: u64 = 3600;
