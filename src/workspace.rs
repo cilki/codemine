@@ -361,7 +361,8 @@ fn reclone(workspace: &Path, url: &str, dir: &Path, log: &File) -> Result<()> {
 
 /// Bring an existing clone back to a current default branch, whatever state
 /// the previous turn left it in. Ignored files (build caches) survive until
-/// the next restart, which clears every clone — see [`clear_clones`].
+/// the next restart, which clears every clone — see [`clear_clones`] — or
+/// until the disk runs low, when [`clean_ignored`] clears them.
 fn update(workspace: &Path, url: &str, dir: &Path, log: &File) -> Result<()> {
     // Before any git that would act on it: the config is the agent's to
     // write and git reads it as code.
@@ -649,6 +650,21 @@ pub fn clear_clones(workspace: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Delete the ignored files of the clone at `dir` — its build caches, which
+/// the next turn there rebuilds — for the disk-space guard (`crate::disk`).
+/// The codegraph index is kept whether or not the repository ignores it: it
+/// is no build output, and rebuilding it is the slowest part of a first turn.
+/// Tracked files and untracked ones that aren't ignored are left alone. Run
+/// through [`git_in`] like every git the runner aims at a clone.
+pub fn clean_ignored(workspace: &Path, dir: &Path) -> Result<()> {
+    git_stdout(
+        workspace,
+        dir,
+        &["clean", "-fdX", "-e", "!.codegraph/", "-e", "!.codegraph/**"],
+    )
+    .map(drop)
+}
+
 /// Stdout of a git command that is run for its answer rather than its
 /// effect; anything but a clean exit is an error, carrying what git said
 /// about it — `reset_local_config` and `update` both fail the turn through
@@ -920,6 +936,35 @@ mod tests {
         assert!(!codegraph.join("codegraph.db-wal").exists());
         assert!(codegraph.join(".gitignore").exists());
         assert!(codegraph.join("daemon.log").exists());
+    }
+
+    /// What the disk-space guard clears out of a clone: its ignored build
+    /// output, and nothing else — not tracked files, not untracked ones the
+    /// agent may still want, and not the codegraph index, whether the
+    /// repository ignores `.codegraph/` whole or only its database.
+    #[test]
+    fn cleaning_a_clone_takes_only_its_ignored_files() {
+        for ignore in ["target/\n.codegraph/\n", "target/\n"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("clone");
+            std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+            std::fs::create_dir_all(dir.join(".codegraph")).unwrap();
+            git(&dir, &["init", "-q"]);
+            std::fs::write(dir.join(".gitignore"), ignore).unwrap();
+            std::fs::write(dir.join(".codegraph/.gitignore"), "codegraph.db*\n").unwrap();
+            std::fs::write(dir.join("tracked"), "kept").unwrap();
+            git(&dir, &["add", ".gitignore", "tracked"]);
+            git(&dir, &["commit", "-q", "-m", "init"]);
+            std::fs::write(dir.join("target/debug/huge"), "build output").unwrap();
+            std::fs::write(dir.join(".codegraph/codegraph.db"), "index").unwrap();
+            std::fs::write(dir.join("untracked"), "agent's").unwrap();
+
+            clean_ignored(root.path(), &dir).unwrap();
+            assert!(!dir.join("target").exists(), "{ignore:?}");
+            assert!(dir.join(".codegraph/codegraph.db").exists(), "{ignore:?}");
+            assert!(dir.join("tracked").exists());
+            assert!(dir.join("untracked").exists());
+        }
     }
 
     /// git with a fixed identity, so the test doesn't depend on whatever

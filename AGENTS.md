@@ -9,6 +9,15 @@ Repository clones live there too but are recloned fresh on every start, so one
 runner owns a workspace: a second runner pointed at the same one refuses to
 start rather than clearing the clones and turn logs the first is using.
 
+Clones keep their build caches (ignored files) between turns. Before each
+turn, if the workspace's filesystem has less free space than the settings'
+floor (default 5 GiB, 0 is off), the runner reclaims space in this order:
+leftover `scratch/`, then clones of repositories that are no longer enabled
+(or that belong to another forge), then the ignored files of the remaining
+clones, least recently used first. It never deletes the codegraph index. It
+stops as soon as free space is back above the floor. If that still isn't
+enough, turns are held with a blocker against the floor's field.
+
 ### Proxy
 
 Agents go through CLIProxyAPI (default `http://127.0.0.1:8317`, which the

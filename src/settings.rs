@@ -37,6 +37,10 @@ pub struct Settings {
     pub max_open_prs: Option<u32>,
     /// Seconds before a turn is cut off.
     pub turn_timeout_secs: u64,
+    /// The free space, in GiB, below which the runner reclaims the build
+    /// caches and dead clones in the workspace before a turn, and holds turns
+    /// if that isn't enough (see `crate::disk`); 0 turns the guard off.
+    pub min_free_gib: u32,
     /// The daily window automatic turns may start in; off by default. Turns
     /// the forge asks for start outside it too.
     pub schedule: Schedule,
@@ -65,6 +69,7 @@ impl Default for Settings {
             rate_limit: None,
             max_open_prs: None,
             turn_timeout_secs: 21600,
+            min_free_gib: 5,
             schedule: Schedule::default(),
             sign_commits: false,
             forge_commands: false,

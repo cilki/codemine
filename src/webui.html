@@ -1226,6 +1226,11 @@
         </div>
         <div class="field"><label for="s-timeout">Turn timeout (minutes)</label><input id="s-timeout" type="number"
             min="1"></div>
+        <div class="field"
+          title="Below this much free space on the workspace's disk, the runner deletes clones of repositories no longer enabled and the build caches (ignored files) of the rest before a turn, and holds turns if that isn't enough. Empty or 0 turns this off.">
+          <label for="s-min-free">Keep free on the workspace's disk (GiB)</label>
+          <input id="s-min-free" type="number" min="0" step="1" placeholder="off">
+        </div>
         <div class="field">
           <label class="check" for="s-schedule-enabled"><input type="checkbox" id="s-schedule-enabled">
             Only start automatic turns between</label>
@@ -2311,6 +2316,7 @@
       $("s-rate-hours").value = s.rate_limit?.hours ?? "";
       $("s-max-open-prs").value = s.max_open_prs ?? "";
       $("s-timeout").value = Math.max(1, Math.round(s.turn_timeout_secs / 60));
+      $("s-min-free").value = s.min_free_gib || "";
       renderSchedule(s.schedule);
       renderSigning(s);
       $("s-forge-commands").checked = !!s.forge_commands;
@@ -2375,6 +2381,9 @@
       const maxOpenPrs = num($("s-max-open-prs").value);
       if (maxOpenPrs !== null && !Number.isInteger(maxOpenPrs))
         throw new Error("the open-PR budget takes a whole number of PRs");
+      const minFree = num($("s-min-free").value);
+      if (minFree !== null && !(Number.isInteger(minFree) && minFree >= 0))
+        throw new Error("the free-space floor takes a whole number of GiB");
       const body = {
         proxy: {
           base_url: $("proxy-base-url").value,
@@ -2386,6 +2395,7 @@
         rate_limit: tasks === null ? null : {tasks, hours: hours ?? 1},
         max_open_prs: maxOpenPrs,
         turn_timeout_secs: minutes === null ? 0 : minutes * 60,
+        min_free_gib: minFree ?? 0,
         sign_commits: $("s-sign-commits").checked,
         schedule: {
           enabled: $("s-schedule-enabled").checked,

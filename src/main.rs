@@ -9,6 +9,7 @@ mod child;
 mod commands;
 mod config;
 mod deliveries;
+mod disk;
 mod emblem;
 mod events;
 #[cfg(feature = "hostinfo")]
@@ -205,6 +206,30 @@ fn main() -> Result<()> {
                 continue;
             }
         };
+        // A full disk fails every turn in a way of its own, so it is caught
+        // here instead: below the floor, the dead clones and build caches go
+        // first, and only if that isn't enough are turns held. Between turns,
+        // so nothing is cleared under a running agent.
+        let workspace = &cli.workspace;
+        if let Some(problem) = disk::guard(
+            settings.min_free_gib,
+            || {
+                let scratch = workspace.join(workspace::SCRATCH);
+                disk::plan(
+                    disk::clones(workspace, &cfg.forge),
+                    scratch.is_dir().then_some(scratch),
+                )
+            },
+            || disk::free_bytes(workspace),
+            |step| disk::reclaim(workspace, step),
+        ) {
+            report_blocker(&cli, &mut blocked, &status, vec![problem])?;
+            // Re-asked on a slow beat: every pass under the floor clears the
+            // clones' caches again. Cut short by an edit, so a lowered floor
+            // applies at once.
+            wait(DISK_RETRY, 5, edited);
+            continue;
+        }
         // Queued once there is a forge to queue it on, and taken by the pick
         // ahead of anything else.
         if let Some((task, repo)) = run.take() {
@@ -388,6 +413,10 @@ fn main() -> Result<()> {
 /// from running. The web UI is how those get fixed, so this is also how long
 /// a fix takes to be noticed.
 const UNCONFIGURED_RETRY: Duration = Duration::from_secs(5);
+
+/// How long the loop waits before asking again about a disk that is still
+/// short of the floor after reclaiming, in seconds.
+const DISK_RETRY: u64 = 300;
 
 /// How long the loop waits before re-asking the forge for its repository
 /// listing when not one enabled repository came back. Longer than
