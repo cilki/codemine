@@ -34,7 +34,8 @@ const RECHECK_SECS: u64 = 3600;
 /// the turn's: the forge's clock and the runner's need not agree. A PR that
 /// an earlier turn opened inside the slack is already recorded, and a
 /// delivery is recorded once whichever turn finds it, so the slack can't
-/// count anything twice.
+/// count anything twice — provided the caller goes by what `record_turn`
+/// hands back, not by what the listing found.
 pub const CLOCK_SLACK_SECS: u64 = 120;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]

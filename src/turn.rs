@@ -147,7 +147,8 @@ impl Turn<'_> {
     /// Whatever it `opened` is kept in `ledger` too, which follows it until
     /// it is merged or closed. What comes back is the part of `opened` that
     /// is this turn's alone: the rest an earlier turn already recorded inside
-    /// the clock slack.
+    /// the clock slack. That part is also all the turn's record lists, or a
+    /// PR opened in the last of one turn showed under the next one as well.
     #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
@@ -159,13 +160,21 @@ impl Turn<'_> {
         spent: Spent,
         opened: Vec<Opened>,
     ) -> Vec<Opened> {
-        weights.record(
+        let rest = weights.record(
             self.task,
             self.forge.kind,
             self.repo,
             self.started(),
             outcome,
         );
+        if let Some(rest) = rest.filter(|_| rested(self.task)) {
+            info!(
+                "{} came up empty on {}; resting it for {}h unless someone is active there",
+                self.task,
+                self.repo,
+                rest / 3600
+            );
+        }
         let own = ledger.record_turn(
             self.forge.kind,
             self.repo,
@@ -182,7 +191,7 @@ impl Turn<'_> {
             duration_secs: self.elapsed(),
             outcome,
             tokens: spent.tokens,
-            deliveries: opened,
+            deliveries: own.clone(),
             log_path: self.log_path.clone(),
         };
         Status::update(status, |s| {
@@ -266,7 +275,16 @@ pub fn run(
         pending,
         draw,
         |task, repo| probe.has_work(task, repo),
-        |task, repo| probe.actionable(task, repo),
+        // The rest is asked about first: it costs a map lookup where the
+        // probe can cost a forge request, and a resting pair is most of a
+        // quiet pool.
+        |task, repo| {
+            let resting = rested(task)
+                && weights.resting(task, forge.kind, repo, now, || {
+                    crate::humans::last_seen(forge, repo)
+                });
+            !resting && probe.actionable(task, repo)
+        },
         |task, repo| {
             let seen = crate::humans::last_seen(forge, repo);
             weights.weight(task, forge.kind, repo, now) * crate::humans::boost(seen, now)
@@ -395,6 +413,16 @@ pub fn run(
     }
 
     Ok(Report::Ran { verdict, outcome })
+}
+
+/// Whether a turn of `task` that comes up empty rests the pair it ran on:
+/// see `Ledger::resting`. Only the tasks the skip cache has no basis to
+/// remember a skip against — `bump`, `todo`, `roleplay`, `feature`, a custom
+/// task that declares none. One with a basis is held by the cache for
+/// exactly as long as the state it answered for stands, and has to be drawn
+/// again the moment that moves; resting it as well would only delay that.
+fn rested(task: &str) -> bool {
+    cache::basis(task).is_none()
 }
 
 /// What a completed turn delivered: the PRs and issues the bot opened since
@@ -1380,6 +1408,65 @@ mod tests {
             asked.into_inner(),
             ["me/app", "me/gone", "me/lib", "me/idle"]
         );
+    }
+
+    /// A PR opened in the last two minutes of one turn is found again by the
+    /// listing the next turn takes, which reaches back that far to allow for
+    /// the forge's clock. It is still the first turn's alone: the next turn's
+    /// record used to list it too, so the page showed one PR under two turns.
+    #[test]
+    fn a_delivery_found_again_inside_the_slack_is_listed_under_one_turn() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = |name: &str| workspace.path().join(name);
+        let forge = Forge::test(ForgeKind::Gitea, "https://forge.example");
+        let status = crate::status::Shared::new();
+        let ledger = crate::deliveries::Deliveries::load(path("deliveries.json"));
+        let weights = crate::ledger::Ledger::load(path("ledger.json"));
+        let pr = |number| crate::deliveries::Opened {
+            repo: "me/repo".into(),
+            kind: crate::deliveries::Kind::Pr,
+            number,
+            url: format!("https://forge.example/me/repo/pulls/{number}"),
+        };
+        let finish = |id, opened: Vec<crate::deliveries::Opened>| {
+            let turn = super::Turn {
+                task: "roleplay",
+                forge: &forge,
+                repo: "me/repo",
+                focus: None,
+                dir: path("clone"),
+                others: Vec::new(),
+                scratch: path("scratch"),
+                notes: path("notes.md"),
+                log_path: path("turn.log"),
+                id,
+                wall: std::time::SystemTime::now(),
+                clock: std::time::Instant::now(),
+            };
+            let spent = super::Spent::default();
+            let done = Outcome::Completed;
+            turn.finish(&status, &ledger, &weights, "", done, spent, opened)
+        };
+
+        assert_eq!(finish(1, vec![pr(277)]), [pr(277)]);
+        assert_eq!(finish(2, vec![pr(278), pr(277)]), [pr(278)]);
+
+        let status = status.lock();
+        let listed: Vec<_> = status.turns.iter().map(|turn| &turn.deliveries).collect();
+        assert_eq!(listed, [&vec![pr(278)], &vec![pr(277)]]);
+    }
+
+    /// The tasks the skip cache has no way to hold back are the ones a skip
+    /// rests; one the cache remembers has to be drawn the moment its state
+    /// moves, however often it has skipped.
+    #[test]
+    fn only_a_task_the_cache_cannot_remember_is_rested() {
+        for task in ["bump", "todo", "roleplay", "feature", "no-such-task"] {
+            assert!(super::rested(task), "{task}");
+        }
+        for task in ["respond", "rebase", "review", "triage", "simplify", "audit"] {
+            assert!(!super::rested(task), "{task}");
+        }
     }
 
     /// Archived repositories are never shown or worked on, so every listing

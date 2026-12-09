@@ -132,7 +132,12 @@ prompt. Without one, a task is never cached.
 
 Any other outcome retires the memory. `bump`, `todo`, `roleplay` and `feature`
 can become actionable without anything observable moving, so they are never
-cached.
+cached. They are rested instead: a turn of one that reports nothing to do takes
+the task out of the draw on that repository for an hour, and for twice as long
+each time it does so again in a row, up to a day. A completed turn clears the
+count. Anyone but the bot doing something on the repository ends the rest
+early, and a queued turn ignores it. A custom task without a `cache` line is
+rested the same way.
 
 ### Turn notes
 
@@ -146,7 +151,9 @@ Each pass first probes `respond`, `rebase`, `review` and `triage` on every
 repository; the first with work gets the turn. Otherwise a turn is drawn from the rest,
 weighted by how long the (task, repository) pair has gone without a turn (up to
 a week) and how often its turns completed rather than skipped. Never-run pairs
-outrank just-run ones; skipping pairs sink but never drop out. History lives in
+outrank just-run ones; skipping pairs sink, and the ones the skip cache can't
+hold back are rested (see above), so a pool with nothing left to do goes idle
+instead of drawing its least bad pair every minute. History lives in
 `ledger.json`.
 
 Each pair's weight is then multiplied by up to 10× for activity on the

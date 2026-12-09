@@ -9,6 +9,14 @@
 //! without a basis) are drawn as readily on a repository where they have
 //! skipped ten times as on one where they have never run.
 //!
+//! A weight only orders the pairs on the table, though, and a draw always
+//! takes one of them: with nothing but those never-remembered tasks left,
+//! the least bad pair still got a turn every pass, a minute after the last.
+//! The production runner spent 437 of 500 turns that way, `roleplay` on one
+//! unchanged commit 42 times in ten hours. So a pair that comes up empty is
+//! also rested — taken off the table for a while, longer each time it does
+//! it again — which lets a pool of them go quiet.
+//!
 //! The ledger lives in `ledger.json` at the workspace root, beside the skip
 //! cache, and is keyed the same way. Like the cache, it is advisory: losing
 //! it costs nothing but a few less well chosen draws.
@@ -27,6 +35,16 @@ use crate::workspace::JsonStore;
 /// draw is deciding between pairs on their yield alone.
 const IDLE_CAP_HOURS: f64 = 24.0 * 7.0;
 
+/// How long a pair is rested after a turn that came up empty, in seconds:
+/// what such a turn found can't have changed much in less.
+const REST_SECS: u64 = 3600;
+
+/// The longest a pair is rested however often it has come up empty in a
+/// row. The rest doubles with each one, so this is reached at the sixth; a
+/// day is how often a release, an advisory, or a fresh idea is worth asking
+/// after on a repository where nothing else has happened.
+const MAX_REST_SECS: u64 = 24 * 3600;
+
 /// One pair's history.
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq, Debug)]
 struct Entry {
@@ -36,6 +54,11 @@ struct Entry {
     completed: u32,
     /// Turns that answered `TASK SKIPPED`.
     skipped: u32,
+    /// How many of those the pair's latest turns are, back to the last one
+    /// that completed: what its rest is reckoned from. Absent from a ledger
+    /// written before pairs were rested, where it reads as none.
+    #[serde(default)]
+    streak: u32,
 }
 
 /// The per-pair history, keyed by forge, repository, and task.
@@ -57,18 +80,60 @@ impl Ledger {
     /// `outcome`. Only a completed or skipped turn says anything about the
     /// pair's yield; a turn that failed, timed out, or was cancelled never
     /// got to answer, so it moves the pair's clock and nothing else.
-    pub fn record(&self, task: &str, forge: ForgeKind, repo: &str, drawn: u64, outcome: Outcome) {
+    ///
+    /// What comes back is how long the pair is rested for, in seconds, when
+    /// the turn came up empty: see [`resting`](Self::resting).
+    pub fn record(
+        &self,
+        task: &str,
+        forge: ForgeKind,
+        repo: &str,
+        drawn: u64,
+        outcome: Outcome,
+    ) -> Option<u64> {
         let mut entries = self.entries.lock();
         let entry = entries
             .entry(crate::cache::key(task, forge, repo))
             .or_default();
         entry.drawn = drawn;
         match outcome {
-            Outcome::Completed => entry.completed += 1,
-            Outcome::Skipped => entry.skipped += 1,
+            Outcome::Completed => {
+                entry.completed += 1;
+                entry.streak = 0;
+            }
+            Outcome::Skipped => {
+                entry.skipped += 1;
+                entry.streak = entry.streak.saturating_add(1);
+            }
             Outcome::Failed | Outcome::Timeout | Outcome::Canceled => {}
         }
+        let rest = (outcome == Outcome::Skipped).then(|| rest(entry.streak));
         self.entries.save(&entries);
+        rest
+    }
+
+    /// Whether the pair is being left alone at `now`: its latest turns came
+    /// up empty and the rest that earned hasn't run out. `seen` is when a
+    /// person last did something on the repository (`humans::last_seen`),
+    /// asked for only when the pair would otherwise be resting: anything
+    /// since the pair's last turn started ends the rest early, since a push,
+    /// a merge or a comment is the likeliest reason for there to be work
+    /// that turn didn't find.
+    pub fn resting(
+        &self,
+        task: &str,
+        forge: ForgeKind,
+        repo: &str,
+        now: u64,
+        seen: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        let key = crate::cache::key(task, forge, repo);
+        let Some(entry) = self.entries.lock().get(&key).cloned() else {
+            return false;
+        };
+        entry.streak > 0
+            && now < entry.drawn.saturating_add(rest(entry.streak))
+            && seen().is_none_or(|seen| seen <= entry.drawn)
     }
 
     /// How much the draw should favour the pair at `now`, relative to the
@@ -78,6 +143,15 @@ impl Ledger {
         let key = crate::cache::key(task, forge, repo);
         weigh(self.entries.lock().get(&key), now)
     }
+}
+
+/// How long a pair is rested after `streak` turns in a row that came up
+/// empty: `REST_SECS` after the first, doubling up to `MAX_REST_SECS`.
+fn rest(streak: u32) -> u64 {
+    // Clamped before the shift, which is undefined past the width of the
+    // integer; anything past the fifth doubling is over the cap already.
+    let doublings = streak.saturating_sub(1).min(16);
+    (REST_SECS << doublings).min(MAX_REST_SECS)
 }
 
 /// The weight of a pair with history `entry`, or none, at `now`: the hours
@@ -193,8 +267,7 @@ mod tests {
             entry,
             Entry {
                 drawn,
-                completed: 0,
-                skipped: 0
+                ..Entry::default()
             }
         );
         assert_eq!(
@@ -242,9 +315,105 @@ mod tests {
             Some(Entry {
                 drawn: NOW,
                 completed: 1,
-                skipped: 1
+                skipped: 1,
+                streak: 1
             })
         );
+    }
+
+    /// A pair that comes up empty is taken off the table for an hour, and
+    /// for twice as long each time it does so again, up to a day: weighing
+    /// alone still drew the least bad of a pool of such pairs on every pass.
+    /// A turn that completes clears the count, and one that never got to
+    /// answer leaves it where it was.
+    #[test]
+    fn a_pair_that_came_up_empty_is_rested_longer_each_time() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = ledger(&root);
+        let nobody = || None;
+        let resting = |at: u64| ledger.resting("bump", ForgeKind::Github, "me/repo", at, nobody);
+        let record =
+            |at: u64, outcome| ledger.record("bump", ForgeKind::Github, "me/repo", at, outcome);
+        // A pair with no history, or whose last turn completed, isn't.
+        assert!(!resting(NOW));
+        assert_eq!(record(NOW, Outcome::Completed), None);
+        assert!(!resting(NOW));
+
+        let mut at = NOW;
+        for hours in [1, 2, 4, 8, 16, 24, 24] {
+            assert_eq!(record(at, Outcome::Skipped), Some(hours * HOUR), "{hours}h");
+            assert!(resting(at));
+            assert!(resting(at + hours * HOUR - 1), "{hours}h");
+            assert!(!resting(at + hours * HOUR), "{hours}h");
+            at += hours * HOUR;
+        }
+
+        // A turn that failed moves the clock the rest is counted from, and
+        // not how long the rest is.
+        assert_eq!(record(at, Outcome::Failed), None);
+        assert!(resting(at + 24 * HOUR - 1));
+        assert!(!resting(at + 24 * HOUR));
+
+        assert_eq!(record(at, Outcome::Completed), None);
+        assert!(!resting(at));
+        assert_eq!(record(at, Outcome::Skipped), Some(HOUR));
+
+        // Another pair on the same repository has a history of its own.
+        assert!(!ledger.resting("todo", ForgeKind::Github, "me/repo", at, nobody));
+    }
+
+    /// Someone doing something on the repository after the pair's last turn
+    /// started ends its rest: that is when a turn is likeliest to find what
+    /// the last one didn't. What they did before it the turn already saw.
+    /// The feed is only asked about a pair that would otherwise be resting.
+    #[test]
+    fn a_person_on_the_repository_ends_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = ledger(&root);
+        let asked = std::cell::Cell::new(0);
+        let resting = |seen: Option<u64>, at: u64| {
+            ledger.resting("roleplay", ForgeKind::Github, "me/repo", at, || {
+                asked.set(asked.get() + 1);
+                seen
+            })
+        };
+        assert!(!resting(Some(NOW), NOW));
+        assert_eq!(asked.get(), 0, "asked about a pair with no history");
+
+        ledger.record(
+            "roleplay",
+            ForgeKind::Github,
+            "me/repo",
+            NOW,
+            Outcome::Skipped,
+        );
+        assert!(resting(None, NOW + 60));
+        assert!(resting(Some(NOW - HOUR), NOW + 60));
+        assert!(resting(Some(NOW), NOW + 60));
+        assert!(!resting(Some(NOW + 30), NOW + 60));
+        assert_eq!(asked.get(), 4);
+
+        // Past the rest nobody needs asking.
+        assert!(!resting(Some(NOW - HOUR), NOW + HOUR));
+        assert_eq!(asked.get(), 4);
+    }
+
+    /// A ledger written before pairs were rested has no streaks in it, and
+    /// still loads: every pair starts with none, rather than the whole
+    /// history being dropped as malformed.
+    #[test]
+    fn a_ledger_without_streaks_still_loads() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ledger.json");
+        std::fs::write(
+            &path,
+            r#"{"github:me/repo:bump":{"drawn":1700000000,"completed":2,"skipped":9}}"#,
+        )
+        .unwrap();
+        let ledger = Ledger::load(path);
+        let entry = ledger.entries.lock()["github:me/repo:bump"].clone();
+        assert_eq!((entry.completed, entry.skipped, entry.streak), (2, 9, 0));
+        assert!(!ledger.resting("bump", ForgeKind::Github, "me/repo", NOW, || None));
     }
 
     /// A ledger that can't be read is dropped, not fatal.
