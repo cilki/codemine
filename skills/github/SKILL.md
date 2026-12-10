@@ -163,12 +163,10 @@ Never push to, rebase, close, or merge the pull request you are reviewing,
 your own included; a review is comments and a verdict only. Once it is
 submitted, mark the review request's notification read as described below.
 
-## Clearing notifications you have read
+## Notifications
 
 Your unread notifications are what marks this repository as having feedback
-waiting on it, so a thread you have already dealt with has to be marked read.
-Left unread it goes on claiming there is something here to answer, and the
-next look at this repository is spent rediscovering that there isn't.
+waiting on it:
 
 ```sh
 gh api repos/<owner>/<repo>/notifications         # unread threads on one repository
@@ -176,10 +174,12 @@ gh api notifications                              # unread threads across all of
 gh api --method PATCH notifications/threads/<id>  # mark one read, by the id the listing shows
 ```
 
-Mark a thread read once you have acted on it, replied to it, or read it and
-found nothing owing — including when that is the whole of what you found and
-you are about to skip the turn. Leave unread only what you still owe an
-answer.
+On a task that answers notifications, as `respond` does, the runner marks the
+threads that were unread when your turn began as read once the turn ends with
+a marker, whichever marker it is, so you don't have to; a thread that gets a new comment while you work stays
+unread for the next turn. Everything unread is therefore yours to deal with in
+this turn: there is no leaving one for later. A review request's notification
+is the exception: after submitting a review, mark that one read yourself.
 
 ## Issues
 

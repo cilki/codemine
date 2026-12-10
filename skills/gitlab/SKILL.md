@@ -223,24 +223,23 @@ Never push to, rebase, close, or merge the merge request you are reviewing,
 your own included; a review is comments and a verdict only. Once it is
 submitted, mark the review request's todo done as described below.
 
-## Clearing todos you have handled
+## Todos
 
 GitLab tracks what is waiting on you as todos — they fire when someone
 mentions you or assigns you something — and a pending todo is what marks this
-project as having feedback waiting on it. One you have already dealt with has
-to be marked done. Left pending it goes on claiming there is something here to
-answer, and the next look at this project is spent rediscovering that there
-isn't.
+project as having feedback waiting on it:
 
 ```sh
 glab api todos                                  # your pending todos, with the project each belongs to
 glab api --method POST todos/<id>/mark_as_done  # mark one done, by the id the listing shows
 ```
 
-Mark a todo done once you have acted on it, replied to it, or read it and
-found nothing owing — including when that is the whole of what you found and
-you are about to skip the turn. Leave pending only what you still owe an
-answer.
+On a task that answers todos, as `respond` does, the runner marks the todos
+that were pending when your turn began as done once the turn ends with a
+marker, whichever marker it is, so you don't have to; one created while you work stays pending for the next turn.
+Everything pending is therefore yours to deal with in this turn: there is no
+leaving one for later. A review request's todo is the exception: after
+submitting a review, mark that one done yourself.
 
 ## Issues
 

@@ -1,25 +1,26 @@
 //! What every (task, repository) pair has yielded so far, and when it last
-//! had a turn, so the draw can weigh its candidates instead of treating them
-//! all alike. The skip cache (`cache.rs`) holds a pair back outright while
-//! the state it answered for stands still; this is the softer memory for
-//! everything the cache lets through. Without it the ungated pass was a
-//! uniform draw, which has two failure modes on a quiet pool: the same pair
-//! can come up three turns running while others wait, and the tasks the
-//! cache never remembers (`bump`, `todo`, `roleplay`, `feature` — anything
-//! without a basis) are drawn as readily on a repository where they have
-//! skipped ten times as on one where they have never run.
+//! had a turn. Three things in the draw read it: the timed triggers, which
+//! are due a period after the pair's last turn; the random draw's weights,
+//! so it can weigh its candidates instead of treating them all alike; and
+//! the rest a random pair takes after coming up empty.
+//!
+//! Without the weights the random draw was uniform, which has two failure
+//! modes on a quiet pool: the same pair can come up three turns running
+//! while others wait, and a task is drawn as readily on a repository where
+//! it has skipped ten times as on one where it has never run.
 //!
 //! A weight only orders the pairs on the table, though, and a draw always
-//! takes one of them: with nothing but those never-remembered tasks left,
-//! the least bad pair still got a turn every pass, a minute after the last.
-//! The production runner spent 437 of 500 turns that way, `roleplay` on one
-//! unchanged commit 42 times in ten hours. So a pair that comes up empty is
-//! also rested — taken off the table for a while, longer each time it does
-//! it again — which lets a pool of them go quiet.
+//! takes one of them: with nothing left to do, the least bad pair still got
+//! a turn every pass, a minute after the last. The production runner spent
+//! 437 of 500 turns that way, `roleplay` on one unchanged commit 42 times in
+//! ten hours. So a random pair that comes up empty is also rested — taken
+//! off the table for a while, longer each time it does it again — which
+//! lets a pool of them go quiet. Nothing else rests: a forge trigger fires
+//! once per event, and a timed one waits out its period.
 //!
-//! The ledger lives in `ledger.json` at the workspace root, beside the skip
-//! cache, and is keyed the same way. Like the cache, it is advisory: losing
-//! it costs nothing but a few less well chosen draws.
+//! The ledger lives in `ledger.json` at the workspace root. It is advisory:
+//! losing it costs a few less well chosen draws, and every timed task
+//! reading as due.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -92,9 +93,7 @@ impl Ledger {
         outcome: Outcome,
     ) -> Option<u64> {
         let mut entries = self.entries.lock();
-        let entry = entries
-            .entry(crate::cache::key(task, forge, repo))
-            .or_default();
+        let entry = entries.entry(key(task, forge, repo)).or_default();
         entry.drawn = drawn;
         match outcome {
             Outcome::Completed => {
@@ -127,7 +126,7 @@ impl Ledger {
         now: u64,
         seen: impl FnOnce() -> Option<u64>,
     ) -> bool {
-        let key = crate::cache::key(task, forge, repo);
+        let key = key(task, forge, repo);
         let Some(entry) = self.entries.lock().get(&key).cloned() else {
             return false;
         };
@@ -136,13 +135,41 @@ impl Ledger {
             && seen().is_none_or(|seen| seen <= entry.drawn)
     }
 
+    /// How far past due the pair is at `now`, in seconds, for a trigger that
+    /// fires every `period`; None while its last turn is more recent than
+    /// that. A pair that has never had a turn is as overdue as it gets. Any
+    /// turn counts as the period's, whatever became of it: one that failed
+    /// isn't tried again until the next period, rather than ahead of every
+    /// other draw until it stops failing.
+    pub fn overdue(
+        &self,
+        task: &str,
+        forge: ForgeKind,
+        repo: &str,
+        now: u64,
+        period: u64,
+    ) -> Option<u64> {
+        match self.entries.lock().get(&key(task, forge, repo)) {
+            None => Some(u64::MAX),
+            Some(entry) => now.saturating_sub(entry.drawn).checked_sub(period),
+        }
+    }
+
     /// How much the draw should favour the pair at `now`, relative to the
     /// others on the table. Positive, and larger for a pair that has waited
     /// longer and paid off more often.
     pub fn weight(&self, task: &str, forge: ForgeKind, repo: &str, now: u64) -> f64 {
-        let key = crate::cache::key(task, forge, repo);
+        let key = key(task, forge, repo);
         weigh(self.entries.lock().get(&key), now)
     }
+}
+
+/// One task's entry for one repository. None of the three parts can contain a
+/// colon — forge and task are fixed slugs, and forge paths are
+/// `<owner>/<repo>` — so a flat key stays unambiguous and readable in the
+/// file.
+pub fn key(task: &str, forge: ForgeKind, repo: &str) -> String {
+    format!("{}:{repo}:{task}", forge.name())
 }
 
 /// How long a pair is rested after `streak` turns in a row that came up
@@ -396,6 +423,35 @@ mod tests {
         // Past the rest nobody needs asking.
         assert!(!resting(Some(NOW - HOUR), NOW + HOUR));
         assert_eq!(asked.get(), 4);
+    }
+
+    /// A timed pair is due once its period has passed since its last turn
+    /// started, whatever that turn came to, and from the start when it has
+    /// never had one.
+    #[test]
+    fn a_timed_pair_is_due_a_period_after_its_last_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = ledger(&root);
+        let day = 24 * HOUR;
+        let overdue = |at: u64, period: u64| {
+            ledger.overdue("audit", ForgeKind::Github, "me/repo", at, period)
+        };
+        assert_eq!(overdue(NOW, day), Some(u64::MAX));
+
+        for outcome in [Outcome::Completed, Outcome::Skipped, Outcome::Failed] {
+            ledger.record("audit", ForgeKind::Github, "me/repo", NOW, outcome);
+            assert_eq!(overdue(NOW, day), None, "{outcome:?}");
+            assert_eq!(overdue(NOW + day - 1, day), None, "{outcome:?}");
+            assert_eq!(overdue(NOW + day, day), Some(0), "{outcome:?}");
+            assert_eq!(overdue(NOW + day + HOUR, day), Some(HOUR), "{outcome:?}");
+            // The same turn is a week's as much as a day's.
+            assert_eq!(overdue(NOW + day, 7 * day), None, "{outcome:?}");
+        }
+        // A clock that ran backward leaves the pair not due, not overdue.
+        assert_eq!(overdue(NOW - HOUR, day), None);
+        // Another pair has a clock of its own.
+        let other = ledger.overdue("audit", ForgeKind::Github, "me/other", NOW, day);
+        assert_eq!(other, Some(u64::MAX));
     }
 
     /// A ledger written before pairs were rested has no streaks in it, and

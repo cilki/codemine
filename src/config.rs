@@ -175,11 +175,6 @@ impl Forge {
             .is_some_and(|tasks| tasks.contains(task))
     }
 
-    /// Whether any enabled repository has `task` on.
-    pub fn runs_anywhere(&self, task: &str) -> bool {
-        self.repos.values().any(|tasks| tasks.contains(task))
-    }
-
     /// Environment for child processes that talk to this forge: `gh` and
     /// `glab` (run both directly and inside the agent session) authenticate
     /// from these variables. Gitea needs none; `tea` reads its login file.
@@ -247,8 +242,6 @@ pub struct Config {
     pub forge: Forge,
     pub model: String,
     pub turn_timeout: Duration,
-    /// The open-PR budget per repository; see `Settings::max_open_prs`.
-    pub max_open_prs: Option<usize>,
     /// Whether each PR and issue a completed turn opens gets the turn's
     /// receipt in its description; see `Settings::post_receipts`.
     pub post_receipts: bool,

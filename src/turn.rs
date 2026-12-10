@@ -12,7 +12,6 @@ use anyhow::{Context, Result};
 use tracing::{info, warn};
 use wait_timeout::ChildExt;
 
-use crate::cache;
 use crate::config::{Config, Forge, ForgeKind};
 use crate::deliveries::{CLOCK_SLACK_SECS, Deliveries, Opened};
 use crate::ledger::Ledger;
@@ -21,15 +20,16 @@ use crate::scan::{Verdict, last_lines};
 use crate::status::{
     Activity, Outcome, Savings, Shared, Status, TokenUsage, TurnRecord, epoch_now,
 };
+use crate::trigger;
 use crate::workspace;
 
 /// What a pass may draw from. The schedule's window gates automatic turns —
-/// the ones the runner picks for itself off the random draw — and not the
-/// ones the forge asked for, so a pass inside the window draws from anything
-/// and a pass outside it draws from the activity queue alone.
+/// the ones the runner picks for itself off the draw — and not the ones the
+/// forge asked for, so a pass inside the window draws from anything and a
+/// pass outside it draws from the activity queue alone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Draw {
-    /// The activity queue first, then the random draw over the whole pool.
+    /// The activity queue first, then the draw over the whole pool.
     Any,
     /// The activity queue alone: a review request or a comment on the bot's
     /// PR starts a turn whenever it arrives, where an automatic turn waits
@@ -167,7 +167,8 @@ impl Turn<'_> {
             self.started(),
             outcome,
         );
-        if let Some(rest) = rest.filter(|_| rested(self.task)) {
+        // Only the random draw rests a pair: see `ledger`.
+        if let Some(rest) = rest.filter(|_| trigger::random(self.task)) {
             info!(
                 "{} came up empty on {}; resting it for {}h unless someone is active there",
                 self.task,
@@ -238,17 +239,17 @@ impl Turn<'_> {
 /// how it went. The clone survives across turns, and so does the turn's log
 /// under `<workspace>/logs`, for as long as the process runs. `opencode` is
 /// the version the agent is started with, which settles its flags, and
-/// `draw` is whether the random draw is on the table or only what the forge
-/// queued — see `Draw`. `cache` holds the draw back from pairs that have
-/// already answered for the current state, and `weights` weighs the rest;
-/// `ledger` is where what the turn delivered is kept.
+/// `draw` is whether the whole draw is on the table or only what the forge
+/// queued — see `Draw`. `marks` is what each task has already passed on,
+/// which keeps one event from giving it two turns, and `weights` times and
+/// weighs the rest; `ledger` is where what the turn delivered is kept.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     cfg: &Config,
     opencode: &crate::opencode::Version,
     status: &Shared,
     pending: &crate::events::Pending,
-    cache: &cache::Cache,
+    marks: &trigger::Marks,
     ledger: &Deliveries,
     weights: &Ledger,
     draw: Draw,
@@ -262,9 +263,9 @@ pub fn run(
         // it, since it is the one that knows how to show a blocker.
         return Ok(Report::Idle(Idle::NoListedRepos));
     }
-    // The precondition probes plus the skip cache, sharing one set of forge
-    // lookups across everything this draw asks about.
-    let probe = cache::Probe::new(cache, forge).with_pr_budget(cfg.max_open_prs);
+    // What the forge triggers show, sharing one set of forge lookups across
+    // everything this draw asks about.
+    let probe = trigger::Probe::new(marks, forge);
     let now = epoch_now();
     // What was waiting before the pick takes its choice off the queues, so a
     // pause that lands while it is probing can hand the choice back.
@@ -275,15 +276,12 @@ pub fn run(
         pending,
         draw,
         |task, repo| probe.has_work(task, repo),
-        // The rest is asked about first: it costs a map lookup where the
-        // probe can cost a forge request, and a resting pair is most of a
-        // quiet pool.
+        |task, repo| probe.fires(task, repo),
+        |task, repo| weights.overdue(task, forge.kind, repo, now, trigger::period(task)?),
         |task, repo| {
-            let resting = rested(task)
-                && weights.resting(task, forge.kind, repo, now, || {
-                    crate::humans::last_seen(forge, repo)
-                });
-            !resting && probe.actionable(task, repo)
+            !weights.resting(task, forge.kind, repo, now, || {
+                crate::humans::last_seen(forge, repo)
+            })
         },
         |task, repo| {
             let seen = crate::humans::last_seen(forge, repo);
@@ -355,13 +353,14 @@ pub fn run(
         });
     }
 
-    // Whatever this task's answer depends on, read before the agent runs and
-    // can move it: the default-branch commit, the notification stamp before
-    // any of the feed is marked read, the conflicting PRs or review requests
-    // before a force-push or a submitted review. It is the same reading the
-    // draw compares a remembered skip against, memoized if the draw already
-    // took it. Best-effort: without it the task is simply drawn again.
-    let state = probe.state(task, repo);
+    // What the task's forge triggers show, read before the agent runs and
+    // can move it: the unread threads before any is answered, the
+    // conflicting PRs or review requests before a force-push or a submitted
+    // review. It is the same reading the draw fired the task on, memoized if
+    // the draw already took it, and nothing at all for a task the forge
+    // doesn't trigger.
+    let shown = probe.items(task, repo);
+    let threads = probe.threads(task, repo);
     // Notes are a convenience: a turn whose notes directory can't be made
     // still runs, it just has nowhere to leave them.
     if let Err(err) = workspace::prepare_notes(&turn.notes) {
@@ -391,16 +390,18 @@ pub fn run(
     let verdict = Verdict::read(&tail);
     let outcome = outcome_of(exit, canceled, &verdict, elapsed, &tail);
 
-    // A task that came up empty is held back until the state it answered for
-    // moves; any other outcome retires whatever was remembered, since a
-    // completed turn changed something and a turn that failed, timed out, or
-    // was cancelled never got to answer. A turn that died preparing returned
-    // above without touching the memory: it never read `state`, so it has
-    // nothing to say about whether the old mark still stands. A task that
-    // keeps no memory has no `state` and nothing remembered to forget.
-    match (outcome, &state) {
-        (Outcome::Skipped, Some(state)) => cache.remember(task, forge.kind, repo, state),
-        _ => cache.forget(task, forge.kind, repo),
+    // A turn that came up empty has passed on everything it was shown, so
+    // none of it fires the task again until it moves. A completed turn
+    // passes on nothing: what it handled has left the forge's listings by
+    // itself, and whatever it left fires once more. Neither does a turn that
+    // failed, timed out, or was cancelled, which never got to answer.
+    if outcome == Outcome::Skipped {
+        marks.pass(task, forge.kind, repo, &shown);
+    }
+    // Either answer covers the threads the turn was shown, so the runner
+    // marks them read rather than trusting the agent to.
+    if matches!(outcome, Outcome::Completed | Outcome::Skipped) {
+        crate::events::mark_shown_read(forge, repo, &threads);
     }
 
     let opened = match outcome {
@@ -413,16 +414,6 @@ pub fn run(
     }
 
     Ok(Report::Ran { verdict, outcome })
-}
-
-/// Whether a turn of `task` that comes up empty rests the pair it ran on:
-/// see `Ledger::resting`. Only the tasks the skip cache has no basis to
-/// remember a skip against — `bump`, `todo`, `roleplay`, `feature`, a custom
-/// task that declares none. One with a basis is held by the cache for
-/// exactly as long as the state it answered for stands, and has to be drawn
-/// again the moment that moves; resting it as well would only delay that.
-fn rested(task: &str) -> bool {
-    cache::basis(task).is_none()
 }
 
 /// What a completed turn delivered: the PRs and issues the bot opened since
@@ -472,32 +463,38 @@ fn pool(forge: &Forge) -> Result<Vec<String>> {
 /// The (task, repository) pair this turn runs on, or None when nothing in
 /// the pool is worth one.
 ///
-/// A run-now request goes first of all: the user named the pair, so the
-/// skip memory doesn't hold it back and the task needn't be ticked for the
-/// repository — only `ready`, the task's precondition, has to hold, so a
-/// `rebase` with no conflicting PR still isn't spent on. A request for a
-/// repository outside the pool is dropped with a warning, as is one whose
-/// precondition fails. A request that came from a forge comment carries what
-/// the comment asked the turn to look at, which comes back with the pair.
+/// A run-now request goes first of all: the user named the pair, so what
+/// the task has passed on doesn't hold it back and the task needn't be
+/// ticked for the repository — only `ready` has to hold, that there is
+/// something for it to act on, so a `rebase` with no conflicting PR still
+/// isn't spent on. A request for a repository outside the pool is dropped
+/// with a warning, as is one with nothing to act on. A request that came
+/// from a forge comment carries what the comment asked the turn to look at,
+/// which comes back with the pair.
 ///
 /// Fresh forge activity comes next: the watcher saw a comment or a
-/// review request land, so that repository gets a respond or review turn
-/// ahead of the random draw. Entries that no longer check out (repository
-/// disabled or gone, the forge since switched, the activity already handled,
-/// the tasks since turned off for the repository) are dropped rather than
-/// requeued — the ordinary draw probes both tasks anyway. Under
-/// `Draw::QueuedOnly` the queue is all there is: a pass outside the
-/// schedule's window takes the turns the forge asked for and none the
-/// runner would pick on its own. `check` is whether a (task, repository)
-/// pair has work, which the caller answers from the prechecks and the skip
-/// cache; `weigh` is how much the random draw should favour one, which it
-/// answers from the ledger.
+/// review request land, so that repository gets a turn of whichever task
+/// answers it (`trigger::queued`, the review tasks asked first) ahead of the
+/// draw. Entries that no longer check out (repository disabled or gone, the
+/// forge since switched, the activity already handled, the tasks since
+/// turned off for the repository) are dropped rather than requeued — the
+/// ordinary draw probes the same tasks anyway. Under `Draw::QueuedOnly` the
+/// queue is all there is: a pass outside the schedule's window takes the
+/// turns the forge asked for and none the runner would pick on its own.
+///
+/// The rest is `precheck::draw`'s: `fires` is whether something on the
+/// forge gives a pair a turn, `overdue` how far past its period a timed
+/// pair is, `check` whether a random pair is off its rest, and `weigh` how
+/// much the random draw should favour one.
+#[allow(clippy::too_many_arguments)]
 fn pick<'a>(
     forge: &'a Forge,
     pool: &'a [String],
     pending: &crate::events::Pending,
     draw: Draw,
     ready: impl Fn(&str, &str) -> bool,
+    fires: impl Fn(&str, &str) -> bool,
+    overdue: impl Fn(&str, &str) -> Option<u64>,
     check: impl Fn(&str, &str) -> bool,
     weigh: impl Fn(&str, &str) -> f64,
 ) -> Option<(&'a str, &'a str, Option<crate::events::Focus>)> {
@@ -535,17 +532,23 @@ fn pick<'a>(
         let Some(repo) = pool.iter().find(|name| **name == repo) else {
             continue;
         };
-        for task in crate::events::QUEUED_TASKS {
-            if forge.runs(task, repo) && check(task, repo) {
-                info!("fresh activity on {repo}; drawing {task} on it first");
-                return Some((task, repo, None));
-            }
+        let mut tasks: Vec<&'a str> = forge
+            .repos
+            .get(repo)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|task| trigger::queued(task))
+            .collect();
+        tasks.sort_by_key(|task| !trigger::reviews(task));
+        if let Some(task) = tasks.into_iter().find(|task| fires(task, repo)) {
+            info!("fresh activity on {repo}; drawing {task} on it first");
+            return Some((task, repo, None));
         }
     }
     match draw {
-        Draw::Any => {
-            precheck::draw(forge, pool, check, weigh).map(|(task, repo)| (task, repo, None))
-        }
+        Draw::Any => precheck::draw(forge, pool, fires, overdue, check, weigh)
+            .map(|(task, repo)| (task, repo, None)),
         Draw::QueuedOnly => None,
     }
 }
@@ -554,7 +557,7 @@ fn pick<'a>(
 /// and `active` are the queues as they stood before the pick: a pair that was
 /// asked for by name goes back to the front of the requests, and one on a
 /// repository with fresh activity goes back on the activity queue. A pair off
-/// the random draw came off no queue, and is simply drawn again.
+/// the draw came off no queue, and is simply drawn again.
 fn put_back(
     pending: &crate::events::Pending,
     asked: &[crate::events::Request],
@@ -569,9 +572,7 @@ fn put_back(
         .find(|r| r.kind == kind && r.task == task && r.repo == repo && r.focus == focus);
     if let Some(request) = request {
         pending.return_request(request.clone());
-    } else if crate::events::QUEUED_TASKS.contains(&task)
-        && active.iter().any(|(k, r)| *k == kind && r == repo)
-    {
+    } else if trigger::queued(task) && active.iter().any(|(k, r)| *k == kind && r == repo) {
         pending.push(kind, repo.to_owned());
     }
 }
@@ -964,10 +965,29 @@ mod tests {
     use crate::config::{Forge, ForgeKind};
     use crate::events::Pending;
 
-    /// Every pair weighted alike: the queue tests are about what the queue
-    /// does ahead of the draw, not how the draw orders what is left.
-    fn alike(_: &str, _: &str) -> f64 {
-        1.0
+    /// A pick with nothing due on the clock and every pair weighted alike,
+    /// where `check` answers for the forge triggers and the random pass
+    /// both: the queue tests are about what the queues do ahead of the draw,
+    /// not how the draw orders what is left.
+    fn pick_alike<'a>(
+        forge: &'a Forge,
+        pool: &'a [String],
+        pending: &Pending,
+        draw: Draw,
+        ready: impl Fn(&str, &str) -> bool,
+        check: impl Fn(&str, &str) -> bool,
+    ) -> Option<(&'a str, &'a str, Option<crate::events::Focus>)> {
+        pick(
+            forge,
+            pool,
+            pending,
+            draw,
+            ready,
+            &check,
+            |_, _| None,
+            &check,
+            |_, _| 1.0,
+        )
     }
 
     /// Fresh activity is drawn whether or not the window is open, and
@@ -979,15 +999,7 @@ mod tests {
                 Forge::sweep(&["me/one", "me/two"], &["review", "respond", "rebase"]);
             let pending = Pending::new();
             pending.push(ForgeKind::Github, "me/two".into());
-            let picked = pick(
-                &forge,
-                &pool,
-                &pending,
-                draw,
-                |_, _| true,
-                |_, _| true,
-                alike,
-            );
+            let picked = pick_alike(&forge, &pool, &pending, draw, |_, _| true, |_, _| true);
             assert_eq!(picked, Some(("review", "me/two", None)), "{draw:?}");
             assert!(pending.is_empty());
         }
@@ -1000,7 +1012,7 @@ mod tests {
         let (forge, pool) = Forge::sweep(&["me/repo"], &["review", "respond", "rebase"]);
         let pending = Pending::new();
         let probed = std::cell::Cell::new(0);
-        let picked = pick(
+        let picked = pick_alike(
             &forge,
             &pool,
             &pending,
@@ -1010,7 +1022,6 @@ mod tests {
                 probed.set(probed.get() + 1);
                 true
             },
-            alike,
         );
         assert_eq!(picked, None);
         assert_eq!(probed.get(), 0);
@@ -1022,18 +1033,17 @@ mod tests {
     #[test]
     fn a_handled_queue_entry_falls_through_to_the_draw_only_inside_the_window() {
         let (forge, pool) = Forge::sweep(&["me/repo"], &["review", "respond", "rebase"]);
-        let queued_only = |task: &str, _: &str| crate::events::QUEUED_TASKS.contains(&task);
+        let queued_only = |task: &str, _: &str| crate::trigger::queued(task);
 
         let pending = Pending::new();
         pending.push(ForgeKind::Github, "me/repo".into());
-        let picked = pick(
+        let picked = pick_alike(
             &forge,
             &pool,
             &pending,
             Draw::QueuedOnly,
             |_, _| true,
             |_, _| false,
-            alike,
         );
         assert_eq!(picked, None);
         assert!(pending.is_empty());
@@ -1041,7 +1051,7 @@ mod tests {
         let pending = Pending::new();
         pending.push(ForgeKind::Github, "me/repo".into());
         let seen = std::cell::RefCell::new(Vec::new());
-        let picked = pick(
+        let picked = pick_alike(
             &forge,
             &pool,
             &pending,
@@ -1051,10 +1061,29 @@ mod tests {
                 seen.borrow_mut().push(task.to_owned());
                 !queued_only(task, repo)
             },
-            alike,
         );
         assert_eq!(picked, Some(("rebase", "me/repo", None)));
         assert!(seen.borrow().iter().any(|task| task == "rebase"));
+    }
+
+    /// Fresh activity is only ever offered to the tasks the feed can announce
+    /// work for: a conflict or an untriaged issue is the ordinary draw's to
+    /// find, inside the window.
+    #[test]
+    fn a_queued_repository_is_offered_only_to_the_tasks_the_feed_announces() {
+        let (forge, pool) = Forge::sweep(&["me/repo"], &["rebase", "triage", "bump", "docs"]);
+        let pending = Pending::new();
+        pending.push(ForgeKind::Github, "me/repo".into());
+        let picked = pick_alike(
+            &forge,
+            &pool,
+            &pending,
+            Draw::QueuedOnly,
+            |_, _| true,
+            |_, _| true,
+        );
+        assert_eq!(picked, None);
+        assert!(pending.is_empty());
     }
 
     /// Entries that no longer check out are dropped rather than drawn: the
@@ -1065,14 +1094,13 @@ mod tests {
         let pending = Pending::new();
         pending.push(ForgeKind::Gitea, "me/repo".into());
         pending.push(ForgeKind::Github, "me/gone".into());
-        let picked = pick(
+        let picked = pick_alike(
             &forge,
             &pool,
             &pending,
             Draw::QueuedOnly,
             |_, _| true,
             |_, _| true,
-            alike,
         );
         assert_eq!(picked, None);
         assert!(pending.is_empty());
@@ -1088,24 +1116,16 @@ mod tests {
     }
 
     /// A run-now request is taken ahead of queued activity and the draw, off
-    /// hours too, with the skip memory ignored and the task not even ticked
-    /// for the repository.
+    /// hours too, whatever the task has passed on and with the task not even
+    /// ticked for the repository.
     #[test]
-    fn a_requested_pair_goes_first_whatever_the_memory_says() {
+    fn a_requested_pair_goes_first_whatever_it_passed_on() {
         for draw in [Draw::Any, Draw::QueuedOnly] {
             let (forge, pool) = Forge::sweep(&["me/one", "me/two"], &["review", "respond"]);
             let pending = Pending::new();
             pending.push(ForgeKind::Github, "me/one".into());
             pending.request(request("me/two", "docs"));
-            let picked = pick(
-                &forge,
-                &pool,
-                &pending,
-                draw,
-                |_, _| true,
-                |_, _| false,
-                alike,
-            );
+            let picked = pick_alike(&forge, &pool, &pending, draw, |_, _| true, |_, _| false);
             assert_eq!(picked, Some(("docs", "me/two", None)), "{draw:?}");
             // The activity is still queued for the turn after.
             assert!(!pending.is_empty());
@@ -1128,14 +1148,13 @@ mod tests {
             focus: Some(focus.clone()),
             ..request("me/repo", "docs")
         });
-        let picked = pick(
+        let picked = pick_alike(
             &forge,
             &pool,
             &pending,
             Draw::Any,
             |_, _| true,
             |_, _| false,
-            alike,
         );
         assert_eq!(picked, Some(("docs", "me/repo", Some(focus))));
     }
@@ -1155,15 +1174,9 @@ mod tests {
         });
         pending.push(ForgeKind::Github, "me/repo".into());
         let ready = |task: &str, _: &str| task != "rebase";
-        let picked = pick(
-            &forge,
-            &pool,
-            &pending,
-            Draw::QueuedOnly,
-            ready,
-            |_, _| true,
-            alike,
-        );
+        let picked = pick_alike(&forge, &pool, &pending, Draw::QueuedOnly, ready, |_, _| {
+            true
+        });
         assert_eq!(picked, Some(("review", "me/repo", None)));
         assert!(pending.is_empty());
     }
@@ -1181,16 +1194,8 @@ mod tests {
         pending.push(ForgeKind::Github, "me/one".into());
         let take = || {
             let (asked, active) = (pending.requests(), pending.activity());
-            let (task, repo, focus) = pick(
-                &forge,
-                &pool,
-                &pending,
-                Draw::Any,
-                |_, _| true,
-                |_, _| true,
-                alike,
-            )
-            .unwrap();
+            let (task, repo, focus) =
+                pick_alike(&forge, &pool, &pending, Draw::Any, |_, _| true, |_, _| true).unwrap();
             put_back(&pending, &asked, &active, forge.kind, task, repo, focus);
             (task, repo)
         };
@@ -1228,8 +1233,8 @@ mod tests {
     /// How a turn ended outranks what its log says, and the log only gets the
     /// last word once the agent exited cleanly and quietly. Every one of
     /// these arms decides something: `Completed` is the only outcome that
-    /// counts toward the rate limit, `Skipped` the only one a skip is
-    /// remembered against, and `Canceled` the only one the next turn starts
+    /// counts toward the rate limit, `Skipped` the only one that passes on
+    /// what it was shown, and `Canceled` the only one the next turn starts
     /// right after.
     #[test]
     fn how_a_turn_ended_outranks_what_its_log_says() {
@@ -1454,19 +1459,6 @@ mod tests {
         let status = status.lock();
         let listed: Vec<_> = status.turns.iter().map(|turn| &turn.deliveries).collect();
         assert_eq!(listed, [&vec![pr(278)], &vec![pr(277)]]);
-    }
-
-    /// The tasks the skip cache has no way to hold back are the ones a skip
-    /// rests; one the cache remembers has to be drawn the moment its state
-    /// moves, however often it has skipped.
-    #[test]
-    fn only_a_task_the_cache_cannot_remember_is_rested() {
-        for task in ["bump", "todo", "roleplay", "feature", "no-such-task"] {
-            assert!(super::rested(task), "{task}");
-        }
-        for task in ["respond", "rebase", "review", "triage", "simplify", "audit"] {
-            assert!(!super::rested(task), "{task}");
-        }
     }
 
     /// Archived repositories are never shown or worked on, so every listing

@@ -23,7 +23,7 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::config::{Forge, ForgeKind};
-use crate::events::{Focus, Pending, Request, fresh, repo_of, stamp};
+use crate::events::{Focus, Pending, Request, fresh, mark_read, repo_of, stamp, thread_id};
 use crate::precheck::{forge_call, forge_json, project};
 
 /// The reaction a taken command is acknowledged with; every forge spells it
@@ -340,21 +340,6 @@ fn react(forge: &Forge, repo: &str, reactions: &Option<String>) {
     }
 }
 
-/// Mark the command's notification thread (GitLab: todo) read, so it isn't
-/// also taken for feedback waiting.
-fn mark_read(forge: &Forge, repo: &str, thread: &str) {
-    let threads = format!("notifications/threads/{thread}");
-    if let Err(err) = match forge.kind {
-        ForgeKind::Gitlab => {
-            let todo = format!("todos/{thread}/mark_as_done");
-            forge_call(forge, Method::POST, "", "", &todo, &[])
-        }
-        _ => forge_call(forge, Method::PATCH, &threads, &threads, "", &[]),
-    } {
-        warn!("failed to mark the command's notification read on {repo}: {err:#}");
-    }
-}
-
 /// The API path of the note a GitLab todo points at.
 fn gitlab_note_path(repo: &str, entry: &Value) -> Option<String> {
     let noteable = match entry["target_type"].as_str()? {
@@ -368,15 +353,6 @@ fn gitlab_note_path(repo: &str, entry: &Value) -> Option<String> {
         "projects/{}/{noteable}/{iid}/notes/{note}",
         project(repo)
     ))
-}
-
-/// A feed entry's thread id: a number on Gitea and GitLab, a string on
-/// GitHub.
-fn thread_id(entry: &Value) -> Option<String> {
-    let id = &entry["id"];
-    id.as_u64()
-        .map(|id| id.to_string())
-        .or_else(|| id.as_str().map(str::to_owned))
 }
 
 #[cfg(test)]

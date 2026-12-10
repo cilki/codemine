@@ -168,7 +168,7 @@ fn git_in(workspace: &Path, cwd: &Path) -> Command {
 
 /// Atomically replace `path` with `contents`, owner-only: every file the
 /// runner writes that holds a secret or that git reads as code goes through
-/// here — the settings, the skip cache, the opencode config, the credential
+/// here — the settings, the draw ledger, the opencode config, the credential
 /// store, and a clone's rebuilt `.git/config`. The temp file is created next
 /// to the target so the rename can't cross filesystems, and it carries
 /// `tempfile`'s owner-only mode whatever the file it replaces had — which is
@@ -188,8 +188,8 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// A JSON store the runner can rebuild from scratch (the skip cache, the draw
-/// ledger, the deliveries), held behind a lock and written back whole. Losing
+/// A JSON store the runner can rebuild from scratch (the draw ledger, the
+/// deliveries), held behind a lock and written back whole. Losing
 /// one costs only what it remembered, so a file that is missing, unreadable
 /// or malformed is logged and read as the default rather than failing
 /// startup, and a failed write is logged rather than propagated.
@@ -240,7 +240,7 @@ pub fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 /// to the same.
 ///
 /// The files the runner writes itself are already owner-only (`config.json`,
-/// `git-credentials`, `skips.json`), but most of what the workspace holds is
+/// `git-credentials`, `ledger.json`), but most of what the workspace holds is
 /// written by something else: `git clone` lays down the repository trees,
 /// opencode writes the turn logs through an inherited descriptor, and in the
 /// container image CLIProxyAPI keeps its subscription login under the same
@@ -1310,7 +1310,7 @@ mod tests {
     }
 
     /// The forge directories go, whatever is in them; everything else at the
-    /// workspace root — the settings, the skip cache, the proxy login — stays.
+    /// workspace root — the settings, the draw ledger, the proxy login — stays.
     #[test]
     fn clones_are_cleared_and_nothing_else() {
         let root = tempfile::tempdir().unwrap();
@@ -1331,7 +1331,7 @@ mod tests {
         for dir in ["logs", "cliproxyapi/auth"] {
             std::fs::create_dir_all(ws.join(dir)).unwrap();
         }
-        for file in ["config.json", "skips.json"] {
+        for file in ["config.json", "ledger.json"] {
             std::fs::write(ws.join(file), "{}").unwrap();
         }
         // The notes are what earlier turns learned, and are kept precisely so
@@ -1347,7 +1347,7 @@ mod tests {
         }
         assert!(!ws.join(SCRATCH).exists(), "the scratch clones survived");
         assert!(notes.exists(), "the notes were removed");
-        for kept in ["logs", "cliproxyapi/auth", "config.json", "skips.json"] {
+        for kept in ["logs", "cliproxyapi/auth", "config.json", "ledger.json"] {
             assert!(ws.join(kept).exists(), "{kept} was removed");
         }
 

@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::cache::Basis;
 use crate::config::ForgeKind;
+use crate::trigger::Trigger;
 
 /// The prompt every turn runs, rendered by `sweep_prompt`. It is written as
 /// an opencode command (front matter, `$1`–`$4`) but no longer installed as
@@ -67,7 +67,7 @@ fn read_json(path: &Path) -> Result<serde_json::Value> {
 /// itself has, and the reason `install_mcp` gives for not touching the file at all
 /// when codegraph is missing.
 ///
-/// The write goes through the same writer the settings and the skip cache
+/// The write goes through the same writer the settings and the draw ledger
 /// use: a temp file beside the target, created owner-only and renamed into
 /// place. Writing in place left the client key in a file the umask had made
 /// world-readable, and a half-written config behind if the write failed
@@ -87,14 +87,14 @@ fn edit_json(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) -> Result<(
 /// task in the pool that `enabled` says is ticked for the repository, less
 /// `task` itself and the tasks the forge's activity queues (`review` and
 /// `respond`), which get turns of their own the moment that activity lands.
-/// The rest wait for the random draw, so a `respond` turn that recognizes one
-/// of their jobs in a comment or an assigned issue does it rather than
+/// The rest wait for their own triggers, so a `respond` turn that recognizes
+/// one of their jobs in a comment or an assigned issue does it rather than
 /// leaving it for a draw that may be days away.
 pub fn other_tasks(task: &str, enabled: impl Fn(&str) -> bool) -> Vec<&'static str> {
     tasks()
         .iter()
         .map(|t| t.slug.as_str())
-        .filter(|slug| *slug != task && !crate::events::QUEUED_TASKS.contains(slug))
+        .filter(|slug| *slug != task && !crate::trigger::queued(slug))
         .filter(|slug| enabled(slug))
         .collect()
 }
@@ -136,7 +136,7 @@ pub struct Assignment<'a> {
 }
 
 /// The sweep prompt for one turn: `SWEEP`, with the user's own tasks merged
-/// into its task sections and its cache lines dropped, without its front matter, with
+/// into its task sections and its trigger lines dropped, without its front matter, with
 /// `$1`–`$8` replaced by the turn's [`Assignment`], and the paragraph between
 /// the `codegraph` markers kept only when the tool it recommends is there to
 /// use — `install_mcp` wires `codegraph_explore` in on the same condition,
@@ -407,35 +407,25 @@ fn configures_codegraph(path: &Path) -> bool {
 pub struct Task {
     pub slug: String,
     pub description: String,
-    /// What a skip on this task is remembered against, as the section's
-    /// `<!-- cache: … -->` line declares it; `None` when it declares nothing.
+    /// What gives the task a turn, as the section's `<!-- trigger: … -->`
+    /// lines declare it, in the order they come; empty when it declares
+    /// none.
     #[serde(skip)]
-    pub basis: Option<Basis>,
-    /// Whether the section's `<!-- delivers: issue -->` line says the task
-    /// files issues rather than opening PRs; `None` when it declares nothing,
-    /// which reads as a task that opens PRs.
-    #[serde(skip)]
-    delivers: Option<Delivers>,
-    /// The section's markdown as the prompt carries it: no heading, no cache
-    /// line, no surrounding blank lines.
+    triggers: Vec<Trigger>,
+    /// The section's markdown as the prompt carries it: no heading, no
+    /// trigger lines, no surrounding blank lines.
     #[serde(skip)]
     body: String,
 }
 
-/// What a task leaves on the forge when it finds work, as its
-/// `<!-- delivers: … -->` line names it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Delivers {
-    Prs,
-    Issues,
-}
-
 impl Task {
-    /// Whether a turn on this task can open a PR of the bot's, which is what
-    /// the open-PR budget holds back. Every task does unless its section says
-    /// it only files issues.
-    pub fn opens_prs(&self) -> bool {
-        self.delivers != Some(Delivers::Issues)
+    /// What gives the task a turn. A section that declares no trigger is
+    /// drawn at random.
+    pub fn triggers(&self) -> &[Trigger] {
+        match self.triggers.is_empty() {
+            true => &[Trigger::Random],
+            false => &self.triggers,
+        }
     }
 }
 
@@ -542,30 +532,23 @@ fn section_slug(line: &str) -> Option<&str> {
         .and_then(|s| s.strip_suffix('"'))
 }
 
-/// One task section's lines as a task: its `<!-- cache: … -->` and
-/// `<!-- delivers: … -->` lines read off and dropped, the rest kept as the
-/// body.
+/// One task section's lines as a task: its `<!-- trigger: … -->` lines read
+/// off and dropped, the rest kept as the body.
 fn section(slug: &str, lines: &[&str]) -> Result<Task> {
-    let mut basis = None;
-    let mut delivers = None;
+    let mut triggers = Vec::new();
     let mut body = Vec::new();
     for line in lines {
-        if let Some(name) = directive(line, "cache") {
-            basis = Some(Basis::from_name(name).with_context(|| {
+        if let Some(name) = directive(line, "trigger") {
+            let trigger = Trigger::from_name(name).with_context(|| {
                 format!(
-                    "task \"{slug}\" declares an unknown cache basis \"{name}\" \
-                     (expected one of head, feed, prs, reviews, issues)"
+                    "task \"{slug}\" declares an unknown trigger \"{name}\" \
+                     (expected one of {})",
+                    Trigger::NAMES
                 )
-            })?);
-        } else if let Some(name) = directive(line, "delivers") {
-            delivers = Some(match name {
-                "pr" => Delivers::Prs,
-                "issue" => Delivers::Issues,
-                _ => anyhow::bail!(
-                    "task \"{slug}\" declares an unknown delivery \"{name}\" \
-                     (expected pr or issue)"
-                ),
-            });
+            })?;
+            if !triggers.contains(&trigger) {
+                triggers.push(trigger);
+            }
         } else {
             body.push(line.trim_end_matches(['\n', '\r']));
         }
@@ -574,8 +557,7 @@ fn section(slug: &str, lines: &[&str]) -> Result<Task> {
     Ok(Task {
         slug: slug.to_owned(),
         description: describe(&body),
-        basis,
-        delivers,
+        triggers,
         body,
     })
 }
@@ -593,8 +575,8 @@ fn directive<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 /// The built-in command with the user's task file merged in, and rendered
 /// back out for the prompt. A custom section for a slug the command defines
-/// appends to its instructions, and replaces its cache basis or delivery when
-/// it declares one of its own; a section for any other slug is a new task, after the
+/// appends to its instructions, and replaces its triggers when it declares
+/// any of its own; a section for any other slug is a new task, after the
 /// built-in ones. Anything in the file outside a task section is ignored.
 fn merge(mut sweep: Sweep, custom: &str) -> Result<Sweep> {
     for task in parse_sweep(custom)?.tasks {
@@ -606,11 +588,8 @@ fn merge(mut sweep: Sweep, custom: &str) -> Result<Sweep> {
                 existing.body.push_str(&task.body);
                 existing.description = describe(&existing.body);
             }
-            if task.basis.is_some() {
-                existing.basis = task.basis;
-            }
-            if task.delivers.is_some() {
-                existing.delivers = task.delivers;
+            if !task.triggers.is_empty() {
+                existing.triggers = task.triggers;
             }
         } else {
             validate_slug(&task.slug)?;
@@ -628,7 +607,7 @@ fn merge(mut sweep: Sweep, custom: &str) -> Result<Sweep> {
 
 /// A new task's slug has to work everywhere a built-in one does: as a word
 /// in the prompt, a label in the UI, a key in config.json, and a part of the
-/// skip cache's colon-separated keys.
+/// draw ledger's colon-separated keys.
 fn validate_slug(slug: &str) -> Result<()> {
     if slug.is_empty()
         || !slug
@@ -716,17 +695,15 @@ mod tests {
     }
 
     /// Taking the command apart and putting it back together changes nothing
-    /// but the cache and delivery lines, which are for the runner and not the
-    /// agent.
+    /// but the trigger lines, which are for the runner and not the agent.
     #[test]
-    fn the_builtin_command_renders_as_written_less_its_directive_lines() {
+    fn the_builtin_command_renders_as_written_less_its_trigger_lines() {
         let source = str::from_utf8(SWEEP).unwrap();
         let expected: String = source
             .split_inclusive('\n')
-            .filter(|line| directive(line, "cache").is_none())
-            .filter(|line| directive(line, "delivers").is_none())
+            .filter(|line| directive(line, "trigger").is_none())
             .collect();
-        assert_ne!(expected, source, "sweep.md declares no cache basis");
+        assert_ne!(expected, source, "sweep.md declares no trigger");
         assert_eq!(sweep().rendered, expected);
         assert!(sweep().trailer.starts_with("# General information"));
     }
@@ -752,56 +729,57 @@ mod tests {
         );
         assert!(!pool.rendered.contains("prose nobody reads"));
         assert_eq!(pool.tasks.len(), tasks().len());
-        // Without a cache line of its own, the built-in basis stands.
-        let docs = merged("## \"docs\"\n- Also the wiki\n").unwrap();
-        let docs = docs.tasks.iter().find(|t| t.slug == "docs").unwrap();
-        assert_eq!(docs.basis, Some(Basis::Head));
+        // Without a trigger line of its own, the built-in triggers stand.
+        let bump = merged("## \"bump\"\n- Also the lockfile\n").unwrap();
+        let bump = bump.tasks.iter().find(|t| t.slug == "bump").unwrap();
+        assert_eq!(bump.triggers(), [Trigger::Weekly]);
     }
 
+    /// The trigger lines of a custom section replace the built-in task's
+    /// rather than adding to them, or there would be no way to drop one.
     #[test]
-    fn a_custom_section_can_change_a_builtin_tasks_basis() {
-        let pool = merged("## \"todo\"\n<!-- cache: head -->\n").unwrap();
-        let todo = pool.tasks.iter().find(|t| t.slug == "todo").unwrap();
-        assert_eq!(todo.basis, Some(Basis::Head));
-        assert_eq!(todo.description, task("todo").unwrap().description);
+    fn a_custom_section_can_change_a_builtin_tasks_triggers() {
+        let pool = merged("## \"respond\"\n<!-- trigger: issue_comment -->\n").unwrap();
+        let respond = pool.tasks.iter().find(|t| t.slug == "respond").unwrap();
+        assert_eq!(respond.triggers(), [Trigger::IssueComment]);
+        assert_eq!(respond.description, task("respond").unwrap().description);
+        assert!(!pool.rendered.contains("trigger"), "{}", pool.rendered);
     }
 
-    /// Only `feature` among the built-in tasks files issues instead of PRs.
-    /// A custom section can say the same of its own task, or take it back for
-    /// a built-in one, and a task that declares nothing opens PRs.
+    /// A section may carry several trigger lines, each naming one; a
+    /// repeated one counts once, and a section with none is drawn at random.
     #[test]
-    fn a_task_opens_prs_unless_it_says_it_files_issues() {
-        for task in tasks() {
-            assert_eq!(task.opens_prs(), task.slug != "feature", "{}", task.slug);
-        }
+    fn a_task_takes_every_trigger_its_section_names() {
         let pool = merged(
-            "## \"feature\"\n<!-- delivers: pr -->\n\n## \"labels\"\n<!-- delivers: issue -->\n\
-             - Label new issues\n\n## \"changelog\"\n- Keep CHANGELOG.md\n",
+            "## \"changelog\"\n<!-- trigger: monthly -->\n<!-- trigger: pr_comment -->\n\
+             <!-- trigger: monthly -->\n- Keep CHANGELOG.md\n\n## \"labels\"\n- Label new issues\n",
         )
         .unwrap();
         let by_slug = |slug| pool.tasks.iter().find(|t| t.slug == slug).unwrap();
-        assert!(by_slug("feature").opens_prs());
-        assert!(!by_slug("labels").opens_prs());
-        assert!(by_slug("changelog").opens_prs());
-        assert!(!pool.rendered.contains("delivers"), "{}", pool.rendered);
+        assert_eq!(
+            by_slug("changelog").triggers(),
+            [Trigger::Monthly, Trigger::PrComment]
+        );
+        assert_eq!(by_slug("labels").triggers(), [Trigger::Random]);
+        assert_eq!(by_slug("changelog").description, "- Keep CHANGELOG.md");
     }
 
     #[test]
     fn a_custom_section_for_a_new_slug_is_a_new_task() {
         let pool = merged(
-            "## \"changelog\"\n<!-- cache: head -->\n\n- Keep CHANGELOG.md in step \
+            "## \"changelog\"\n<!-- trigger: daily -->\n\n- Keep CHANGELOG.md in step \
              with the\n  merged PRs on $2\n\n## \"labels\"\n\n- Label new issues\n",
         )
         .unwrap();
         let slugs: Vec<&str> = pool.tasks.iter().map(|t| t.slug.as_str()).collect();
         assert_eq!(&slugs[slugs.len() - 2..], ["changelog", "labels"]);
         let changelog = &pool.tasks[slugs.len() - 2];
-        assert_eq!(changelog.basis, Some(Basis::Head));
+        assert_eq!(changelog.triggers(), [Trigger::Daily]);
         assert_eq!(
             changelog.description,
             "- Keep CHANGELOG.md in step with the merged PRs on $2"
         );
-        assert_eq!(pool.tasks[slugs.len() - 1].basis, None);
+        assert_eq!(pool.tasks[slugs.len() - 1].triggers(), [Trigger::Random]);
         // New sections land after the built-in ones and before the trailer.
         assert!(
             pool.rendered.contains(
@@ -815,14 +793,10 @@ mod tests {
 
     #[test]
     fn a_malformed_task_file_is_refused() {
-        let Err(err) = merged("## \"x\"\n<!-- cache: tree -->\n- y\n") else {
-            panic!("an unknown basis was accepted");
+        let Err(err) = merged("## \"x\"\n<!-- trigger: hourly -->\n- y\n") else {
+            panic!("an unknown trigger was accepted");
         };
-        assert!(format!("{err:#}").contains("unknown cache basis \"tree\""), "{err:#}");
-        let Err(err) = merged("## \"x\"\n<!-- delivers: comment -->\n- y\n") else {
-            panic!("an unknown delivery was accepted");
-        };
-        assert!(format!("{err:#}").contains("unknown delivery \"comment\""), "{err:#}");
+        assert!(format!("{err:#}").contains("unknown trigger \"hourly\""), "{err:#}");
         for slug in ["a:b", "two words", ""] {
             assert!(merged(&format!("## \"{slug}\"\n- y\n")).is_err(), "{slug}");
         }

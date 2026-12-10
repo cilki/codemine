@@ -10,7 +10,7 @@
 //! repositories leaves a PR on each, and every one of them is followed under
 //! the repository it lives on.
 //!
-//! Kept in `deliveries.json` at the workspace root, next to the skip cache,
+//! Kept in `deliveries.json` at the workspace root, next to the draw ledger,
 //! since the turn list is gone with every restart and this is worth keeping
 //! across them. Losing it costs the history and nothing else, so a malformed
 //! file is logged and dropped rather than failing startup.
@@ -132,7 +132,7 @@ pub struct Deliveries {
 }
 
 impl Deliveries {
-    /// Load the ledger from `path`; like the skip cache, a lost one is
+    /// Load the ledger from `path`; like the draw ledger, a lost one is
     /// logged and started afresh rather than failing startup.
     pub fn load(path: PathBuf) -> Deliveries {
         Deliveries {

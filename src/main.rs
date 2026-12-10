@@ -4,7 +4,6 @@
 //! back-to-back with the previous one. Everything except the CLI flags is
 //! configured through the always-on web UI and persisted in the workspace.
 
-mod cache;
 mod child;
 mod commands;
 mod config;
@@ -30,6 +29,7 @@ mod settings;
 mod signing;
 mod status;
 mod sync;
+mod trigger;
 mod turn;
 mod usage;
 mod webui;
@@ -85,17 +85,17 @@ fn main() -> Result<()> {
     // re-runs this whenever the proxy settings change, and `runnable` before
     // every turn, since a turn can leave the file pointing elsewhere.
     prompts::install_provider(&prompts::opencode_config_dir(), &store.snapshot().0.proxy)?;
-    // A task that came up empty remembers the state it answered for — the
-    // tree's commit, or the notification feed for `respond` — so it isn't
-    // drawn again until that moves.
-    let cache = cache::Cache::load(cli.workspace.join("skips.json"));
+    // What each task has already passed on — a thread, a review request, a
+    // conflict it found nothing to do about — so the same event doesn't give
+    // it a second turn. Held in memory: a restart reads the forge afresh.
+    let marks = trigger::Marks::default();
     // The PRs and issues turns opened and what became of them: what the page
     // colors each turn's links by.
     let ledger = Arc::new(deliveries::Deliveries::load(
         cli.workspace.join("deliveries.json"),
     ));
-    // What every pair has yielded and when it last ran, which weighs the
-    // draw among the pairs the cache lets through.
+    // What every pair has yielded and when it last ran, which times the
+    // daily, weekly and monthly tasks and weighs the random draw.
     let weights = ledger::Ledger::load(cli.workspace.join("ledger.json"));
     let status = Shared::new();
     // The stored limit, from here on kept current by the web UI's settings
@@ -304,7 +304,7 @@ fn main() -> Result<()> {
         // ones not asked about within the hour; nothing at all most passes.
         ledger.settle(&cfg.forge, status::epoch_now());
         match turn::run(
-            &cfg, &opencode, &status, &pending, &cache, &ledger, &weights, draw,
+            &cfg, &opencode, &status, &pending, &marks, &ledger, &weights, draw,
         ) {
             // An off-hours pass whose queued activity turned out to be
             // handled already (or on a repository since disabled) says
@@ -347,7 +347,7 @@ fn main() -> Result<()> {
             // nothing to do looks like — and mustn't flag the settings.
             Ok(Report::Idle(Idle::NothingToDo)) => {
                 // Said once, not once per pass: this answer stands until
-                // somebody pushes a commit or comments on a PR.
+                // something happens on the forge or a task comes due.
                 if blocked.news(&[NOTHING_TO_DO.to_owned()]) {
                     info!("{NOTHING_TO_DO}");
                 }
@@ -858,9 +858,9 @@ const TURN_GAP: u64 = 60;
 
 /// The longest gap between draws on a runner that keeps finding nothing. A
 /// draw is not free — it asks the forge for its repository listing, its
-/// notification feed, the bot's open PRs on each repository, and each
-/// repository's head commit — so a pool that has been caught up for a quarter
-/// of an hour is asked every ten minutes rather than every minute.
+/// notification feed, and the open PRs and issues on each repository — so a
+/// pool that has been caught up for a quarter of an hour is asked every ten
+/// minutes rather than every minute.
 const MAX_IDLE_GAP: u64 = 10 * TURN_GAP;
 
 /// How long to wait before drawing again after `streak` draws in a row that
@@ -870,9 +870,9 @@ const MAX_IDLE_GAP: u64 = 10 * TURN_GAP;
 /// not what notices work arriving: the activity watcher polls the forge's
 /// feed on its own thread and pushes onto `pending`, which cuts this wait
 /// short, and a settings edit cuts it short too. What is left to wait for is
-/// a commit landing on a default branch, which ungates the tasks that read
-/// the tree — work that was not urgent a minute ago and is not urgent ten
-/// minutes later either.
+/// a conflict or a new issue the feed doesn't announce, a timed task coming
+/// due, or a rest running out — work that was not urgent a minute ago and
+/// is not urgent ten minutes later either.
 fn idle_gap(streak: u32) -> u64 {
     // Clamped before the shift: `TURN_GAP << 64` is undefined, and anything
     // past the fourth doubling is already over the cap.

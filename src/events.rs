@@ -8,10 +8,18 @@
 //! Polling rather than webhooks on purpose: webhooks would need the runner
 //! to be reachable from the forge and a hook registered on every
 //! repository, while the feed is readable with the token the runner
-//! already holds. The feed is the same signal the respond precheck reads,
-//! and a queued repository is still put through each task's own precheck
+//! already holds. The feed is the same signal the comment triggers read,
+//! and a queued repository is still put through each task's own triggers
 //! before it is drawn, so an event can never queue work a turn wouldn't
 //! have found.
+//!
+//! A queued repository is offered to the tasks on for it that the feed can
+//! announce work for (`trigger::queued`): a review request is the
+//! `pr_review` tasks', a comment or an assignment the comment tasks'. Both
+//! arrive on the same feed, so the watcher can't tell which until the
+//! triggers do, and the review tasks ask first: their trigger is exact (the
+//! request set), where a comment trigger is satisfied by any unread thread
+//! and would claim a review request only to skip on it.
 //!
 //! With forge commands on, the same feed is also read for comments that ask
 //! the bot for a task by name; see `commands`.
@@ -21,23 +29,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::Result;
+use reqwest::Method;
 use tracing::{info, warn};
 
 use crate::config::{Forge, ForgeKind};
+use crate::precheck::forge_call;
 use crate::settings::SharedSettings;
 
 /// How often the forge's feed is polled. GitHub asks notification pollers
 /// for at most one request a minute, and the others are in no hurry either.
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
-
-/// The tasks fresh activity can lead to, in the order a queued repository is
-/// offered to them: a review request is `review`'s, a comment on the bot's
-/// own PR or an assignment is `respond`'s. Both arrive
-/// on the same feed, so the watcher can't tell which until the tasks' own
-/// prechecks do — and `review` asks first because its precheck is exact
-/// (the request set), where `respond`'s is satisfied by any unread thread
-/// and would claim a review request only to skip on it.
-pub const QUEUED_TASKS: [&str; 2] = ["review", "respond"];
 
 /// Work queued to jump the next draw: repositories with fresh forge
 /// activity, and the (task, repository) pairs the user asked to run now.
@@ -173,7 +174,11 @@ fn watch(store: SharedSettings, pending: SharedPending) -> ! {
         // Activity only ever leads to the queued tasks' turns; with none of
         // them on for any repository there is nothing to queue. The turn
         // checks the repository's own picks again when it pops the entry.
-        let queue_activity = QUEUED_TASKS.iter().any(|task| forge.runs_anywhere(task));
+        let queue_activity = forge
+            .repos
+            .values()
+            .flatten()
+            .any(|task| crate::trigger::queued(task));
         if !queue_activity && !settings.forge_commands {
             continue;
         }
@@ -230,19 +235,85 @@ pub fn fresh<K: Ord + Clone>(seen: &BTreeMap<K, String>, current: &BTreeMap<K, S
         .collect()
 }
 
-/// The repositories with unread activity on the forge, each with the newest
-/// stamp on its feed. One request — every feed is account-scoped — over
-/// notification threads on Gitea and GitHub, todos on GitLab (which fire
-/// on mentions and assignments rather than every comment; that is all GitLab
-/// offers across projects).
+/// What an unread thread is about, which is what tells the `pr_comment`
+/// trigger's threads from the `issue_comment` trigger's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Subject {
+    Pr,
+    Issue,
+    /// A commit, a release, the repository itself: nothing a comment
+    /// trigger answers.
+    Other,
+}
+
+/// One unread thread on the forge's feed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Thread {
+    pub id: String,
+    /// When the thread last moved. A new comment moves it, which is what
+    /// makes a thread already answered for news again.
+    pub stamp: String,
+    pub subject: Subject,
+}
+
+/// The unread threads on the forge, by repository. One request — every feed
+/// is account-scoped — over notification threads on Gitea and GitHub, todos
+/// on GitLab (which fire on mentions and assignments rather than every
+/// comment; that is all GitLab offers across projects).
 ///
 /// The single reading of "this repository has feedback waiting" in the
-/// runner: the watcher polls it for repositories to queue, and `cache::Probe`
-/// both gates `respond` on it and remembers a skip against the stamp it
-/// answered for. A review request lands on the same feed, which is how
-/// `review` gets queued too; its own precheck then confirms the request.
-pub fn unread(forge: &Forge) -> Result<BTreeMap<String, String>> {
-    Ok(digest(forge.kind, &feed(forge)?))
+/// runner: the watcher polls the same feed for repositories to queue, and
+/// `trigger::Probe` fires the comment triggers on it. A review request
+/// lands on the same feed, which is how a review task gets queued too; its
+/// own trigger then confirms the request.
+pub fn unread(forge: &Forge) -> Result<BTreeMap<String, Vec<Thread>>> {
+    Ok(threads(forge.kind, &feed(forge)?))
+}
+
+/// Mark read the threads a turn was shown, now that it has answered for
+/// them, so they don't give the next turn the same work. A thread that moved
+/// while the turn ran is left unread: the comment that moved it arrived too
+/// late for the turn to have seen, and is the next turn's. Best-effort: a
+/// thread that stays unread costs at most one more turn.
+pub fn mark_shown_read(forge: &Forge, repo: &str, shown: &[Thread]) {
+    if shown.is_empty() {
+        return;
+    }
+    let unread = match unread(forge) {
+        Ok(unread) => unread,
+        Err(err) => {
+            warn!("failed to re-read the feed, so leaving {repo}'s threads unread: {err:#}");
+            return;
+        }
+    };
+    let current = unread.get(repo).map(Vec::as_slice).unwrap_or_default();
+    for thread in unmoved(shown, current) {
+        mark_read(forge, repo, &thread.id);
+    }
+}
+
+/// The threads of `shown` that are still unread at the stamp they were shown
+/// at.
+fn unmoved<'a>(shown: &'a [Thread], current: &[Thread]) -> Vec<&'a Thread> {
+    shown
+        .iter()
+        .filter(|thread| current.contains(thread))
+        .collect()
+}
+
+/// Mark one notification thread (GitLab: todo) read. Best-effort: a failure
+/// is logged and nothing else.
+pub fn mark_read(forge: &Forge, repo: &str, thread: &str) {
+    let threads = format!("notifications/threads/{thread}");
+    if let Err(err) = match forge.kind {
+        ForgeKind::Gitlab => {
+            let todo = format!("todos/{thread}/mark_as_done");
+            forge_call(forge, Method::POST, "", "", &todo, &[])
+        }
+        _ => forge_call(forge, Method::PATCH, &threads, &threads, "", &[]),
+    } {
+        warn!("failed to mark a notification read on {repo}: {err:#}");
+    }
 }
 
 /// The forge's unread feed as it answers it: notification threads on Gitea
@@ -267,6 +338,47 @@ fn digest(kind: ForgeKind, feed: &serde_json::Value) -> BTreeMap<String, String>
         }
     }
     repos
+}
+
+/// Sort a feed's entries into unread threads by repository. An entry that
+/// names no repository or no thread is nobody's.
+fn threads(kind: ForgeKind, feed: &serde_json::Value) -> BTreeMap<String, Vec<Thread>> {
+    let mut repos: BTreeMap<String, Vec<Thread>> = BTreeMap::new();
+    for item in feed.as_array().map(Vec::as_slice).unwrap_or_default() {
+        let (Some(repo), Some(id)) = (repo_of(kind, item), thread_id(item)) else {
+            continue;
+        };
+        repos.entry(repo.to_owned()).or_default().push(Thread {
+            id,
+            stamp: stamp(kind, item).to_owned(),
+            subject: subject(kind, item),
+        });
+    }
+    repos
+}
+
+/// What a feed entry is about, under its forge's spelling: `subject.type`
+/// is `Pull` on Gitea and `PullRequest` on GitHub, and a GitLab todo names
+/// its `target_type`.
+fn subject(kind: ForgeKind, entry: &serde_json::Value) -> Subject {
+    let name = match kind {
+        ForgeKind::Gitlab => &entry["target_type"],
+        _ => &entry["subject"]["type"],
+    };
+    match name.as_str() {
+        Some("Pull" | "PullRequest" | "MergeRequest") => Subject::Pr,
+        Some("Issue") => Subject::Issue,
+        _ => Subject::Other,
+    }
+}
+
+/// A feed entry's thread id: a number on Gitea and GitLab, a string on
+/// GitHub.
+pub fn thread_id(entry: &serde_json::Value) -> Option<String> {
+    let id = &entry["id"];
+    id.as_u64()
+        .map(|id| id.to_string())
+        .or_else(|| id.as_str().map(str::to_owned))
 }
 
 /// A feed entry's repository, under its forge's spelling.
@@ -371,6 +483,76 @@ mod tests {
         // An error payload instead of an array digests to nothing.
         let bad = json!({"message": "bad credentials"});
         assert!(digest(ForgeKind::Github, &bad).is_empty());
+    }
+
+    /// Each forge names what a thread is about its own way, and anything
+    /// that is neither a PR nor an issue is neither comment trigger's.
+    #[test]
+    fn threads_are_sorted_by_repository_and_subject() {
+        let feed = json!([
+            {"id": 7, "repository": {"full_name": "me/a"}, "updated_at": "t1",
+             "subject": {"type": "Pull"}},
+            {"id": 8, "repository": {"full_name": "me/a"}, "updated_at": "t2",
+             "subject": {"type": "Issue"}},
+            {"id": 9, "repository": {"full_name": "me/b"}, "updated_at": "t3",
+             "subject": {"type": "Commit"}},
+            {"repository": {"full_name": "me/b"}, "updated_at": "t4"},
+            {"id": 10, "updated_at": "t5"},
+        ]);
+        let thread = |id: &str, stamp: &str, subject| Thread {
+            id: id.into(),
+            stamp: stamp.into(),
+            subject,
+        };
+        let repos = threads(ForgeKind::Gitea, &feed);
+        assert_eq!(
+            repos["me/a"],
+            [
+                thread("7", "t1", Subject::Pr),
+                thread("8", "t2", Subject::Issue)
+            ]
+        );
+        assert_eq!(repos["me/b"], [thread("9", "t3", Subject::Other)]);
+        assert_eq!(repos.len(), 2);
+
+        let github = json!([{"id": "12", "repository": {"full_name": "me/a"},
+            "updated_at": "t1", "subject": {"type": "PullRequest"}}]);
+        assert_eq!(
+            threads(ForgeKind::Github, &github)["me/a"],
+            [thread("12", "t1", Subject::Pr)]
+        );
+        let todos = json!([
+            {"id": 3, "project": {"path_with_namespace": "me/c"}, "created_at": "t1",
+             "target_type": "MergeRequest"},
+            {"id": 4, "project": {"path_with_namespace": "me/c"}, "created_at": "t2",
+             "target_type": "Issue"},
+            {"id": 5, "project": {"path_with_namespace": "me/c"}, "created_at": "t3",
+             "target_type": "Epic"},
+        ]);
+        let subjects: Vec<Subject> = threads(ForgeKind::Gitlab, &todos)["me/c"]
+            .iter()
+            .map(|thread| thread.subject)
+            .collect();
+        assert_eq!(subjects, [Subject::Pr, Subject::Issue, Subject::Other]);
+
+        // An error payload instead of an array is no threads.
+        assert!(threads(ForgeKind::Github, &json!({"message": "bad credentials"})).is_empty());
+    }
+
+    /// Only a thread still unread at the stamp the turn saw is the turn's to
+    /// clear: one that moved meanwhile carries a comment it never read, and
+    /// one already read needs nothing.
+    #[test]
+    fn only_threads_that_sat_still_are_marked_read() {
+        let thread = |id: &str, stamp: &str| Thread {
+            id: id.into(),
+            stamp: stamp.into(),
+            subject: Subject::Pr,
+        };
+        let shown = [thread("1", "t1"), thread("2", "t1"), thread("3", "t1")];
+        let current = [thread("1", "t1"), thread("2", "t2"), thread("4", "t1")];
+        assert_eq!(unmoved(&shown, &current), [&thread("1", "t1")]);
+        assert!(unmoved(&shown, &[]).is_empty());
     }
 
     #[test]
