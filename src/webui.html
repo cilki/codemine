@@ -511,8 +511,7 @@
     }
 
     /* The top of the settings in named groups: the numbers that hold turns
-     back, the switches for what the runner does around them, and what it can
-     be told to forget. */
+     back, and what the runner can be told to forget. */
     .group-title {
       text-transform: uppercase;
       letter-spacing: 1px;
@@ -1245,19 +1244,6 @@
           </div>
         </div>
       </div>
-      <div class="group-title">Behavior</div>
-      <div class="checks">
-        <div class="field"
-          title="A comment that opens a line with @bot followed by a task's name queues that task on the comment's repository, like the queue button in the tasks dialog.">
-          <label class="check" for="s-forge-commands"><input type="checkbox" id="s-forge-commands">
-            Accept commands from the forge</label>
-        </div>
-        <div class="field"
-          title="Turns sign every commit with an SSH key kept in the workspace. Register its public half on the forge account as a signing key first: until then GitHub shows the commits as Unverified. The key appears below once this is ticked.">
-          <label class="check" for="s-sign-commits"><input type="checkbox" id="s-sign-commits">
-            Sign commits</label>
-        </div>
-      </div>
       <div class="group-title">Turn notes</div>
       <div class="action"
         title="Each task keeps notes on each repository for its next turn there: what it covered, what it ruled out, what the environment is like. Without them a task's next turn starts as its first did.">
@@ -1300,6 +1286,18 @@
         <div class="field"><label for="f-url">URL
             <span class="health" id="f-health" role="img" aria-label="forge checking" title="checking…"></span></label>
           <input id="f-url">
+        </div>
+        <div class="checks">
+          <div class="field"
+            title="A comment that opens a line with @bot followed by a task's name queues that task on the comment's repository, like the queue button in the tasks dialog.">
+            <label class="check" for="s-forge-commands"><input type="checkbox" id="s-forge-commands">
+              Accept commands from the forge</label>
+          </div>
+          <div class="field"
+            title="Turns sign every commit with an SSH key kept in the workspace. Register its public half on the forge account as a signing key first: until then GitHub shows the commits as Unverified. The key appears below once this is ticked.">
+            <label class="check" for="s-sign-commits"><input type="checkbox" id="s-sign-commits">
+              Sign commits</label>
+          </div>
         </div>
       </div>
       <div class="forge" id="signing-card" hidden>
@@ -2365,7 +2363,7 @@
 
     // The key's card appears once signing is on: the server makes the key on
     // first ask, so the public half is there to register before the first
-    // signed commit. The checkbox itself sits with the other switches.
+    // signed commit. The checkbox itself sits in the forge card.
     function renderSigning(s) {
       $("s-sign-commits").checked = s.sign_commits;
       $("signing-card").hidden = !s.sign_commits;
