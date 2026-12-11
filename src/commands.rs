@@ -261,7 +261,7 @@ fn comment(forge: &Forge, repo: &str, entry: &Value) -> Result<Option<Comment>> 
 /// The comment id at the end of an issue-comment API URL
 /// (`…/repos/o/r/issues/comments/123`); None for anything else the newest
 /// event of a thread can point at.
-fn comment_id(url: &str) -> Option<u64> {
+pub fn comment_id(url: &str) -> Option<u64> {
     let (before, id) = url.rsplit_once('/')?;
     before
         .ends_with("/issues/comments")

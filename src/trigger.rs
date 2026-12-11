@@ -3,9 +3,10 @@
 //! lines, and a task that declares none is drawn at random.
 //!
 //! The forge triggers are events: an unread notification thread, a review
-//! request, a conflicting PR, an issue owed an answer. Each is read off the
-//! forge as a set of items with a version — a thread and its stamp, a PR and
-//! its head commit, an issue and when it last moved — and a task fires on a
+//! request, a conflicting PR, an issue owed an answer, a push to the default
+//! branch. Each is read off the forge as a set of items with a version — a
+//! thread and its stamp, a PR and its head commit, an issue and when it last
+//! moved, the default branch and the commit it is at — and a task fires on a
 //! repository when one of its triggers shows an item it hasn't passed on
 //! yet. A turn that found nothing to do has passed on everything it was
 //! shown, so the same thread, request, conflict or issue doesn't draw it
@@ -18,11 +19,19 @@
 //! the runner marks a thread read once a turn has answered for it, and the
 //! forge keeps it read.
 //!
+//! `push` is the exception on both counts, because its item never leaves:
+//! every repository has a default branch at some commit. So a turn answers
+//! for the commit whether it changed anything or not — one turn per push,
+//! rather than turn after turn on one commit for as long as each finds
+//! something — and the commit is written to `heads.json`, or every restart
+//! would give every `push` task a turn on every repository.
+//!
 //! The timed triggers (`daily`, `weekly`, `monthly`) fire on the clock in
 //! the draw ledger, and `random` on nothing at all; see `precheck::draw`.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Mutex;
 
@@ -50,6 +59,9 @@ pub enum Trigger {
     PrConflict,
     /// An open issue whose last word isn't the bot's.
     IssueActivity,
+    /// The repository's default branch moving: a push, a merge. Its item is
+    /// the commit the branch is at.
+    Push,
     /// A day, a week, or thirty days since the task's last turn on the
     /// repository.
     Daily,
@@ -63,7 +75,7 @@ impl Trigger {
     /// Every name a trigger line may carry, for the error an unknown one
     /// gets.
     pub const NAMES: &str = "pr_comment, issue_comment, pr_review, pr_conflict, issue_activity, \
-                             daily, weekly, monthly, random";
+                             push, daily, weekly, monthly, random";
 
     pub fn from_name(name: &str) -> Option<Trigger> {
         match name {
@@ -72,6 +84,7 @@ impl Trigger {
             "pr_review" => Some(Trigger::PrReview),
             "pr_conflict" => Some(Trigger::PrConflict),
             "issue_activity" => Some(Trigger::IssueActivity),
+            "push" => Some(Trigger::Push),
             "daily" => Some(Trigger::Daily),
             "weekly" => Some(Trigger::Weekly),
             "monthly" => Some(Trigger::Monthly),
@@ -87,6 +100,7 @@ impl Trigger {
             Trigger::PrReview => "pr_review",
             Trigger::PrConflict => "pr_conflict",
             Trigger::IssueActivity => "issue_activity",
+            Trigger::Push => "push",
             Trigger::Daily => "daily",
             Trigger::Weekly => "weekly",
             Trigger::Monthly => "monthly",
@@ -104,6 +118,7 @@ impl Trigger {
                 | Trigger::PrReview
                 | Trigger::PrConflict
                 | Trigger::IssueActivity
+                | Trigger::Push
         )
     }
 
@@ -164,13 +179,22 @@ pub fn queued(task: &str) -> bool {
     })
 }
 
-/// What each task has passed on, per repository, for the life of the
-/// process.
+/// What prefixes a `push` trigger's item, ahead of the commit.
+const PUSH_ITEM: &str = "push:";
+
+/// What each task has passed on, per repository: for the life of the
+/// process, but for the commits the `push` tasks have answered for, which
+/// are kept on disk.
 #[derive(Default)]
 pub struct Marks {
     /// The items a task's last empty turn on a repository was shown, keyed
-    /// as the draw ledger keys its pairs.
+    /// as the draw ledger keys its pairs. A `push` item is not among them.
     passed: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    /// The default-branch commit a task's last turn on a repository started
+    /// at, under the same keys, for the tasks a push triggers.
+    heads: Mutex<BTreeMap<String, String>>,
+    /// Where `heads` is written back; nowhere for marks made from nothing.
+    file: Option<PathBuf>,
     /// Who had the last word on each issue probed, keyed by forge,
     /// repository and issue number, with the `updated_at` the answer was
     /// read at. A comment moves `updated_at`, so an answer for the same
@@ -180,23 +204,68 @@ pub struct Marks {
 }
 
 impl Marks {
+    /// The marks of a fresh process: nothing passed on, and the commits the
+    /// `push` tasks answered for as `path` remembers them. Losing the file
+    /// costs each of those tasks one turn per repository, so an unreadable
+    /// one is logged and read as empty rather than failing startup.
+    pub fn load(path: PathBuf) -> Marks {
+        let heads = crate::workspace::JsonStore::<BTreeMap<String, String>>::load(path.clone());
+        Marks {
+            heads: Mutex::new(std::mem::take(&mut *heads.lock())),
+            file: Some(path),
+            ..Marks::default()
+        }
+    }
+
     /// Note that a turn of the task found nothing to do on the repository
     /// with `items` in front of it, so none of them fires it again. They
     /// replace what was noted before: an item that has since left the forge
     /// can't come back unchanged.
     pub fn pass(&self, task: &str, forge: ForgeKind, repo: &str, items: &[String]) {
+        self.answer(task, forge, repo, items);
         let key = crate::ledger::key(task, forge, repo);
+        let items: BTreeSet<String> = items
+            .iter()
+            .filter(|item| !item.starts_with(PUSH_ITEM))
+            .cloned()
+            .collect();
         let mut passed = crate::sync::lock(&self.passed);
         match items.is_empty() {
             true => passed.remove(&key),
-            false => passed.insert(key, items.iter().cloned().collect()),
+            false => passed.insert(key, items),
         };
     }
 
+    /// Note that a turn of the task ran to its end on the repository with
+    /// `items` in front of it, whatever it found: the commit a `push`
+    /// trigger showed it has had its turn. Nothing else among them is passed
+    /// on — see [`pass`](Self::pass) for the turn that came up empty.
+    pub fn answer(&self, task: &str, forge: ForgeKind, repo: &str, items: &[String]) {
+        let Some(head) = items.iter().find_map(|item| item.strip_prefix(PUSH_ITEM)) else {
+            return;
+        };
+        let mut heads = crate::sync::lock(&self.heads);
+        let key = crate::ledger::key(task, forge, repo);
+        if heads.insert(key, head.to_owned()).as_deref() == Some(head) {
+            return;
+        }
+        if let Some(path) = &self.file
+            && let Err(err) = crate::workspace::write_json(path, &*heads)
+        {
+            warn!("failed to save {}: {err:#}", path.display());
+        }
+    }
+
     fn passed(&self, task: &str, forge: ForgeKind, repo: &str, item: &str) -> bool {
-        crate::sync::lock(&self.passed)
-            .get(&crate::ledger::key(task, forge, repo))
-            .is_some_and(|items| items.contains(item))
+        let key = crate::ledger::key(task, forge, repo);
+        match item.strip_prefix(PUSH_ITEM) {
+            Some(head) => crate::sync::lock(&self.heads)
+                .get(&key)
+                .is_some_and(|answered| answered == head),
+            None => crate::sync::lock(&self.passed)
+                .get(&key)
+                .is_some_and(|items| items.contains(item)),
+        }
     }
 
     /// Who had the last word on the issue, as `read` answers it, unless an
@@ -232,7 +301,8 @@ type OpenPrs = Rc<Vec<serde_json::Value>>;
 
 /// What the forge triggers show at one draw: the forge's notification feed,
 /// and per repository the open-PR listing with the conflicting PRs and
-/// pending review requests read off it, and the issues owed an answer. Each
+/// pending review requests read off it, the issues owed an answer, and the
+/// commit the default branch is at. Each
 /// is fetched at most once and answers for every candidate the rest of the
 /// draw asks about. A probe lives for one draw, and a draw is over one
 /// forge.
@@ -247,6 +317,8 @@ pub struct Probe<'a> {
     reviews: RefCell<BTreeMap<String, Option<Keys>>>,
     /// The issues owed an answer, read off a listing of their own.
     issues: RefCell<BTreeMap<String, Option<Keys>>>,
+    /// The default branch's commit.
+    heads: RefCell<BTreeMap<String, Option<String>>>,
 }
 
 impl<'a> Probe<'a> {
@@ -259,6 +331,7 @@ impl<'a> Probe<'a> {
             conflicts: RefCell::default(),
             reviews: RefCell::default(),
             issues: RefCell::default(),
+            heads: RefCell::default(),
         }
     }
 
@@ -294,6 +367,7 @@ impl<'a> Probe<'a> {
                     self.pr_keys(*trigger, repo).unwrap_or_default()
                 }
                 Trigger::IssueActivity => self.issue_keys(repo).unwrap_or_default(),
+                Trigger::Push => self.head(repo).into_iter().collect(),
                 Trigger::Daily | Trigger::Weekly | Trigger::Monthly | Trigger::Random => {
                     unreachable!("{trigger:?} is not read off the forge")
                 }
@@ -387,6 +461,15 @@ impl<'a> Probe<'a> {
         })
     }
 
+    /// The commit the repository's default branch is at, read once per draw.
+    /// `None` when it couldn't be read, or the repository has no commit yet.
+    fn head(&self, repo: &str) -> Option<String> {
+        once(&self.heads, repo, || {
+            crate::precheck::head_sha(self.forge, repo)
+                .with_context(|| format!("failed to read {repo}'s default branch"))
+        })
+    }
+
     /// The repository's page of open PRs, fetched once per draw and shared
     /// by everything read off it.
     fn open_prs(&self, repo: &str) -> Option<OpenPrs> {
@@ -474,6 +557,17 @@ mod tests {
         probe
     }
 
+    /// A probe with the default branch's commit already answered. `None` is
+    /// a repository whose head couldn't be read.
+    fn head_probe<'a>(marks: &'a Marks, head: Option<&str>) -> Probe<'a> {
+        let probe = Probe::new(marks, &GITHUB);
+        probe
+            .heads
+            .borrow_mut()
+            .insert("me/repo".into(), head.map(str::to_owned));
+        probe
+    }
+
     /// What each built-in task declares, checked both ways over the whole
     /// pool: a slug that no longer names a section is gone, and a section
     /// nobody listed here has silently defaulted to the random draw, which
@@ -489,9 +583,9 @@ mod tests {
             ("triage", &[IssueActivity]),
             ("bump", &[Weekly]),
             ("audit", &[Weekly]),
-            ("simplify", &[Random]),
+            ("simplify", &[Push]),
             ("todo", &[Random]),
-            ("roleplay", &[Random]),
+            ("roleplay", &[Daily]),
             ("benchmark", &[Random]),
             ("docs", &[Random]),
             ("coverage", &[Random]),
@@ -525,6 +619,12 @@ mod tests {
             assert_eq!(period(task), Some(7 * DAY_SECS), "{task}");
             assert!(!on_events(task) && !random(task), "{task}");
         }
+        assert_eq!(period("roleplay"), Some(DAY_SECS));
+        assert!(!on_events("roleplay") && !random("roleplay"));
+        // A push is something on the forge, but not something its
+        // notification feed announces.
+        assert!(on_events("simplify") && !random("simplify") && !queued("simplify"));
+        assert_eq!(period("simplify"), None);
         assert!(random("docs") && !on_events("docs"));
         assert_eq!(period("docs"), None);
 
@@ -657,6 +757,78 @@ mod tests {
         }
     }
 
+    /// A `push` task gets one turn per commit the default branch reaches:
+    /// a turn that came up empty has answered for the commit, and so has one
+    /// that changed something, which every other trigger would fire again
+    /// for. A head that can't be read announces nothing.
+    #[test]
+    fn a_push_trigger_fires_once_per_commit() {
+        let item = |head: &str| vec![format!("push:{head}")];
+        for completed in [false, true] {
+            let marks = Marks::default();
+            let probe = |head| head_probe(&marks, head);
+            assert!(probe(Some("abc")).fires("simplify", "me/repo"));
+            assert_eq!(probe(Some("abc")).items("simplify", "me/repo"), item("abc"));
+            assert!(!probe(None).fires("simplify", "me/repo"));
+            assert!(probe(None).items("simplify", "me/repo").is_empty());
+
+            match completed {
+                true => marks.answer("simplify", ForgeKind::Github, "me/repo", &item("abc")),
+                false => marks.pass("simplify", ForgeKind::Github, "me/repo", &item("abc")),
+            }
+            assert!(!probe(Some("abc")).fires("simplify", "me/repo"));
+            assert!(probe(Some("def")).fires("simplify", "me/repo"));
+            // Asked for by name, the commit it already answered for will do.
+            assert!(probe(Some("abc")).has_work("simplify", "me/repo"));
+            assert!(!probe(None).has_work("simplify", "me/repo"));
+            // Another repository's branch is another branch.
+            assert!(!marks.passed("simplify", ForgeKind::Github, "me/other", "push:abc"));
+        }
+    }
+
+    /// Only a `push` item is answered for by a turn that changed something;
+    /// the rest of what it was shown fires again.
+    #[test]
+    fn a_completed_turn_answers_for_the_push_alone() {
+        let marks = Marks::default();
+        let shown = ["pr_conflict:12@abc".to_owned(), "push:abc".to_owned()];
+        marks.answer("rebase", ForgeKind::Github, "me/repo", &shown);
+        assert!(marks.passed("rebase", ForgeKind::Github, "me/repo", "push:abc"));
+        assert!(!marks.passed("rebase", ForgeKind::Github, "me/repo", "pr_conflict:12@abc"));
+        // And a later empty turn that was shown no head leaves it standing.
+        marks.pass("rebase", ForgeKind::Github, "me/repo", &shown[..1]);
+        assert!(marks.passed("rebase", ForgeKind::Github, "me/repo", "push:abc"));
+        assert!(marks.passed("rebase", ForgeKind::Github, "me/repo", "pr_conflict:12@abc"));
+    }
+
+    /// The commits answered for outlive the process, since every repository
+    /// would otherwise fire every `push` task once per restart. Nothing else
+    /// passed on does: what is still on the forge fires once again.
+    #[test]
+    fn the_commits_answered_for_survive_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("heads.json");
+        let shown = ["pr_conflict:12@abc".to_owned(), "push:abc".to_owned()];
+        let marks = Marks::load(path.clone());
+        assert!(!marks.passed("simplify", ForgeKind::Gitea, "me/repo", "push:abc"));
+        marks.pass("simplify", ForgeKind::Gitea, "me/repo", &shown);
+
+        let marks = Marks::load(path.clone());
+        assert!(marks.passed("simplify", ForgeKind::Gitea, "me/repo", "push:abc"));
+        assert!(!marks.passed("simplify", ForgeKind::Gitea, "me/repo", "push:def"));
+        assert!(!marks.passed(
+            "simplify",
+            ForgeKind::Gitea,
+            "me/repo",
+            "pr_conflict:12@abc"
+        ));
+
+        // A file that doesn't parse is an empty one.
+        std::fs::write(&path, "not json").unwrap();
+        let marks = Marks::load(path);
+        assert!(!marks.passed("simplify", ForgeKind::Gitea, "me/repo", "push:abc"));
+    }
+
     /// Nothing is passed on for another task, another repository, or a forge
     /// that merely shares the path.
     #[test]
@@ -695,7 +867,7 @@ mod tests {
     fn a_task_without_forge_triggers_needs_no_forge_lookup() {
         let marks = Marks::default();
         let probe = Probe::new(&marks, &GITHUB);
-        for task in ["docs", "bump"] {
+        for task in ["docs", "bump", "roleplay"] {
             assert!(!probe.fires(task, "me/repo"), "{task}");
             assert!(probe.has_work(task, "me/repo"), "{task}");
             assert!(probe.items(task, "me/repo").is_empty(), "{task}");
@@ -705,6 +877,7 @@ mod tests {
         assert!(probe.conflicts.borrow().is_empty());
         assert!(probe.reviews.borrow().is_empty());
         assert!(probe.issues.borrow().is_empty());
+        assert!(probe.heads.borrow().is_empty());
     }
 
     /// Who had the last word on an issue is asked once per `updated_at`: the

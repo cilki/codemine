@@ -212,7 +212,6 @@ impl Turn<'_> {
         }
         let receipt = crate::receipt::Receipt {
             task: self.task,
-            repo: self.repo,
             model,
             started: self.started(),
             duration_secs: self.elapsed(),
@@ -328,7 +327,8 @@ pub fn run(
 
     // A failed preparation (deleted repository, network blip, ...) fails the
     // turn, not the runner.
-    if let Err(err) = workspace::prepare(&cfg.workspace, forge, repo, &turn.dir, &log) {
+    let prepared = workspace::prepare(&cfg.workspace, forge, repo, &turn.dir, &log);
+    if let Err(err) = &prepared {
         let elapsed = turn.elapsed();
         // The log is all the web UI shows of the turn, and git's own output
         // stops wherever git was stopped — a timed-out clone ends at
@@ -352,6 +352,9 @@ pub fn run(
             outcome: Outcome::Failed,
         });
     }
+    // Whether the clone has a codegraph index, which is whether the prompt
+    // recommends exploring it.
+    let indexed = prepared.unwrap_or(false);
 
     // What the task's forge triggers show, read before the agent runs and
     // can move it: the unread threads before any is answered, the
@@ -372,7 +375,7 @@ pub fn run(
     if let Err(err) = workspace::private_dir(&turn.scratch) {
         warn!("{err:#}");
     }
-    let mut child = spawn_agent(cfg, opencode, &turn, &log)?;
+    let mut child = spawn_agent(cfg, opencode, &turn, indexed, &log)?;
     let (exit, canceled, spent) = supervise(cfg, status, &turn, &mut child)?;
     let elapsed = turn.elapsed();
     // The clones in it were the turn's alone, and whatever it meant to keep
@@ -392,11 +395,15 @@ pub fn run(
 
     // A turn that came up empty has passed on everything it was shown, so
     // none of it fires the task again until it moves. A completed turn
-    // passes on nothing: what it handled has left the forge's listings by
-    // itself, and whatever it left fires once more. Neither does a turn that
-    // failed, timed out, or was cancelled, which never got to answer.
-    if outcome == Outcome::Skipped {
-        marks.pass(task, forge.kind, repo, &shown);
+    // passes on nothing but the commit a push showed it: what it handled
+    // has left the forge's listings by itself, and whatever it left fires
+    // once more, where the default branch never leaves and would fire turn
+    // after turn. A turn that failed, timed out, or was cancelled never got
+    // to answer, and is retried.
+    match outcome {
+        Outcome::Skipped => marks.pass(task, forge.kind, repo, &shown),
+        Outcome::Completed => marks.answer(task, forge.kind, repo, &shown),
+        Outcome::Failed | Outcome::Timeout | Outcome::Canceled => {}
     }
     // Either answer covers the threads the turn was shown, so the runner
     // marks them read rather than trusting the agent to.
@@ -409,9 +416,7 @@ pub fn run(
         _ => Vec::new(),
     };
     let own = turn.finish(status, ledger, weights, &tail, outcome, spent.clone(), opened);
-    if cfg.post_receipts {
-        turn.post_receipts(&cfg.model, &spent, &own);
-    }
+    turn.post_receipts(&cfg.model, &spent, &own);
 
     Ok(Report::Ran { verdict, outcome })
 }
@@ -620,6 +625,7 @@ fn spawn_agent(
     cfg: &Config,
     opencode: &crate::opencode::Version,
     turn: &Turn,
+    indexed: bool,
     log: &File,
 ) -> Result<Child> {
     // Commits are attributed to the model that authored them; the email comes
@@ -645,7 +651,7 @@ fn spawn_agent(
                 repos: &turn.others,
                 scratch: &turn.scratch,
             },
-            crate::workspace::codegraph_available(),
+            indexed,
             turn.focus.as_ref(),
         ))
         // Own process group, so the timeout can take down the whole tree.

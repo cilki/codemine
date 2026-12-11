@@ -306,7 +306,8 @@
       color: inherit;
     }
 
-    /* Cancels the running turn from its own row. */
+    /* Cancels the running turn, or takes a queued one off the queue, from its
+     own row. */
     .turn-cancel {
       padding: 0 6px;
       font-size: 1em;
@@ -509,8 +510,9 @@
       gap: 12px;
     }
 
-    /* The top of the settings in two named groups: the numbers that hold turns
-     back, then the switches for what the runner does around them. */
+    /* The top of the settings in named groups: the numbers that hold turns
+     back, the switches for what the runner does around them, and what it can
+     be told to forget. */
     .group-title {
       text-transform: uppercase;
       letter-spacing: 1px;
@@ -523,6 +525,18 @@
       display: flex;
       flex-wrap: wrap;
       gap: 8px 28px;
+    }
+
+    /* A button that does something at once, with what came of it beside it. */
+    .action {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
+    }
+
+    #notes-note {
+      font-size: 0.85em;
     }
 
     #pause.active {
@@ -1239,15 +1253,16 @@
             Accept commands from the forge</label>
         </div>
         <div class="field"
-          title="After a turn completes, add what the runner measured to the description of each PR and issue it opened.">
-          <label class="check" for="s-post-receipts"><input type="checkbox" id="s-post-receipts">
-            Add turn receipts to what turns open</label>
-        </div>
-        <div class="field"
           title="Turns sign every commit with an SSH key kept in the workspace. Register its public half on the forge account as a signing key first: until then GitHub shows the commits as Unverified. The key appears below once this is ticked.">
           <label class="check" for="s-sign-commits"><input type="checkbox" id="s-sign-commits">
             Sign commits</label>
         </div>
+      </div>
+      <div class="group-title">Turn notes</div>
+      <div class="action"
+        title="Each task keeps notes on each repository for its next turn there: what it covered, what it ruled out, what the environment is like. Without them a task's next turn starts as its first did.">
+        <button type="button" class="small" id="notes-clear">Clear all turn notes</button>
+        <span class="muted" id="notes-note"></span>
       </div>
       <div class="forge" id="proxy-card">
         <div class="forge-head" title="Turns reach the model through CLIProxyAPI, which handles the credentials.">
@@ -1355,6 +1370,9 @@
     // The turn (by its id) a cancel was sent for, so its button stays dead
     // until that turn is gone and can't fire twice or hit its successor.
     let canceling = null;
+    // The queued rows a cancel is out for, each as the JSON the status listed
+    // it by, so a row's button stays dead until the runner has answered.
+    const unqueueing = new Set();
 
     const tokenTotal = t => t.input + t.output + t.reasoning + t.cache_read + t.cache_write;
 
@@ -1611,7 +1629,17 @@
         row.querySelector(".turn-meta").lastChild.id = "running-elapsed";
         if (running) row.title = tokenBreakdown(running);
         row.onclick = viewLive;
-        row.querySelector(".turn-end").append(cancelButton(a.id));
+        // The turn's end comes back over the event stream; the button only
+        // asks. It goes dead for this turn on the click, and a failed request
+        // revives it.
+        row.querySelector(".turn-end").append(
+          cancelButton("cancel this turn", a.id === canceling, () => {
+            canceling = a.id;
+            render();
+            fetch("/api/cancel", {method: "POST"}).then(response => {
+              if (!response.ok) throw response;
+            }).catch(() => {canceling = null; render();});
+          }));
         rows.unshift(row);
       }
       // What is waiting for a turn sits above it all, the next to run nearest
@@ -1643,26 +1671,38 @@
       row.className = "turn queued";
       row.title = entry.focus?.text
         || (entry.task ? "" : "review or respond, whichever the notification turns out to need");
+      // The row is cancelled by what the status listed it as. One asked for
+      // by name just leaves the queue; a notification's threads are marked
+      // read as well, since they are what would draw the turn anyway. The row
+      // going comes back over the event stream, like the running turn's end.
+      const key = JSON.stringify(entry);
+      const label = entry.task
+        ? "take this turn off the queue"
+        : "take this turn off the queue and mark the repository's notifications read";
+      row.querySelector(".turn-end").append(cancelButton(label, unqueueing.has(key), () => {
+        unqueueing.add(key);
+        render();
+        fetch("/api/unqueue", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: key,
+        }).catch(() => {}).then(() => {unqueueing.delete(key); render();});
+      }));
       return row;
     }
 
-    // The running turn's cancel, on its own row. The turn's end comes back
-    // over the event stream; the button only asks. It goes dead for this turn
-    // on the click, and a failed request revives it.
-    function cancelButton(id) {
+    // The × on a turn's own row: the running turn's cancel, or a queued
+    // turn's. `dead` is a request already out for it.
+    function cancelButton(label, dead, cancel) {
       const button = Object.assign(document.createElement("button"), {
         type: "button", className: "turn-cancel", textContent: "×",
-        title: "cancel this turn", disabled: id === canceling,
+        title: label, disabled: dead,
       });
-      button.setAttribute("aria-label", "cancel this turn");
+      button.setAttribute("aria-label", label);
       button.onclick = event => {
         // The row's own click would switch the log to the live tail.
         event.stopPropagation();
-        canceling = id;
-        render();
-        fetch("/api/cancel", {method: "POST"}).then(response => {
-          if (!response.ok) throw response;
-        }).catch(() => {canceling = null; render();});
+        cancel();
       };
       return button;
     }
@@ -2308,7 +2348,6 @@
       renderSchedule(s.schedule);
       renderSigning(s);
       $("s-forge-commands").checked = !!s.forge_commands;
-      $("s-post-receipts").checked = s.post_receipts !== false;
       const f = s.forge;
       renderForgeKind(f.kind);
       const token = $("f-token");
@@ -2383,7 +2422,6 @@
           end_minute: toMinutes($("s-schedule-end").value),
         },
         forge_commands: $("s-forge-commands").checked,
-        post_receipts: $("s-post-receipts").checked,
         forge: {
           kind: $("f-kind").value,
           // Empty means "keep the stored token"; the server never sends it
@@ -2586,6 +2624,24 @@
     $("repos-refresh").onclick = loadRepos;
     $("signing-copy").onclick = () =>
       navigator.clipboard?.writeText($("signing-public").value);
+    // Nothing brings the notes back, so the button asks first.
+    $("notes-clear").onclick = async () => {
+      if (!confirm("Remove every task's notes on every repository? "
+        + "Each task's next turn there starts as its first did.")) return;
+      const note = $("notes-note");
+      note.className = "muted";
+      note.textContent = "";
+      try {
+        const response = await fetch("/api/notes", {method: "DELETE"});
+        const answer = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(answer.error || "the runner answered " + response.status);
+        note.textContent = "cleared " + answer.cleared
+          + (answer.cleared === 1 ? " notes file" : " notes files");
+      } catch (err) {
+        note.className = "err-text";
+        note.textContent = "could not clear the notes: " + (err.message || err);
+      }
+    };
     // Delegated to the settings dialog. Typing debounces; committed choices
     // save at once. Secret fields (the forge token, proxy keys) are left to
     // `change` alone, so a partial secret is never stored. The tasks dialog's

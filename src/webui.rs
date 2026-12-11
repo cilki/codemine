@@ -24,8 +24,9 @@ use axum::routing::get;
 use serde_json::json;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::config::ForgeKind;
 use crate::deliveries::Deliveries;
-use crate::events::{Pending, Request, SharedPending};
+use crate::events::{Focus, Pending, Request, SharedPending};
 use crate::settings::{Settings, SharedSettings};
 use crate::status::{Activity, Shared, Status, epoch_now};
 
@@ -107,6 +108,8 @@ async fn serve(listener: std::net::TcpListener, state: AppState) -> Result<()> {
         .route("/api/paused", axum::routing::put(api_put_paused))
         .route("/api/cancel", axum::routing::post(api_post_cancel))
         .route("/api/run", axum::routing::post(api_post_run))
+        .route("/api/unqueue", axum::routing::post(api_post_unqueue))
+        .route("/api/notes", axum::routing::delete(api_delete_notes))
         .route("/api/options", get(api_options))
         .route("/api/repos", get(api_repos))
         .with_state(state);
@@ -648,6 +651,110 @@ async fn api_post_run(State(state): State<AppState>, Json(incoming): Json<RunNow
     // wake the event stream rather than leave it to the next tick.
     Status::update(&state.status, |_| ());
     Json(json!({ "requested": state.pending.requests() })).into_response()
+}
+
+/// One of the page's queued rows, as the status listed it: a pair asked for
+/// by name (with the comment that asked, if one did), or with no task a
+/// repository a forge notification landed on.
+#[derive(serde::Deserialize)]
+struct Queued {
+    forge: ForgeKind,
+    repo: String,
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
+    focus: Option<Focus>,
+}
+
+/// Take a waiting turn off the queue: the cancel on a queued row. A pair
+/// asked for by name is simply dropped. A repository queued by a forge
+/// notification is only a wake-up call for the triggers, which would find the
+/// same unread threads at the next draw, so those are marked read as well —
+/// that is what keeps the turn from happening. A turn the runner has already
+/// taken is not waiting any more, and has the running row's cancel instead.
+async fn api_post_unqueue(State(state): State<AppState>, Json(incoming): Json<Queued>) -> Response {
+    let Queued {
+        forge: kind,
+        repo,
+        task,
+        focus,
+    } = incoming;
+    let gone = || error(StatusCode::NOT_FOUND, "that turn is not waiting any more");
+    let read = match task {
+        Some(task) => {
+            if !state
+                .pending
+                .cancel_request(kind, &repo, &task, focus.as_ref())
+            {
+                return gone();
+            }
+            tracing::info!("{task} on {repo} taken off the queue from the web UI");
+            None
+        }
+        None => {
+            if !state.pending.cancel_activity(kind, &repo) {
+                return gone();
+            }
+            // The forge may have been switched since the entry was queued;
+            // then there is nowhere to mark anything, and nothing that would
+            // draw the turn either.
+            let forge = state
+                .settings
+                .snapshot()
+                .0
+                .runtime_forge()
+                .filter(|forge| forge.kind == kind);
+            let read = match forge {
+                Some(forge) => {
+                    let on = repo.clone();
+                    // Two forge round trips at least; off the runtime the
+                    // event stream shares.
+                    let marked =
+                        tokio::task::spawn_blocking(move || crate::events::dismiss(&forge, &on));
+                    match marked.await {
+                        Ok(Ok(read)) => read,
+                        failed => {
+                            // Back where it was: with its threads still
+                            // unread the turn is coming either way, and the
+                            // page should keep saying so.
+                            state.pending.push(kind, repo.clone());
+                            Status::update(&state.status, |_| ());
+                            let why = match failed {
+                                Ok(Err(err)) => format!("{err:#}"),
+                                Err(err) => err.to_string(),
+                                Ok(Ok(_)) => unreachable!("matched above"),
+                            };
+                            return error(
+                                StatusCode::BAD_GATEWAY,
+                                format!("could not mark {repo}'s notifications read: {why}"),
+                            );
+                        }
+                    }
+                }
+                None => 0,
+            };
+            tracing::info!(
+                "{repo}'s notification taken off the queue from the web UI; \
+                 marked {read} of its threads read"
+            );
+            Some(read)
+        }
+    };
+    // The queue moved and nothing on the status did: wake the event stream.
+    Status::update(&state.status, |_| ());
+    Json(json!({ "canceled": true, "read": read })).into_response()
+}
+
+/// Remove every turn's notes, for every task on every repository: the
+/// settings page's button. Each task's next turn starts as its first did.
+async fn api_delete_notes(State(state): State<AppState>) -> Response {
+    match crate::workspace::clear_notes(&state.workspace) {
+        Ok(cleared) => {
+            tracing::info!("cleared {cleared} turn notes from the web UI");
+            Json(json!({ "cleared": cleared })).into_response()
+        }
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")),
+    }
 }
 
 /// The repositories the picker offers for one forge, sorted: everything the
@@ -1206,6 +1313,117 @@ mod tests {
         );
         // The runner's own state keeps the name it has always had.
         assert_eq!(value["activity"]["state"], "starting");
+    }
+
+    /// A queued turn is cancelled by what its row shows. One asked for by
+    /// name just leaves the queue; one a forge notification queued has that
+    /// repository's unread threads marked read too, or the next draw would
+    /// take the turn anyway. Neither can be cancelled twice.
+    #[test]
+    fn a_queued_turn_is_cancelled_off_the_queue() {
+        let feed = r#"[
+            {"id": 7, "repository": {"full_name": "me/repo"}, "updated_at": "t1",
+             "subject": {"type": "Pull", "state": "open"}},
+            {"id": 8, "repository": {"full_name": "me/repo"}, "updated_at": "t2",
+             "subject": {"type": "Commit"}},
+            {"id": 9, "repository": {"full_name": "me/other"}, "updated_at": "t3",
+             "subject": {"type": "Issue", "state": "open"}}
+        ]"#;
+        let (forge_url, forge_requests) =
+            crate::precheck::tests::serve(vec![("200 OK", feed), ("200 OK", "{}")]);
+        let dir = tempfile::tempdir().unwrap();
+        let config = json!({ "forge": { "kind": "gitea", "token": "t", "url": forge_url, "repos": {
+            "me/repo": { "enabled": true, "tasks": ["respond"] },
+            "me/other": { "enabled": true, "tasks": ["respond"] },
+        } } });
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let store = Arc::new(SettingsStore::load(dir.path().join("config.json")).unwrap());
+        let pending = crate::events::Pending::new();
+        let addr = spawn(
+            "127.0.0.1:0".parse().unwrap(),
+            Shared::new(),
+            store,
+            pending.clone(),
+            Arc::new(Deliveries::load(dir.path().join("deliveries.json"))),
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let unqueue =
+            |row: serde_json::Value| request(addr, "POST", "/api/unqueue", &row.to_string());
+
+        let asked = json!({ "task": "docs", "repo": "me/repo" });
+        let response = request(addr, "POST", "/api/run", &asked.to_string());
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        pending.push(ForgeKind::Gitea, "me/repo".into());
+        let value = body_json(&request(addr, "GET", "/api/status", ""));
+        let (requested, notified) = (value["requested"][0].clone(), value["notified"][0].clone());
+
+        // Another pair, or the same one on another forge, is nobody's row.
+        let other = json!({ "forge": "gitea", "repo": "me/repo", "task": "bump" });
+        assert!(unqueue(other).starts_with("HTTP/1.1 404"));
+        let other = json!({ "forge": "github", "repo": "me/repo" });
+        assert!(unqueue(other).starts_with("HTTP/1.1 404"));
+
+        let response = unqueue(requested.clone());
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(
+            body_json(&response),
+            json!({ "canceled": true, "read": null })
+        );
+        assert!(pending.requests().is_empty());
+        assert!(unqueue(requested).starts_with("HTTP/1.1 404"));
+        assert_eq!(pending.activity().len(), 1);
+
+        let response = unqueue(notified.clone());
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(body_json(&response), json!({ "canceled": true, "read": 1 }));
+        assert!(pending.is_empty());
+        // The repository's PR thread, and not its commit thread or the other
+        // repository's issue.
+        let asked: Vec<String> = forge_requests
+            .join()
+            .unwrap()
+            .iter()
+            .map(|request| request.lines().next().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                "GET /api/v1/notifications HTTP/1.1",
+                "PATCH /api/v1/notifications/threads/7 HTTP/1.1"
+            ]
+        );
+        assert!(unqueue(notified.clone()).starts_with("HTTP/1.1 404"));
+
+        // A forge that can't be asked leaves the row where it was: the turn
+        // is still coming.
+        pending.push(ForgeKind::Gitea, "me/repo".into());
+        let response = unqueue(notified);
+        assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+        assert_eq!(
+            pending.activity(),
+            [(ForgeKind::Gitea, "me/repo".to_owned())]
+        );
+    }
+
+    /// The settings page's button clears every notes file in the workspace
+    /// and says how many there were.
+    #[test]
+    fn notes_are_cleared_on_request() {
+        let (addr, dir) = serve_in_tempdir(&Shared::new());
+        let notes = crate::workspace::notes_path(dir.path(), "gitea", "me/repo", "simplify");
+        crate::workspace::prepare_notes(&notes).unwrap();
+        std::fs::write(&notes, "skip unless master moves\n").unwrap();
+
+        let response = request(addr, "DELETE", "/api/notes", "");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(body_json(&response), json!({ "cleared": 1 }));
+        assert!(!notes.exists());
+        let response = request(addr, "DELETE", "/api/notes", "");
+        assert_eq!(body_json(&response), json!({ "cleared": 0 }));
+        // Only a DELETE clears them.
+        let response = request(addr, "GET", "/api/notes", "");
+        assert!(response.starts_with("HTTP/1.1 405"), "{response}");
     }
 
     /// The health event names the one forge's reading, not a map keyed by

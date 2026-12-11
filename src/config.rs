@@ -242,9 +242,6 @@ pub struct Config {
     pub forge: Forge,
     pub model: String,
     pub turn_timeout: Duration,
-    /// Whether each PR and issue a completed turn opens gets the turn's
-    /// receipt in its description; see `Settings::post_receipts`.
-    pub post_receipts: bool,
     /// Root of the persistent workspace where repositories stay cloned across
     /// turns.
     pub workspace: PathBuf,

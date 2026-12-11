@@ -114,6 +114,18 @@ pub fn resolve(forge: &mut Forge) -> Result<()> {
     Ok(())
 }
 
+/// The login the forge's account is known by: the forge's own once filled
+/// in, else whatever an earlier reading learned for these settings. Never
+/// asks the forge, so None is "not known yet", for callers that would
+/// sooner wait for the main loop's `resolve` than pay for a probe.
+pub fn login(forge: &Forge) -> Option<String> {
+    if !forge.login.is_empty() {
+        return Some(forge.login.clone());
+    }
+    let held = entries();
+    Some(held.get(&key(forge))?.identity.as_ref()?.login.clone())
+}
+
 /// Whether the web UI's forge card can reach its forge, as the dot beside
 /// the URL shows it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]

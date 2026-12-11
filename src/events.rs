@@ -21,6 +21,11 @@
 //! request set), where a comment trigger is satisfied by any unread thread
 //! and would claim a review request only to skip on it.
 //!
+//! A thread that only reports a PR or an issue as merged or closed has
+//! nothing for either to answer. Where the feed says so it is marked read
+//! as it is read, before it can queue a repository or fire a trigger; see
+//! [`drop_settled`].
+//!
 //! With forge commands on, the same feed is also read for comments that ask
 //! the bot for a task by name; see `commands`.
 
@@ -33,8 +38,9 @@ use reqwest::Method;
 use tracing::{info, warn};
 
 use crate::config::{Forge, ForgeKind};
-use crate::precheck::forge_call;
+use crate::precheck::{forge_call, forge_json};
 use crate::settings::SharedSettings;
+use crate::trigger::Trigger;
 
 /// How often the forge's feed is polled. GitHub asks notification pollers
 /// for at most one request a minute, and the others are in no hurry either.
@@ -75,7 +81,7 @@ pub struct Request {
 
 /// The comment a forge command came from: who wrote it, where, and what it
 /// asked the turn to look at.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Focus {
     pub author: String,
     pub url: String,
@@ -135,6 +141,33 @@ impl Pending {
     /// The run-now requests still waiting, oldest first, for the page.
     pub fn requests(&self) -> Vec<Request> {
         self.lock().requested.iter().cloned().collect()
+    }
+
+    /// Take a run-now request off the queue before it gets its turn, as the
+    /// page's cancel asks. Whether it was still waiting: one the runner has
+    /// already taken is a running turn by now, with a cancel of its own.
+    pub fn cancel_request(
+        &self,
+        kind: ForgeKind,
+        repo: &str,
+        task: &str,
+        focus: Option<&Focus>,
+    ) -> bool {
+        let queue = &mut self.lock().requested;
+        let waiting = queue.iter().position(|request| {
+            request.kind == kind
+                && request.repo == repo
+                && request.task == task
+                && request.focus.as_ref() == focus
+        });
+        waiting.is_some_and(|at| queue.remove(at).is_some())
+    }
+
+    /// Take a repository with fresh activity off the queue, likewise.
+    pub fn cancel_activity(&self, kind: ForgeKind, repo: &str) -> bool {
+        let queue = &mut self.lock().activity;
+        let waiting = queue.iter().position(|(k, r)| *k == kind && r == repo);
+        waiting.is_some_and(|at| queue.remove(at).is_some())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -207,6 +240,9 @@ fn watch(store: SharedSettings, pending: SharedPending) -> ! {
         if !queue_activity {
             continue;
         }
+        // Before anything is queued off it: a merge with nothing said is
+        // not activity to wake up for.
+        drop_settled(&forge, &mut feed);
         let current: BTreeMap<(ForgeKind, String), String> = digest(kind, &feed)
             .into_iter()
             .filter(|(repo, _)| forge.repos.contains_key(repo))
@@ -267,7 +303,124 @@ pub struct Thread {
 /// lands on the same feed, which is how a review task gets queued too; its
 /// own trigger then confirms the request.
 pub fn unread(forge: &Forge) -> Result<BTreeMap<String, Vec<Thread>>> {
-    Ok(threads(forge.kind, &feed(forge)?))
+    let mut feed = feed(forge)?;
+    drop_settled(forge, &mut feed);
+    Ok(threads(forge.kind, &feed))
+}
+
+/// Mark read every unread thread about a PR or an issue on the repository,
+/// and say how many there were: what cancelling its queued notification
+/// from the page comes to, since the threads are what would give the
+/// repository a turn again at the next draw. A review request is not
+/// withdrawn by this — the forge still lists the bot as a reviewer.
+pub fn dismiss(forge: &Forge, repo: &str) -> Result<usize> {
+    let unread = unread(forge)?;
+    let threads: Vec<&Thread> = unread
+        .get(repo)
+        .into_iter()
+        .flatten()
+        .filter(|thread| thread.subject != Subject::Other)
+        .collect();
+    for thread in &threads {
+        mark_read(forge, repo, &thread.id);
+    }
+    Ok(threads.len())
+}
+
+/// Take off `feed` the entries with nothing to answer, marking each read so
+/// it is gone from the forge's feed too: a thread that only reports its PR
+/// or issue as merged or closed, on a repository where a task would
+/// otherwise have been given a turn to find that out. Merging one of the
+/// bot's PRs is the commonest thing that happens to it, and each one used to
+/// cost a `respond` turn that read its notes, listed the open PRs, and
+/// skipped.
+///
+/// Threads nothing here answers for are left exactly as they are, read or
+/// unread: the account's feed is not the runner's to tidy beyond the threads
+/// it would have spent a turn on.
+fn drop_settled(forge: &Forge, feed: &mut serde_json::Value) {
+    let Some(entries) = feed.as_array_mut() else {
+        return;
+    };
+    entries.retain(|entry| {
+        let (Some(repo), Some(id)) = (repo_of(forge.kind, entry), thread_id(entry)) else {
+            return true;
+        };
+        if !answered(forge, repo, subject(forge.kind, entry)) || !settled(forge, repo, entry) {
+            return true;
+        }
+        info!(
+            "nothing to answer on {repo}'s {} \"{}\"; marking its notification read",
+            entry["subject"]["state"].as_str().unwrap_or_default(),
+            entry["subject"]["title"].as_str().unwrap_or_default()
+        );
+        mark_read(forge, repo, &id);
+        false
+    });
+}
+
+/// Whether a task on for the repository takes its turns from threads about
+/// `subject`.
+fn answered(forge: &Forge, repo: &str, subject: Subject) -> bool {
+    let wanted = match subject {
+        Subject::Pr => Trigger::PrComment,
+        Subject::Issue => Trigger::IssueComment,
+        Subject::Other => return false,
+    };
+    forge
+        .repos
+        .get(repo)
+        .into_iter()
+        .flatten()
+        .any(|task| crate::trigger::triggers(task).contains(&wanted))
+}
+
+/// What a feed entry says about its PR or issue being over.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Closing {
+    /// Still open, or the feed doesn't say: only Gitea's names the state of
+    /// what a thread is about. A thread like any other.
+    No,
+    /// Merged or closed, with no comment on it.
+    Silent,
+    /// Merged or closed, and this comment is the newest on it.
+    After(u64),
+}
+
+fn closing(entry: &serde_json::Value) -> Closing {
+    let subject = &entry["subject"];
+    if !matches!(subject["state"].as_str(), Some("closed" | "merged")) {
+        return Closing::No;
+    }
+    match subject["latest_comment_url"].as_str().unwrap_or_default() {
+        "" => Closing::Silent,
+        // Something other than an issue comment is something to read.
+        url => crate::commands::comment_id(url).map_or(Closing::No, Closing::After),
+    }
+}
+
+/// Whether a thread has nothing left to answer: its PR or issue is merged or
+/// closed, and nobody but the bot had the last word on it. A comment made
+/// while closing — "merged, but please follow up on X" — is someone else's
+/// last word, and keeps the thread. Costs one request for a thread with
+/// comments, none otherwise; a comment that can't be read, or an account
+/// whose login isn't known yet, keeps the thread too.
+fn settled(forge: &Forge, repo: &str, entry: &serde_json::Value) -> bool {
+    match closing(entry) {
+        Closing::No => false,
+        Closing::Silent => true,
+        Closing::After(id) => {
+            let Some(login) = crate::identity::login(forge) else {
+                return false;
+            };
+            let path = format!("repos/{repo}/issues/comments/{id}");
+            forge_json(forge, &path, &path, "").is_ok_and(|comment| {
+                comment["user"]["login"]
+                    .as_str()
+                    .is_some_and(|author| author.eq_ignore_ascii_case(&login))
+            })
+        }
+    }
 }
 
 /// Mark read the threads a turn was shown, now that it has answered for
@@ -461,6 +614,132 @@ mod tests {
         pending.request(asked("#2"));
         pending.request(asked("#1"));
         assert_eq!(pending.requests(), [asked("#1"), asked("#2")]);
+    }
+
+    /// A waiting turn is taken off its queue by what the page shows of it,
+    /// and only that one: the same pair asked for by another comment stays,
+    /// and one the runner already took is not there to cancel.
+    #[test]
+    fn a_waiting_turn_can_be_cancelled() {
+        let pending = Pending::new();
+        let asked = |url: &str| Focus {
+            author: "me".into(),
+            url: url.into(),
+            text: String::new(),
+        };
+        let request = |task: &'static str, focus: Option<Focus>| Request {
+            kind: ForgeKind::Github,
+            repo: "me/a".into(),
+            task,
+            focus,
+        };
+        pending.request(request("docs", None));
+        pending.request(request("docs", Some(asked("#1"))));
+        pending.request(request("bump", None));
+        assert!(!pending.cancel_request(ForgeKind::Gitea, "me/a", "docs", None));
+        assert!(!pending.cancel_request(ForgeKind::Github, "me/b", "docs", None));
+        assert!(!pending.cancel_request(ForgeKind::Github, "me/a", "docs", Some(&asked("#2"))));
+        assert!(pending.cancel_request(ForgeKind::Github, "me/a", "docs", None));
+        assert!(!pending.cancel_request(ForgeKind::Github, "me/a", "docs", None));
+        assert_eq!(
+            pending.requests(),
+            [request("docs", Some(asked("#1"))), request("bump", None)]
+        );
+        assert!(pending.cancel_request(ForgeKind::Github, "me/a", "docs", Some(&asked("#1"))));
+
+        pending.push(ForgeKind::Github, "me/a".into());
+        pending.push(ForgeKind::Github, "me/b".into());
+        assert!(!pending.cancel_activity(ForgeKind::Gitea, "me/a"));
+        assert!(pending.cancel_activity(ForgeKind::Github, "me/a"));
+        assert!(!pending.cancel_activity(ForgeKind::Github, "me/a"));
+        assert_eq!(pending.activity(), [(ForgeKind::Github, "me/b".to_owned())]);
+    }
+
+    /// Only a feed that names the state of what a thread is about can say
+    /// the thread is over, and a newest event that isn't an issue comment
+    /// (a review, say) is still something to read.
+    #[test]
+    fn a_thread_is_closing_only_when_the_feed_says_so() {
+        let entry = |state: &str, comment: &str| json!({"subject": {"type": "Pull", "state": state, "latest_comment_url": comment}});
+        let comment = "https://git.example.com/api/v1/repos/me/a/issues/comments/41";
+        assert_eq!(closing(&entry("merged", "")), Closing::Silent);
+        assert_eq!(closing(&entry("closed", "")), Closing::Silent);
+        assert_eq!(closing(&entry("closed", comment)), Closing::After(41));
+        assert_eq!(closing(&entry("open", "")), Closing::No);
+        assert_eq!(closing(&entry("open", comment)), Closing::No);
+        let review = "https://git.example.com/api/v1/repos/me/a/pulls/3/reviews/9";
+        assert_eq!(closing(&entry("merged", review)), Closing::No);
+        // GitHub's subject carries no state, and a GitLab todo no subject.
+        assert_eq!(
+            closing(&json!({"subject": {"type": "PullRequest"}})),
+            Closing::No
+        );
+        assert_eq!(
+            closing(&json!({"target_type": "MergeRequest"})),
+            Closing::No
+        );
+    }
+
+    /// A merge or a close with nothing said — or nothing since the bot's own
+    /// last comment — is marked read off the feed instead of costing a turn.
+    /// Someone else's last word keeps the thread, as does a repository where
+    /// no task would have answered it: those threads aren't the runner's.
+    #[test]
+    fn a_thread_with_nothing_to_answer_is_marked_read_unasked() {
+        let comment =
+            |id: u64| format!("https://git.example.com/api/v1/repos/me/a/issues/comments/{id}");
+        let entry = |id: u64, repo: &str, kind: &str, state: &str, comment: String| {
+            json!({"id": id, "repository": {"full_name": repo}, "updated_at": "t1",
+                "subject": {"type": kind, "state": state, "title": "x",
+                    "latest_comment_url": comment}})
+        };
+        let mut feed = json!([
+            entry(1, "me/a", "Pull", "merged", String::new()),
+            entry(2, "me/a", "Issue", "closed", comment(20)),
+            entry(3, "me/a", "Pull", "merged", comment(30)),
+            entry(4, "me/a", "Pull", "open", String::new()),
+            entry(5, "me/off", "Pull", "merged", String::new()),
+            entry(6, "me/a", "Commit", "closed", String::new()),
+        ]);
+        let (url, requests) = crate::precheck::tests::serve(vec![
+            ("200 OK", "{}"),
+            ("200 OK", r#"{"user": {"login": "Bot"}}"#),
+            ("200 OK", "{}"),
+            ("200 OK", r#"{"user": {"login": "someone"}}"#),
+        ]);
+        let tasks = |tasks: &[&str]| tasks.iter().map(|task| (*task).to_owned()).collect();
+        let forge = Forge {
+            login: "bot".into(),
+            repos: BTreeMap::from([
+                ("me/a".to_owned(), tasks(&["respond"])),
+                ("me/off".to_owned(), tasks(&["docs", "review"])),
+            ]),
+            ..Forge::test(ForgeKind::Gitea, &url)
+        };
+        drop_settled(&forge, &mut feed);
+
+        let left: Vec<u64> = feed
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["id"].as_u64())
+            .collect();
+        assert_eq!(left, [3, 4, 5, 6]);
+        let requests: Vec<String> = requests
+            .join()
+            .unwrap()
+            .iter()
+            .map(|request| request.lines().next().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                "PATCH /api/v1/notifications/threads/1 HTTP/1.1",
+                "GET /api/v1/repos/me/a/issues/comments/20 HTTP/1.1",
+                "PATCH /api/v1/notifications/threads/2 HTTP/1.1",
+                "GET /api/v1/repos/me/a/issues/comments/30 HTTP/1.1",
+            ]
+        );
     }
 
     #[test]

@@ -26,8 +26,11 @@ Until that restart, though, the clone keeps the local branches earlier turns
 left in it. Before you start anything, list the ones that were never pushed:
 
 ```sh
-git branch --no-color -vv | grep -v '\[origin/'
+rtk proxy git branch --no-color -vv | grep -v '\[origin/'
 ```
+
+(`rtk proxy`, because the compressed listing leaves out the upstream column the
+filter reads; without `rtk` on the PATH, drop the prefix.)
 
 Each is work on this repository that an earlier turn finished but could not
 deliver — a push the forge refused, say. Resume it rather than redo it: if the
@@ -42,6 +45,12 @@ should know — what you covered, what you ruled out and why, tools or
 environment quirks you hit — whether or not you changed anything on the forge.
 Keep it under 60 lines and drop what has gone stale rather than appending to
 it. Never put a secret in it.
+
+The notes say what was looked at and what came of it, not whether the next turn
+should run: the runner decides when this task gets a turn here. Never write
+"skip unless the default branch moves" or the like, and don't take such a line
+in the notes you were left as a reason to skip. A default branch that hasn't
+moved is not by itself a reason either: look where earlier turns didn't.
 
 <!-- codegraph -->
 Prefer the `codegraph_explore` tool over grep/find/broad file reads when
@@ -196,7 +205,7 @@ the user decide what to do.
     bump
 
 ## "simplify"
-<!-- trigger: random -->
+<!-- trigger: push -->
 
 - Search for dead code and remove it
 - Search for implementations that could be simplified
@@ -204,8 +213,7 @@ the user decide what to do.
 - Look for real complexity to remove — a shorter, clearer implementation, a
   redundant abstraction collapsed, a duplicated code path unified. Cosmetic
   tidying is not simplification; skip the turn if that is all you find
-- Start searching at recently changed code to minimize covering the same ground
-  repeatedly
+- Any part of the codebase is yours to look at, not only what changed lately
 - If you find a feature that's probably not worth the weight of its complexity,
   then open an issue for the user to decide whether to delete it.
 - Always include the non-test lines added/removed in the PR description.
@@ -217,11 +225,12 @@ the user decide what to do.
   AGENTS.md
 
 ## "roleplay"
-<!-- trigger: random -->
+<!-- trigger: daily -->
 
 - Attempt to run the software as a user typically would and fix any issues you
   encounter
 - Run the test suite and fix any failures
+- Any part of the software is yours to try, not only what changed lately
 
 ## "benchmark"
 <!-- trigger: random -->
@@ -318,10 +327,10 @@ count on its own hides failures, skips and tests that never ran. If you ran only
 part of the suite (one module, one filter), say which part, and give the counts
 for what you ran.
 
-The runner may add a turn receipt to the end of the description of a PR or issue
-you opened: a `---` rule, then `**codemine turn receipt**` and its figures. When
-you rewrite such a description, keep the rule and the receipt at the end exactly
-as they were, and never write a receipt yourself.
+The runner adds a turn receipt to the end of the description of each PR or
+issue you opened: a `---` rule, then a `**codemine: <task>**` line and its
+figures. When you rewrite such a description, keep the rule and the receipt at
+the end exactly as they were, and never write a receipt yourself.
 
 When you run the project itself (a server, a daemon, a CLI that keeps state),
 give it a scratch home —

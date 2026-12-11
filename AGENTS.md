@@ -4,7 +4,7 @@
 
 Everything that must survive the container lives in the workspace volume:
 settings, the CLIProxyAPI config and login, `ledger.json`, `deliveries.json`,
-`notes/`, `signing/id_ed25519`, and the user's `tasks.md`.
+`heads.json`, `notes/`, `signing/id_ed25519`, and the user's `tasks.md`.
 Repository clones live there too but are recloned fresh on every start, so one
 runner owns a workspace: a second runner pointed at the same one refuses to
 start rather than clearing the clones and turn logs the first is using.
@@ -17,6 +17,11 @@ leftover `scratch/`, then clones of repositories that are no longer enabled
 clones, least recently used first. It never deletes the codegraph index. It
 stops as soon as free space is back above the floor. If that still isn't
 enough, turns are held with a blocker until space is freed by hand.
+
+Each clone is indexed with codegraph before its turn, unless it has more than
+20,000 tracked files: past that the index costs more than it saves. A sync that
+finds the index locked waits up to a minute for whatever holds it rather than
+rebuilding, and a turn whose clone has no current index isn't told to use one.
 
 ### Proxy
 
@@ -53,6 +58,12 @@ token counts approximate.
   warning.
 - `POST /api/run` with `{"task": "docs", "repo": "owner/name"}` queues a turn
   even if the task is off for that repository.
+- A queued turn can be cancelled from its row, like the running one. One asked
+  for by name just leaves the queue. One a forge notification queued also has
+  that repository's unread PR and issue threads marked read, since they would
+  start the same turn at the next draw; a pending review request is not
+  withdrawn by that and still gets its `review` turn. `POST /api/unqueue`
+  takes the row as `/api/status` lists it under `requested` or `notified`.
 - `codemine --once --task docs --repo owner/name` runs exactly that turn and
   exits.
 
@@ -92,8 +103,8 @@ opened since the turn started, on the turn's repository and on every other
 enabled one; all of them count as that turn's. Open ones are rechecked about
 hourly until merged or closed, and the outcome is kept in `deliveries.json`.
 
-Each delivery gets one turn receipt from the turn that opened it, naming the
-task and the repository the turn ran on. The runner
+Each delivery gets one turn receipt from the turn that opened it, titled
+`codemine: <task>`; there is no setting for it. The runner
 (not the agent) appends it to the PR's or issue's description, below a rule,
 rather than commenting, so it notifies nobody. An agent that later rewrites the
 description is told to carry the receipt over.
@@ -111,7 +122,10 @@ stripped from the prompt. A task with no such line is `random`.
 
 - `pr_comment`, `issue_comment`: an unread notification thread on one of the
   repository's PRs or issues (`respond` has both). A thread about anything
-  else, a commit or a release, triggers nothing.
+  else, a commit or a release, triggers nothing. Neither does one that only
+  says its PR or issue was merged or closed, with no comment since the bot's
+  own last: the runner marks it read without a turn. Only Gitea's feed names
+  the state, so on GitHub and GitLab such a thread still gets its turn.
 - `pr_review`: an open PR the bot is a pending requested reviewer on
   (`review`). Submitting a review clears the request.
 - `pr_conflict`: one of the bot's own open PRs conflicts with its base
@@ -122,9 +136,12 @@ stripped from the prompt. A task with no such line is `random`.
   Issues assigned to the bot are `respond`'s and left out. Who had the last
   word is remembered per issue and `updated_at` for the life of the process,
   so a draw pays one comment read per issue that moved.
+- `push`: the repository's default branch is at a commit the task hasn't had a
+  turn at (`simplify`): a push, a merge, the bot's own PRs landing. Several
+  pushes between two draws are one turn.
 - `daily`, `weekly`, `monthly`: 1, 7 or 30 days since the task's last turn on
-  the repository started, whatever became of that turn (`bump` and `audit` are
-  weekly). A task that has never run there is due at once.
+  the repository started, whatever became of that turn (`roleplay` is daily,
+  `bump` and `audit` weekly). A task that has never run there is due at once.
 - `random`: the weighted draw (every other built-in task).
 
 A forge trigger fires once per event. Each thread, PR and issue it reads has a
@@ -136,6 +153,13 @@ behind (a backlog `triage` stopped short of) fires once more, and a turn that
 failed, timed out or was cancelled is retried. What a task has passed on is
 kept per task and repository, in memory only: after a restart everything still
 on the forge fires once again.
+
+`push` differs on both counts, because a default branch never leaves the
+forge. A turn that changed something has answered for the commit as much as
+one that skipped, so a push gets one turn rather than turn after turn for as
+long as each finds something; and the commit is kept in `heads.json`, so a
+restart doesn't give every `push` task a turn on every repository. A workspace
+with no `heads.json` yet does exactly that, once.
 
 After a completed or skipped turn the runner marks read the unread threads
 the task's comment triggers showed it when the turn began, so a thread gets
@@ -156,6 +180,12 @@ ignores it. Forge and timed triggers never rest.
 Each (task, repository) has `notes/<forge>/<owner>/<repo>/<task>.md`. The agent
 reads it before starting and rewrites it before signing off. After each turn
 the file is cut to its first 8 KiB of whole lines.
+
+Notes are for what a turn covered and found. Whether the next turn runs is the
+runner's call, so the prompt tells the agent not to leave "skip unless the
+branch moves" behind, nor to obey one it finds. The settings page can clear
+every notes file at once (`DELETE /api/notes`), after which each task's next
+turn on each repository starts as its first did.
 
 ### Drawing turns
 

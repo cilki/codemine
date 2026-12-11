@@ -4,9 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -33,6 +33,16 @@ const CLONE_FILTER: &str = "blob:none";
 const CODEGRAPH_SYNC_TIMEOUT: Duration = Duration::from_secs(600);
 /// The first index of a big repository is slow.
 const CODEGRAPH_INIT_TIMEOUT: Duration = Duration::from_secs(1800);
+/// How long a sync that found the index locked waits before trying again,
+/// and for how long it keeps trying. Whatever holds the lock is a sync of
+/// its own (codegraph's daemon, bringing the index forward over the checkout
+/// the runner just made), which on anything but a first index is seconds.
+const CODEGRAPH_LOCK_RETRY: Duration = Duration::from_secs(5);
+const CODEGRAPH_LOCK_WAIT: Duration = Duration::from_secs(60);
+/// The most tracked files a clone is indexed at. Past this the index costs
+/// more than it saves: nixpkgs (54,000 files) took nine minutes to index on
+/// every restart, for a graph of package expressions no turn asked about.
+const CODEGRAPH_MAX_FILES: usize = 20_000;
 
 /// Where a repository lives in the workspace; `repo` is `<owner>/<repo>`.
 pub fn repo_dir(root: &Path, forge_slug: &str, repo: &str) -> PathBuf {
@@ -62,10 +72,44 @@ pub const NOTES_CAP: usize = 8 * 1024;
 /// the clones (`clear_clones` only takes the forge directories), and per task
 /// so that each one reads only what its own predecessors learned.
 pub fn notes_path(root: &Path, forge_slug: &str, repo: &str, task: &str) -> PathBuf {
-    root.join("notes")
+    root.join(NOTES)
         .join(forge_slug)
         .join(repo)
         .join(format!("{task}.md"))
+}
+
+/// The directory of the workspace every [`notes_path`] is under.
+const NOTES: &str = "notes";
+
+/// Remove every notes file in the workspace, for every task on every
+/// repository, and say how many there were: each task's next turn then
+/// starts as its first did. The directories stay, so a turn that is running
+/// meanwhile still has where to write the notes it leaves.
+pub fn clear_notes(root: &Path) -> Result<usize> {
+    fn clear(dir: &Path) -> Result<usize> {
+        let failed = || format!("failed to clear {}", dir.display());
+        let mut cleared = 0;
+        for entry in std::fs::read_dir(dir).with_context(failed)? {
+            let path = entry.with_context(failed)?.path();
+            // Not followed: a symlink left here is removed, not what it
+            // points at.
+            if path.symlink_metadata().with_context(failed)?.is_dir() {
+                cleared += clear(&path)?;
+            } else {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("failed to remove {}", path.display()))?;
+                cleared += 1;
+            }
+        }
+        Ok(cleared)
+    }
+    let notes = root.join(NOTES);
+    match notes.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => clear(&notes),
+        Ok(_) => bail!("{} is not a directory", notes.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", notes.display())),
+    }
 }
 
 /// Make the directory a notes file goes in, owner-only like the turn logs:
@@ -314,8 +358,15 @@ pub fn hold(workspace: &Path) -> Result<File> {
 
 /// Make the repository's clone at `dir` (its [`repo_dir`]) exist, current,
 /// and indexed. A broken clone is thrown away and recloned; codegraph is
-/// best-effort and never fails the turn.
-pub fn prepare(workspace: &Path, forge: &Forge, repo: &str, dir: &Path, log: &File) -> Result<()> {
+/// best-effort and never fails the turn, so what comes back is whether the
+/// clone has a current index for the agent to explore.
+pub fn prepare(
+    workspace: &Path,
+    forge: &Forge,
+    repo: &str,
+    dir: &Path,
+    log: &File,
+) -> Result<bool> {
     let url = clone_url(forge, repo);
     if dir.join(".git").exists() {
         if let Err(err) = update(workspace, &url, dir, log) {
@@ -325,8 +376,7 @@ pub fn prepare(workspace: &Path, forge: &Forge, repo: &str, dir: &Path, log: &Fi
     } else {
         reclone(workspace, &url, dir, log)?;
     }
-    codegraph(dir, log);
-    Ok(())
+    Ok(codegraph(workspace, dir, log))
 }
 
 /// Where a repository is cloned from. The runner builds it from the forge's
@@ -739,35 +789,143 @@ fn remove_codegraph_index(dir: &Path) -> Result<()> {
 }
 
 /// Keep the repository's codegraph index current so the agent can explore it
-/// through the `codegraph_explore` tool instead of reading files. On failure
-/// the turn still runs; the agent falls back to normal exploration.
-fn codegraph(dir: &Path, log: &File) {
+/// through the `codegraph_explore` tool instead of reading files, and say
+/// whether it is. On failure the turn still runs; the agent falls back to
+/// normal exploration, and isn't told to prefer an index that isn't there.
+///
+/// A clone past [`CODEGRAPH_MAX_FILES`] is not indexed at all.
+fn codegraph(workspace: &Path, dir: &Path, log: &File) -> bool {
     if !codegraph_available() {
-        return;
+        return false;
     }
-    let run = |args: &[&str], timeout| {
-        run_logged(
-            Command::new("codegraph").args(args).current_dir(dir),
-            timeout,
-            log,
-        )
-    };
+    match git_stdout(workspace, dir, &["ls-files", "-z"]) {
+        Ok(files) => {
+            let files = files.matches('\0').count();
+            if files > CODEGRAPH_MAX_FILES {
+                let skipped = format!(
+                    "codemine: not indexing {files} tracked files with codegraph \
+                     (over {CODEGRAPH_MAX_FILES})\n"
+                );
+                // The turn log is where a reader looks for why a turn had no
+                // index; failing to say so there is not worth more than this.
+                let mut out = log;
+                if let Err(err) = out
+                    .seek(SeekFrom::End(0))
+                    .and_then(|_| out.write_all(skipped.as_bytes()))
+                {
+                    warn!("failed to write to the turn log: {err}");
+                }
+                return false;
+            }
+        }
+        // Not knowing the size is no reason to go without an index.
+        Err(err) => warn!("failed to count the files in {}: {err:#}", dir.display()),
+    }
+    bring_index_forward(
+        dir,
+        |args| {
+            let timeout = match args {
+                ["sync"] => CODEGRAPH_SYNC_TIMEOUT,
+                _ => CODEGRAPH_INIT_TIMEOUT,
+            };
+            let from = log.metadata().map_or(0, |meta| meta.len());
+            run_logged(
+                Command::new("codegraph").args(args).current_dir(dir),
+                timeout,
+                log,
+            )
+            .map_err(|err| IndexFailure {
+                locked: lock_contended(&written_since(log, from)),
+                err,
+            })
+        },
+        std::thread::sleep,
+    )
+}
+
+/// A codegraph command that failed, and whether it said the index was
+/// locked by another process — which is a reason to wait, where anything
+/// else is a reason to rebuild.
+struct IndexFailure {
+    err: anyhow::Error,
+    locked: bool,
+}
+
+/// `codegraph sync` the index in `dir`, or `codegraph init` one where there
+/// is none, through `run`. Whether the clone ends up with a current index.
+///
+/// A sync that fails usually means a corrupt or outdated index, which is
+/// rebuilt from scratch. One that fails on the index's lock means nothing of
+/// the kind: something else is writing the index this moment. Reading that
+/// as corruption deleted a healthy index out from under whatever held the
+/// lock, and the `init` that followed failed on the same lock, leaving the
+/// repository with a partial index for the rest of the process. So a locked
+/// sync is retried for [`CODEGRAPH_LOCK_WAIT`] instead, and if the lock
+/// outlasts that the index is left alone and the turn runs without it.
+fn bring_index_forward(
+    dir: &Path,
+    mut run: impl FnMut(&[&str]) -> Result<(), IndexFailure>,
+    wait: impl Fn(Duration),
+) -> bool {
     if codegraph_indexed(dir) {
-        match run(&["sync"], CODEGRAPH_SYNC_TIMEOUT) {
-            Ok(()) => return,
-            // A failing sync usually means a corrupt or outdated index;
-            // rebuild it from scratch.
-            Err(err) => {
-                warn!("codegraph sync failed ({err:#}); reindexing");
-                if let Err(err) = remove_codegraph_index(dir) {
-                    warn!("failed to remove stale index: {err:#}");
-                    return;
+        let mut waited = Duration::ZERO;
+        loop {
+            match run(&["sync"]) {
+                Ok(()) => return true,
+                Err(failure) if failure.locked && waited < CODEGRAPH_LOCK_WAIT => {
+                    wait(CODEGRAPH_LOCK_RETRY);
+                    waited += CODEGRAPH_LOCK_RETRY;
+                }
+                Err(failure) if failure.locked => {
+                    warn!(
+                        "the codegraph index in {} is still locked after {}s ({:#}); \
+                         running the turn unindexed",
+                        dir.display(),
+                        waited.as_secs(),
+                        failure.err
+                    );
+                    return false;
+                }
+                Err(failure) => {
+                    warn!("codegraph sync failed ({:#}); reindexing", failure.err);
+                    if let Err(err) = remove_codegraph_index(dir) {
+                        warn!("failed to remove stale index: {err:#}");
+                        return false;
+                    }
+                    break;
                 }
             }
         }
     }
-    if let Err(err) = run(&["init", "--yes"], CODEGRAPH_INIT_TIMEOUT) {
-        warn!("codegraph init failed ({err:#}); running the turn unindexed");
+    match run(&["init", "--yes"]) {
+        Ok(()) => true,
+        Err(failure) => {
+            warn!(
+                "codegraph init failed ({:#}); running the turn unindexed",
+                failure.err
+            );
+            false
+        }
+    }
+}
+
+/// Whether what a failed codegraph command printed blames the index's lock:
+/// "Sync could not acquire the file lock", "database is locked by another
+/// process". Its exit status says only that it failed.
+fn lock_contended(said: &str) -> bool {
+    said.to_ascii_lowercase().contains("lock")
+}
+
+/// What was appended to the turn log past `from`, lossily decoded and capped
+/// at what an error message could run to. Read at an offset of its own, so
+/// the handle's position — which the children writing to the log share — is
+/// left where it was.
+fn written_since(log: &File, from: u64) -> String {
+    let len = log.metadata().map_or(from, |meta| meta.len());
+    let mut said = vec![0; len.saturating_sub(from).min(64 * 1024) as usize];
+    match log.read_exact_at(&mut said, from) {
+        Ok(()) => String::from_utf8_lossy(&said).into_owned(),
+        Err(_) => String::new(),
     }
 }
 
@@ -936,6 +1094,151 @@ mod tests {
         assert!(!codegraph.join("codegraph.db-wal").exists());
         assert!(codegraph.join(".gitignore").exists());
         assert!(codegraph.join("daemon.log").exists());
+    }
+
+    /// A sync that found the index locked says nothing about the index: it
+    /// is retried until whatever holds the lock is done, and an index that
+    /// stays locked is left where it is rather than rebuilt. Only a sync
+    /// that failed some other way has the index thrown away and made again.
+    #[test]
+    fn a_locked_index_is_waited_for_and_never_rebuilt() {
+        let failure = |locked| IndexFailure {
+            err: anyhow::anyhow!("codegraph exited with exit status: 1"),
+            locked,
+        };
+        let indexed = || {
+            let root = tempfile::tempdir().unwrap();
+            let codegraph = root.path().join(".codegraph");
+            std::fs::create_dir_all(&codegraph).unwrap();
+            std::fs::write(codegraph.join("codegraph.db"), "index").unwrap();
+            root
+        };
+        // What was run, and how long was waited between, for one sequence of
+        // answers to the commands.
+        let run = |root: &Path, mut answers: Vec<Result<(), IndexFailure>>| {
+            let ran = std::cell::RefCell::new(Vec::new());
+            let waited = std::cell::Cell::new(Duration::ZERO);
+            answers.reverse();
+            let current = bring_index_forward(
+                root,
+                |args| {
+                    ran.borrow_mut().push(args.join(" "));
+                    answers.pop().expect("an unexpected command")
+                },
+                |pause| waited.set(waited.get() + pause),
+            );
+            (current, ran.into_inner(), waited.get())
+        };
+
+        // Locked once, then free: one retry, and the index is current.
+        let root = indexed();
+        let (current, ran, waited) = run(root.path(), vec![Err(failure(true)), Ok(())]);
+        assert!(current);
+        assert_eq!(ran, ["sync", "sync"]);
+        assert_eq!(waited, CODEGRAPH_LOCK_RETRY);
+        assert!(codegraph_indexed(root.path()));
+
+        // Locked for good: given up on after the wait, index untouched and
+        // no init attempted against it.
+        let root = indexed();
+        let tries = (CODEGRAPH_LOCK_WAIT.as_secs() / CODEGRAPH_LOCK_RETRY.as_secs()) as usize + 1;
+        let answers = (0..tries).map(|_| Err(failure(true))).collect();
+        let (current, ran, waited) = run(root.path(), answers);
+        assert!(!current);
+        assert_eq!(ran, vec!["sync"; tries]);
+        assert_eq!(waited, CODEGRAPH_LOCK_WAIT);
+        assert!(codegraph_indexed(root.path()));
+
+        // Failed some other way: rebuilt from scratch.
+        let root = indexed();
+        let (current, ran, waited) = run(root.path(), vec![Err(failure(false)), Ok(())]);
+        assert!(current);
+        assert_eq!(ran, ["sync", "init --yes"]);
+        assert_eq!(waited, Duration::ZERO);
+        assert!(!codegraph_indexed(root.path()));
+
+        // No index yet: made, and a failure to make one is an unindexed turn.
+        let root = tempfile::tempdir().unwrap();
+        let (current, ran, _) = run(root.path(), vec![Ok(())]);
+        assert!(current);
+        assert_eq!(ran, ["init --yes"]);
+        let (current, _, _) = run(root.path(), vec![Err(failure(false))]);
+        assert!(!current);
+    }
+
+    /// The lock is recognized by what codegraph printed about it, read back
+    /// from where the command started writing in the turn log.
+    #[test]
+    fn a_failed_sync_is_read_back_from_the_turn_log() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("1.log");
+        let mut log = File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        log.write_all(b"HEAD is now at d4504ad unlock the door\n")
+            .unwrap();
+        let from = log.metadata().unwrap().len();
+        assert_eq!(written_since(&log, from), "");
+        log.write_all(
+            "\u{2717} Failed to sync: Sync could not acquire the file lock; retry when the \
+             index is available. CodeGraph database is locked by another process (PID 46609).\n"
+                .as_bytes(),
+        )
+        .unwrap();
+        let said = written_since(&log, from);
+        assert!(said.starts_with('\u{2717}'), "{said}");
+        assert!(lock_contended(&said));
+        // Reading it back moved nothing: the next write still lands at the end.
+        log.write_all(b"after").unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .ends_with("(PID 46609).\nafter")
+        );
+
+        assert!(!lock_contended(
+            "Failed to sync: database disk image is malformed"
+        ));
+        assert!(!lock_contended(""));
+    }
+
+    /// Clearing the notes takes every task's file on every repository and
+    /// leaves the directories, so a running turn can still write its own;
+    /// nothing else in the workspace is touched.
+    #[test]
+    fn clearing_the_notes_takes_the_files_and_leaves_the_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path();
+        assert_eq!(clear_notes(ws).unwrap(), 0);
+
+        let notes: Vec<PathBuf> = [
+            ("owner/a", "simplify"),
+            ("owner/a", "docs"),
+            ("owner/b", "docs"),
+        ]
+        .iter()
+        .map(|(repo, task)| notes_path(ws, "gitea", repo, task))
+        .collect();
+        for path in &notes {
+            prepare_notes(path).unwrap();
+            std::fs::write(path, "leads\n").unwrap();
+        }
+        let ledger = ws.join("ledger.json");
+        std::fs::write(&ledger, "{}").unwrap();
+        // A symlink planted among them goes; what it points at stays.
+        std::os::unix::fs::symlink(&ledger, ws.join("notes/gitea/owner/a/link.md")).unwrap();
+
+        assert_eq!(clear_notes(ws).unwrap(), 4);
+        for path in &notes {
+            assert!(!path.exists(), "{}", path.display());
+            assert!(path.parent().unwrap().is_dir());
+        }
+        assert!(ledger.exists());
+        assert_eq!(clear_notes(ws).unwrap(), 0);
     }
 
     /// What the disk-space guard clears out of a clone: its ignored build

@@ -188,6 +188,30 @@ fn login(forge: &Forge) -> Result<&str> {
     }
 }
 
+/// The commit the repository's default branch is at, which is the `push`
+/// trigger's one item: a push, a merge, anything that moves the branch gives
+/// it a new one. One request, for one row of the commit listing.
+pub fn head_sha(forge: &Forge, repo: &str) -> Result<String> {
+    let commits = forge_json(
+        forge,
+        &format!("repos/{repo}/commits?limit=1&stat=false&verification=false&files=false"),
+        &format!("repos/{repo}/commits?per_page=1"),
+        &format!("projects/{}/repository/commits?per_page=1", project(repo)),
+    )?;
+    first_sha(&commits).context("the commit listing named no commit")
+}
+
+/// The first commit's SHA in a listing, under either forge spelling of the
+/// field; None for an empty listing (a repository with no commits yet) or any
+/// other shape.
+fn first_sha(commits: &serde_json::Value) -> Option<String> {
+    let first = commits.as_array()?.first()?;
+    first["sha"]
+        .as_str()
+        .or_else(|| first["id"].as_str())
+        .map(str::to_owned)
+}
+
 /// One page of the repository's open PRs, as every forge spells that listing.
 /// Both PR probes read this same page — `rebase` looks through it for the
 /// bot's own conflicting PRs, `review` for the ones it has been asked
@@ -753,7 +777,7 @@ fn pr_key(pr: &serde_json::Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
 
     use serde_json::json;
@@ -1287,7 +1311,7 @@ mod tests {
     /// A stub forge that answers one request per `(status, body)` it is
     /// given, each on a connection of its own, and hands back what it was
     /// sent.
-    fn serve(
+    pub(crate) fn serve(
         answers: Vec<(&'static str, &'static str)>,
     ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read, Write};
@@ -1329,6 +1353,37 @@ mod tests {
             requests
         });
         (url, requests)
+    }
+
+    #[test]
+    fn first_sha_reads_either_field() {
+        assert_eq!(
+            first_sha(&json!([{"sha": "abc"}, {"sha": "old"}])),
+            Some("abc".to_owned())
+        );
+        assert_eq!(first_sha(&json!([{"id": "abc"}])), Some("abc".to_owned()));
+        assert_eq!(first_sha(&json!([])), None);
+        assert_eq!(first_sha(&json!({"message": "empty repository"})), None);
+    }
+
+    /// The default branch's commit is the newest row of the commit listing,
+    /// asked for alone; a repository with no commits has none to name.
+    #[test]
+    fn the_head_is_the_first_commit_listed() {
+        let (url, requests) = serve(vec![("200 OK", r#"[{"sha": "abc123"}]"#)]);
+        let forge = Forge::test(ForgeKind::Gitea, &url);
+        assert_eq!(head_sha(&forge, "me/repo").unwrap(), "abc123");
+        let requests = requests.join().unwrap();
+        assert!(
+            requests[0].starts_with("GET /api/v1/repos/me/repo/commits?limit=1&"),
+            "{}",
+            requests[0]
+        );
+
+        let (url, requests) = serve(vec![("200 OK", "[]")]);
+        let err = head_sha(&Forge::test(ForgeKind::Gitea, &url), "me/repo").unwrap_err();
+        assert!(format!("{err:#}").contains("named no commit"), "{err:#}");
+        requests.join().unwrap();
     }
 
     /// A receipt reaches Gitea as a read of the description and a PATCH that

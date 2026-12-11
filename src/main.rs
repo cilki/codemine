@@ -87,8 +87,10 @@ fn main() -> Result<()> {
     prompts::install_provider(&prompts::opencode_config_dir(), &store.snapshot().0.proxy)?;
     // What each task has already passed on — a thread, a review request, a
     // conflict it found nothing to do about — so the same event doesn't give
-    // it a second turn. Held in memory: a restart reads the forge afresh.
-    let marks = trigger::Marks::default();
+    // it a second turn. Held in memory: a restart reads the forge afresh,
+    // but for the commits the push tasks answered for, which every
+    // repository would otherwise fire again.
+    let marks = trigger::Marks::load(cli.workspace.join("heads.json"));
     // The PRs and issues turns opened and what became of them: what the page
     // colors each turn's links by.
     let ledger = Arc::new(deliveries::Deliveries::load(
