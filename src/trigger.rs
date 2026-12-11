@@ -41,6 +41,7 @@ use tracing::warn;
 use crate::config::{Forge, ForgeKind};
 use crate::events::{Subject, Thread};
 use crate::precheck::{conflicting_prs, review_requests};
+use crate::workspace::JsonStore;
 
 const DAY_SECS: u64 = 24 * 3600;
 
@@ -191,10 +192,9 @@ pub struct Marks {
     /// as the draw ledger keys its pairs. A `push` item is not among them.
     passed: Mutex<BTreeMap<String, BTreeSet<String>>>,
     /// The default-branch commit a task's last turn on a repository started
-    /// at, under the same keys, for the tasks a push triggers.
-    heads: Mutex<BTreeMap<String, String>>,
-    /// Where `heads` is written back; nowhere for marks made from nothing.
-    file: Option<PathBuf>,
+    /// at, under the same keys, for the tasks a push triggers. Kept in
+    /// memory only for marks made from nothing.
+    heads: JsonStore<BTreeMap<String, String>>,
     /// Who had the last word on each issue probed, keyed by forge,
     /// repository and issue number, with the `updated_at` the answer was
     /// read at. A comment moves `updated_at`, so an answer for the same
@@ -209,10 +209,8 @@ impl Marks {
     /// costs each of those tasks one turn per repository, so an unreadable
     /// one is logged and read as empty rather than failing startup.
     pub fn load(path: PathBuf) -> Marks {
-        let heads = crate::workspace::JsonStore::<BTreeMap<String, String>>::load(path.clone());
         Marks {
-            heads: Mutex::new(std::mem::take(&mut *heads.lock())),
-            file: Some(path),
+            heads: JsonStore::load(path),
             ..Marks::default()
         }
     }
@@ -244,22 +242,19 @@ impl Marks {
         let Some(head) = items.iter().find_map(|item| item.strip_prefix(PUSH_ITEM)) else {
             return;
         };
-        let mut heads = crate::sync::lock(&self.heads);
+        let mut heads = self.heads.lock();
         let key = crate::ledger::key(task, forge, repo);
-        if heads.insert(key, head.to_owned()).as_deref() == Some(head) {
-            return;
-        }
-        if let Some(path) = &self.file
-            && let Err(err) = crate::workspace::write_json(path, &*heads)
-        {
-            warn!("failed to save {}: {err:#}", path.display());
+        if heads.insert(key, head.to_owned()).as_deref() != Some(head) {
+            self.heads.save(&heads);
         }
     }
 
     fn passed(&self, task: &str, forge: ForgeKind, repo: &str, item: &str) -> bool {
         let key = crate::ledger::key(task, forge, repo);
         match item.strip_prefix(PUSH_ITEM) {
-            Some(head) => crate::sync::lock(&self.heads)
+            Some(head) => self
+                .heads
+                .lock()
                 .get(&key)
                 .is_some_and(|answered| answered == head),
             None => crate::sync::lock(&self.passed)

@@ -233,12 +233,16 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
 }
 
 /// A JSON store the runner can rebuild from scratch (the draw ledger, the
-/// deliveries), held behind a lock and written back whole. Losing
-/// one costs only what it remembered, so a file that is missing, unreadable
-/// or malformed is logged and read as the default rather than failing
-/// startup, and a failed write is logged rather than propagated.
+/// deliveries, the commits `push` tasks answered for), held behind a lock
+/// and written back whole. Losing one costs only what it remembered, so a
+/// file that is missing, unreadable or malformed is logged and read as the
+/// default rather than failing startup, and a failed write is logged rather
+/// than propagated.
+#[derive(Default)]
 pub struct JsonStore<T> {
-    path: PathBuf,
+    /// Where the value is written back; nowhere for a store made from
+    /// nothing, which lives in memory only.
+    path: Option<PathBuf>,
     value: Mutex<T>,
 }
 
@@ -256,7 +260,7 @@ impl<T: serde::de::DeserializeOwned + serde::Serialize + Default> JsonStore<T> {
             }
         };
         JsonStore {
-            path,
+            path: Some(path),
             value: Mutex::new(value),
         }
     }
@@ -267,8 +271,10 @@ impl<T: serde::de::DeserializeOwned + serde::Serialize + Default> JsonStore<T> {
 
     /// Write back `value`, the guard [`lock`](Self::lock) handed out.
     pub fn save(&self, value: &T) {
-        if let Err(err) = write_json(&self.path, value) {
-            warn!("failed to save {}: {err:#}", self.path.display());
+        if let Some(path) = &self.path
+            && let Err(err) = write_json(path, value)
+        {
+            warn!("failed to save {}: {err:#}", path.display());
         }
     }
 }

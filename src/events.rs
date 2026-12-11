@@ -196,7 +196,7 @@ fn watch(store: SharedSettings, pending: SharedPending) -> ! {
     // instead of every minute.
     let mut seen: BTreeMap<(ForgeKind, String), String> = BTreeMap::new();
     // The same, per notification thread, for forge commands.
-    let mut threads: BTreeMap<String, String> = BTreeMap::new();
+    let mut thread_stamps: BTreeMap<String, String> = BTreeMap::new();
     let mut failing = false;
     loop {
         std::thread::sleep(POLL_INTERVAL);
@@ -235,7 +235,7 @@ fn watch(store: SharedSettings, pending: SharedPending) -> ! {
         // Commands first: a thread that carried one is cleared and taken off
         // the feed, so it doesn't also queue its repository for feedback.
         if settings.forge_commands {
-            crate::commands::take(&mut forge, &mut feed, &mut threads, &pending);
+            crate::commands::take(&mut forge, &mut feed, &mut thread_stamps, &pending);
         }
         if !queue_activity {
             continue;
@@ -243,10 +243,16 @@ fn watch(store: SharedSettings, pending: SharedPending) -> ! {
         // Before anything is queued off it: a merge with nothing said is
         // not activity to wake up for.
         drop_settled(&forge, &mut feed);
-        let current: BTreeMap<(ForgeKind, String), String> = digest(kind, &feed)
+        // Each repository by its newest stamp. The stamps are RFC 3339
+        // strings from one server and only ever compared to each other, so
+        // string order is time order; they are never parsed.
+        let current: BTreeMap<(ForgeKind, String), String> = threads(kind, &feed)
             .into_iter()
             .filter(|(repo, _)| forge.repos.contains_key(repo))
-            .map(|(repo, stamp)| ((kind, repo), stamp))
+            .filter_map(|(repo, threads)| {
+                let newest = threads.into_iter().map(|thread| thread.stamp).max()?;
+                Some(((kind, repo), newest))
+            })
             .collect();
         for (kind, repo) in fresh(&seen, &current) {
             info!(
@@ -473,24 +479,6 @@ pub fn mark_read(forge: &Forge, repo: &str, thread: &str) {
 /// and GitHub, pending todos on GitLab.
 fn feed(forge: &Forge) -> Result<serde_json::Value> {
     crate::precheck::forge_json(forge, "notifications", "notifications", "todos")
-}
-
-/// Fold a feed into repository → newest stamp. The stamps are RFC 3339
-/// strings from one server and only ever compared to each other, so string
-/// order is time order; they are never parsed.
-fn digest(kind: ForgeKind, feed: &serde_json::Value) -> BTreeMap<String, String> {
-    let mut repos = BTreeMap::new();
-    for item in feed.as_array().map(Vec::as_slice).unwrap_or_default() {
-        let Some(repo) = repo_of(kind, item) else {
-            continue;
-        };
-        let stamp = stamp(kind, item);
-        let newest = repos.entry(repo.to_owned()).or_insert_with(String::new);
-        if stamp > newest.as_str() {
-            *newest = stamp.to_owned();
-        }
-    }
-    repos
 }
 
 /// Sort a feed's entries into unread threads by repository. An entry that
@@ -740,28 +728,6 @@ mod tests {
                 "GET /api/v1/repos/me/a/issues/comments/30 HTTP/1.1",
             ]
         );
-    }
-
-    #[test]
-    fn digest_takes_the_newest_stamp_per_repo() {
-        let feed = json!([
-            {"repository": {"full_name": "me/a"}, "updated_at": "2026-09-27T10:00:00Z"},
-            {"repository": {"full_name": "me/a"}, "updated_at": "2026-09-27T12:00:00Z"},
-            {"repository": {"full_name": "me/b"}, "updated_at": "2026-09-26T00:00:00Z"},
-            {"unrelated": true},
-        ]);
-        let repos = digest(ForgeKind::Gitea, &feed);
-        assert_eq!(repos.len(), 2);
-        assert_eq!(repos["me/a"], "2026-09-27T12:00:00Z");
-        assert_eq!(repos["me/b"], "2026-09-26T00:00:00Z");
-
-        let todos = json!([{"project": {"path_with_namespace": "me/c"}, "created_at": "2026-09-27T09:00:00Z"}]);
-        let repos = digest(ForgeKind::Gitlab, &todos);
-        assert_eq!(repos["me/c"], "2026-09-27T09:00:00Z");
-
-        // An error payload instead of an array digests to nothing.
-        let bad = json!({"message": "bad credentials"});
-        assert!(digest(ForgeKind::Github, &bad).is_empty());
     }
 
     /// Each forge names what a thread is about its own way, and anything
