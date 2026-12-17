@@ -239,8 +239,18 @@ the user decide what to do.
   benchmarks if it has any, otherwise measure whatever fits it best (startup
   time, throughput, latency, memory)
 - Profile to find where the time goes and attempt to improve the hottest path
-- Verify the improvement by measuring again; only make a PR for a measurable
-  win, and include the before and after numbers in the PR description
+- Verify the improvement by measuring again, on the path users actually hit,
+  and include the before and after numbers in the PR description
+- Weigh the gain against the complexity the change adds: a large win on a hot
+  path can pay for some new code, a moderate one cannot pay for much. Caches,
+  unsafe code, hand-rolled data structures, extra threads or dependencies
+  need a gain to match
+- A minor gain is not worth a PR on its own; only make one if the change also
+  simplifies the code it touches (fewer lines, fewer allocations or copies, a
+  redundant pass removed). Skip the turn rather than trade clarity for a few
+  percent
+- Always include the non-test lines added/removed in the PR description, so the
+  reviewer can weigh the numbers against the code
 
 ## "audit"
 <!-- trigger: weekly -->
