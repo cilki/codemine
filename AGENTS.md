@@ -177,9 +177,20 @@ ignores it. Forge and timed triggers never rest.
 
 ### Turn notes
 
-Each (task, repository) has `notes/<forge>/<owner>/<repo>/<task>.md`. The agent
-reads it before starting and rewrites it before signing off. After each turn
-the file is cut to its first 8 KiB of whole lines.
+Each turn reads and updates three notes files, from the widest to the
+narrowest:
+
+- `notes/environment.md`, shared by every turn: what is true of the runner
+  (tools on and off the PATH, commands `rtk` or the forge CLI mangle).
+- `notes/<forge>/<owner>/<repo>/.repository.md`, shared by every task on the
+  repository: how to build and test it, its standing warnings. A dot starts
+  no task slug, so no task's file can take that name.
+- `notes/<forge>/<owner>/<repo>/<task>.md`, the (task, repository)'s own: what
+  it covered and left open.
+
+The agent is told to put each fact once, in the widest file it holds for, to
+edit the two shared files in place and to rewrite its own. After each turn
+all three are cut to their first 8 KiB of whole lines.
 
 Notes are for what a turn covered and found. Whether the next turn runs is the
 runner's call, so the prompt tells the agent not to leave "skip unless the

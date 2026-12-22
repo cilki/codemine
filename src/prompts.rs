@@ -113,7 +113,7 @@ fn code_list(names: &[&str]) -> String {
         .join(", ")
 }
 
-/// What fills in the sweep prompt's `$1`–`$8`, in that order.
+/// What fills in the sweep prompt's `$1`–`$9`, in that order.
 pub struct Assignment<'a> {
     pub task: &'a str,
     pub repo: &'a str,
@@ -133,11 +133,14 @@ pub struct Assignment<'a> {
     /// Where the turn clones the ones it needs: see
     /// `workspace::scratch_dir`.
     pub scratch: &'a Path,
+    /// The workspace's notes directory, which the prompt spells the shared
+    /// notes files out from: see `workspace::notes_dir`.
+    pub notes_dir: &'a Path,
 }
 
 /// The sweep prompt for one turn: `SWEEP`, with the user's own tasks merged
 /// into its task sections and its trigger lines dropped, without its front matter, with
-/// `$1`–`$8` replaced by the turn's [`Assignment`], and the paragraph between
+/// `$1`–`$9` replaced by the turn's [`Assignment`], and the paragraph between
 /// the `codegraph` markers kept only when the tool it recommends is there to
 /// use — `install_mcp` wires `codegraph_explore` in on the same condition,
 /// and a prompt that prefers a tool the session doesn't have is a prompt the
@@ -161,6 +164,7 @@ pub fn sweep_prompt(
     let others = code_list(turn.others);
     let repos = code_list(turn.repos);
     let scratch = turn.scratch.display().to_string();
+    let notes_dir = turn.notes_dir.display().to_string();
     let args = [
         turn.task,
         turn.repo,
@@ -170,6 +174,7 @@ pub fn sweep_prompt(
         others.as_str(),
         repos.as_str(),
         scratch.as_str(),
+        notes_dir.as_str(),
     ];
     let mut prompt = String::with_capacity(source.len());
     let source = without_markers(strip_front_matter(source), "codegraph", codegraph);
@@ -884,6 +889,7 @@ mod tests {
                 others: &["docs", "investor"],
                 repos: &["cilki/lib", "cilki/$4-site"],
                 scratch: Path::new("/work/scratch/12"),
+                notes_dir: Path::new("/work/notes"),
             },
             true,
             None,
@@ -903,12 +909,22 @@ mod tests {
         assert!(prompt.contains("Load the `gitea` skill"));
         assert!(prompt.contains("as the\n  `gitea` skill describes"));
         assert!(prompt.contains(
-            "leave notes for the next one at\n`/work/notes/gitea/cilki/$2-repo/rebase.md`"
+            "- `/work/notes/gitea/cilki/$2-repo/rebase.md`, this task's own on this repository"
         ));
         assert!(prompt.contains("enabled on this repository: `docs`, `investor`."));
         assert!(prompt.contains("and no others: `cilki/lib`, `cilki/$4-site`.\n"));
         assert!(prompt.contains("Clone the one you need to `/work/scratch/12/<owner>/<repo>`"));
-        for placeholder in ["$1", "$3", "$5", "$6", "$7", "$8"] {
+        // The shared notes are spelled out where the runner prepares and
+        // caps them.
+        let work = Path::new("/work");
+        for shared in [
+            crate::workspace::repo_notes_path(work, "gitea", "cilki/$2-repo"),
+            crate::workspace::runner_notes_path(work),
+        ] {
+            let shared = format!("`{}`", shared.display());
+            assert!(prompt.contains(&shared), "{shared} not in {prompt}");
+        }
+        for placeholder in ["$1", "$3", "$5", "$6", "$7", "$8", "$9"] {
             assert!(
                 !prompt.contains(placeholder),
                 "{placeholder} left in the prompt"
@@ -940,6 +956,7 @@ mod tests {
                 others: &[],
                 repos: &[],
                 scratch: Path::new("/s"),
+                notes_dir: Path::new("/work/notes"),
             },
             true,
             None,
@@ -967,6 +984,7 @@ mod tests {
                 others: &[],
                 repos: &[],
                 scratch: Path::new("/s"),
+                notes_dir: Path::new("/work/notes"),
             },
             true,
             None,
@@ -981,6 +999,7 @@ mod tests {
                 others: &[],
                 repos: &[],
                 scratch: Path::new("/s"),
+                notes_dir: Path::new("/work/notes"),
             },
             true,
             Some(&focus),
@@ -1006,6 +1025,7 @@ mod tests {
                 others: &[],
                 repos: &[],
                 scratch: Path::new("/s"),
+                notes_dir: Path::new("/work/notes"),
             },
             true,
             Some(&bare),
@@ -1032,6 +1052,7 @@ mod tests {
                 others: &[],
                 repos: &[],
                 scratch: Path::new("/s"),
+                notes_dir: Path::new("/work/notes"),
             },
             true,
             None,
@@ -1046,6 +1067,7 @@ mod tests {
                 others: &[],
                 repos: &[],
                 scratch: Path::new("/s"),
+                notes_dir: Path::new("/work/notes"),
             },
             false,
             None,
@@ -1086,6 +1108,7 @@ mod tests {
                     others: &[],
                     repos,
                     scratch: Path::new("/s/3"),
+                    notes_dir: Path::new("/work/notes"),
                 },
                 true,
                 None,

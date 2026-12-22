@@ -70,13 +70,46 @@ pub const NOTES_CAP: usize = 8 * 1024;
 /// Where the agent keeps notes for the next turn of `task` on `repo`. Under
 /// `notes/` rather than in the clone, so they outlive the restarts that clear
 /// the clones (`clear_clones` only takes the forge directories), and per task
-/// so that each one reads only what its own predecessors learned.
+/// for what only that task's next turn needs: what it covered and left open.
+/// What holds for every task on the repository, or on the runner, goes in
+/// the shared [`repo_notes_path`] and [`runner_notes_path`] instead.
 pub fn notes_path(root: &Path, forge_slug: &str, repo: &str, task: &str) -> PathBuf {
-    root.join(NOTES)
+    notes_dir(root)
         .join(forge_slug)
         .join(repo)
         .join(format!("{task}.md"))
 }
+
+/// The directory of the workspace every notes file is under: the per-task
+/// [`notes_path`]s, and the [`repo_notes_path`] and [`runner_notes_path`]
+/// every task shares.
+pub fn notes_dir(root: &Path) -> PathBuf {
+    root.join(NOTES)
+}
+
+/// Where the notes every task on `repo` shares are kept: how to build and
+/// test it, its standing warnings, its conventions — what each task would
+/// otherwise work out for itself. Next to the tasks' own files, under a name
+/// no task's can have: a slug never starts with a dot (`validate_slug`).
+/// The sweep prompt spells this path out from the notes directory, the forge
+/// and the repository rather than being handed it.
+pub fn repo_notes_path(root: &Path, forge_slug: &str, repo: &str) -> PathBuf {
+    notes_dir(root).join(forge_slug).join(repo).join(REPO_NOTES)
+}
+
+/// The file name of a [`repo_notes_path`].
+const REPO_NOTES: &str = ".repository.md";
+
+/// Where the notes every turn reads, whatever its task and repository, are
+/// kept: what is true of the runner itself — the tools on the PATH and off
+/// it, the commands `rtk` or the forge CLI mangle. Outside the forge
+/// directories, so no repository's path can reach it.
+pub fn runner_notes_path(root: &Path) -> PathBuf {
+    notes_dir(root).join(RUNNER_NOTES)
+}
+
+/// The file name of the [`runner_notes_path`].
+const RUNNER_NOTES: &str = "environment.md";
 
 /// The directory of the workspace every [`notes_path`] is under.
 const NOTES: &str = "notes";
@@ -103,7 +136,7 @@ pub fn clear_notes(root: &Path) -> Result<usize> {
         }
         Ok(cleared)
     }
-    let notes = root.join(NOTES);
+    let notes = notes_dir(root);
     match notes.symlink_metadata() {
         Ok(meta) if meta.is_dir() => clear(&notes),
         Ok(_) => bail!("{} is not a directory", notes.display()),
@@ -1221,7 +1254,7 @@ mod tests {
         let ws = root.path();
         assert_eq!(clear_notes(ws).unwrap(), 0);
 
-        let notes: Vec<PathBuf> = [
+        let mut notes: Vec<PathBuf> = [
             ("owner/a", "simplify"),
             ("owner/a", "docs"),
             ("owner/b", "docs"),
@@ -1229,6 +1262,9 @@ mod tests {
         .iter()
         .map(|(repo, task)| notes_path(ws, "gitea", repo, task))
         .collect();
+        // The shared files go with them.
+        notes.push(repo_notes_path(ws, "gitea", "owner/a"));
+        notes.push(runner_notes_path(ws));
         for path in &notes {
             prepare_notes(path).unwrap();
             std::fs::write(path, "leads\n").unwrap();
@@ -1238,7 +1274,7 @@ mod tests {
         // A symlink planted among them goes; what it points at stays.
         std::os::unix::fs::symlink(&ledger, ws.join("notes/gitea/owner/a/link.md")).unwrap();
 
-        assert_eq!(clear_notes(ws).unwrap(), 4);
+        assert_eq!(clear_notes(ws).unwrap(), 6);
         for path in &notes {
             assert!(!path.exists(), "{}", path.display());
             assert!(path.parent().unwrap().is_dir());

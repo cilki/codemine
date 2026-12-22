@@ -37,14 +37,26 @@ deliver — a push the forge refused, say. Resume it rather than redo it: if the
 change still applies, check it out, rebase it onto the current base, and carry
 on from the delivery step; if the base has absorbed it, delete the branch.
 
-Earlier turns of this task on this repository leave notes for the next one at
-`$5`, which outlives the clone (it is absent on the first turn). Read it before
-you start, and treat it as leads rather than facts: verify anything you act on.
-Before your final message, rewrite it with what the next turn of this task here
-should know — what you covered, what you ruled out and why, tools or
-environment quirks you hit — whether or not you changed anything on the forge.
-Keep it under 60 lines and drop what has gone stale rather than appending to
-it. Never put a secret in it.
+Earlier turns leave notes for the next ones in three files, which outlive the
+clone (each is absent until a turn first writes it):
+
+- `$9/environment.md`, shared by every task on every repository: what is true
+  of this runner — tools missing from the PATH or where to find them, commands
+  `rtk` or the forge CLI mangle and what works instead.
+- `$9/$3/$2/.repository.md`, shared by every task on this repository: what is
+  true of the repository whatever the task — how to build and test it, its
+  standing warnings, conventions a reviewer has insisted on.
+- `$5`, this task's own on this repository: what you covered, what you ruled
+  out and why, what you left open on the forge.
+
+Read all three before you start, and treat them as leads rather than facts:
+verify anything you act on. Before your final message, update them with what
+the next turn should know, whether or not you changed anything on the forge.
+Put each fact once, in the widest file it holds for. Other tasks wrote most of
+the two shared files, so edit those in place — correct what you found wrong,
+add what you learned — rather than rewriting them; rewrite this task's own.
+Keep each under 60 lines and drop what has gone stale rather than appending to
+it. Never put a secret in any of them.
 
 The notes say what was looked at and what came of it, not whether the next turn
 should run: the runner decides when this task gets a turn here. Never write
@@ -313,8 +325,8 @@ the user decide what to do.
 What is on the PATH depends on the image this runner was started in. Check
 with `command -v <tool>` before building a plan on a tool, and when one you
 needed is missing (a test runner, a benchmark harness, a docs builder), say so
-in your report so it can be added, and in your notes so the next turn doesn't
-go looking for it again.
+in your report so it can be added, and in the runner's notes so the next turn
+doesn't go looking for it again.
 Two things are known not to be here: a Docker daemon and cloud credentials, so
 a test plan that needs either can only be run with stubs. If a project has a
 `shell.nix` or `flake.nix`, it's usually worthwhile to run `nix develop` or

@@ -366,8 +366,17 @@ pub fn run(
     let threads = probe.threads(task, repo);
     // Notes are a convenience: a turn whose notes directory can't be made
     // still runs, it just has nowhere to leave them.
-    if let Err(err) = workspace::prepare_notes(&turn.notes) {
-        warn!("{err:#}");
+    // The task's own file and the two every task shares: the repository's
+    // next to it, the runner's at the top of the notes directory.
+    let notes = [
+        turn.notes.clone(),
+        workspace::repo_notes_path(&cfg.workspace, forge.kind.name(), repo),
+        workspace::runner_notes_path(&cfg.workspace),
+    ];
+    for path in &notes {
+        if let Err(err) = workspace::prepare_notes(path) {
+            warn!("{err:#}");
+        }
     }
     // Likewise the scratch directory, which only a turn whose change spans
     // repositories ever clones into: without it that turn has to make the
@@ -385,8 +394,10 @@ pub fn run(
     {
         warn!("failed to remove {}: {err}", turn.scratch.display());
     }
-    if let Err(err) = workspace::cap_notes(&turn.notes, workspace::NOTES_CAP) {
-        warn!("{err:#}");
+    for path in &notes {
+        if let Err(err) = workspace::cap_notes(path, workspace::NOTES_CAP) {
+            warn!("{err:#}");
+        }
     }
 
     let tail = read_tail(&mut log, 64 * 1024)?;
@@ -650,6 +661,7 @@ fn spawn_agent(
                 }),
                 repos: &turn.others,
                 scratch: &turn.scratch,
+                notes_dir: &workspace::notes_dir(&cfg.workspace),
             },
             indexed,
             turn.focus.as_ref(),
