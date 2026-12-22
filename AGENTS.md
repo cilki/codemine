@@ -34,6 +34,13 @@ polls the account's 5-hour and 7-day usage through the proxy every five
 minutes while the page is open; only Claude logins report usage, so other
 logins show no bars.
 
+The settings pick a provider, not a model. `ranking.txt` lists each
+provider's models best first, each tagged `greater` or `lesser`; before every
+turn codemine takes the first of each tier that both opencode and the proxy
+offer (`models::resolve`), and turns run on the greater one. A model opencode
+refuses during a turn is passed over for the next one down until restart. A
+new model release runs only once it is added to `ranking.txt`.
+
 rtk savings are estimated at 4 bytes per token: the percentage is reliable, the
 token counts approximate.
 

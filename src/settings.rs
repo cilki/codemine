@@ -22,8 +22,12 @@ pub struct Settings {
     pub proxy: ProxySettings,
     /// The one forge the runner sweeps.
     pub forge: ForgeSettings,
-    /// Model to run turns with, as provider/model; empty means unconfigured.
-    pub model: String,
+    /// The provider whose models turns run on, one of the proxy's routes
+    /// (`anthropic`, `openai`, `google`); empty means unconfigured. Which of
+    /// its models is `crate::models`' call. Configs written while this was a
+    /// `model` setting still load, with that model's provider.
+    #[serde(alias = "model", deserialize_with = "provider_of")]
+    pub provider: String,
     /// At most this many completed (not skipped) tasks in any rolling
     /// window; None is unlimited. Configs written while this was a
     /// fractional `hourly_limit` still load: the old key is ignored, so the
@@ -50,7 +54,7 @@ impl Default for Settings {
         Settings {
             proxy: ProxySettings::default(),
             forge: ForgeSettings::default(),
-            model: String::new(),
+            provider: String::new(),
             rate_limit: None,
             turn_timeout_secs: 21600,
             schedule: Schedule::default(),
@@ -58,6 +62,14 @@ impl Default for Settings {
             forge_commands: false,
         }
     }
+}
+
+/// The provider a stored `provider` or retired `provider/model` value names:
+/// whatever comes before the slash, trimmed.
+fn provider_of<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    let provider = value.split_once('/').map_or(value.as_str(), |(p, _)| p);
+    Ok(provider.trim().to_owned())
 }
 
 /// The longest window a rate limit may span. The runner keeps completion
@@ -311,21 +323,28 @@ impl Settings {
                 ));
             }
         }
-        if self.model.is_empty() {
-            problems.push(Problem::new("s-model", "model is not set"));
+        if self.provider.is_empty() {
+            problems.push(Problem::new("s-provider", "provider is not set"));
+        } else if !crate::proxy::providers().contains(&self.provider.as_str()) {
+            // Only reachable from a hand-edited config.json, or one whose
+            // model was of a provider the proxy never routed.
+            problems.push(Problem::new(
+                "s-provider",
+                format!("{} is not a provider CLIProxyAPI serves", self.provider),
+            ));
         }
         problems
     }
 
-    /// The runnable snapshot for a turn. Only for settings whose `problems`
-    /// came back empty, which the main loop has already asked by the time it
-    /// gets here.
-    pub fn to_config(&self, workspace: &Path) -> Config {
+    /// The runnable snapshot for a turn, run on `model`. Only for settings
+    /// whose `problems` came back empty, which the main loop has already
+    /// asked by the time it gets here.
+    pub fn to_config(&self, workspace: &Path, model: String) -> Config {
         Config {
             forge: self
                 .runtime_forge()
                 .expect("a forge without problems is active"),
-            model: self.model.clone(),
+            model,
             turn_timeout: Duration::from_secs(self.turn_timeout_secs),
             workspace: workspace.to_owned(),
         }
@@ -348,7 +367,7 @@ impl Settings {
     /// the stored token belongs to the old forge and would only ever be
     /// rejected by the new one.
     pub fn apply_update(&mut self, mut incoming: Settings) -> Result<()> {
-        incoming.model = incoming.model.trim().to_owned();
+        incoming.provider = incoming.provider.trim().to_owned();
         let forge = &mut incoming.forge;
         forge.url = normalize_url(&forge.url);
         let stored = if forge.kind == self.forge.kind {
@@ -501,7 +520,7 @@ mod tests {
                 repos: [("owner/repo".to_owned(), repo(true, &["docs", "review"]))].into(),
                 ..Default::default()
             },
-            model: "anthropic/claude".into(),
+            provider: "anthropic".into(),
             ..Default::default()
         }
     }
@@ -513,14 +532,14 @@ mod tests {
         assert_eq!(settings.forge.kind, ForgeKind::Github);
         assert!(settings.forge.repos.is_empty());
         let fields: Vec<String> = settings.problems().into_iter().map(|p| p.field).collect();
-        assert_eq!(fields, ["f-token", "s-model"]);
+        assert_eq!(fields, ["f-token", "s-provider"]);
     }
 
     #[test]
     fn configured_settings_build_a_config() {
         let settings = configured();
         assert!(settings.problems().is_empty());
-        let config = settings.to_config(Path::new("/tmp/ws"));
+        let config = settings.to_config(Path::new("/tmp/ws"), "anthropic/claude".into());
         assert_eq!(config.forge.kind, ForgeKind::Github);
         assert_eq!(config.forge.url, "https://github.com");
         assert_eq!(config.forge.credential_user(), "x-access-token");
@@ -546,7 +565,7 @@ mod tests {
             .repos
             .insert("owner/repo".into(), repo(true, &["lint", "docs"]));
         assert!(settings.problems().is_empty());
-        let config = settings.to_config(Path::new("/tmp/ws"));
+        let config = settings.to_config(Path::new("/tmp/ws"), "anthropic/claude".into());
         assert_eq!(config.forge.repos["owner/repo"], ["docs".to_owned()].into());
         // The stored picks are left alone, so a hand-edited config.json isn't
         // rewritten behind the user's back.
@@ -572,7 +591,7 @@ mod tests {
             .forge
             .repos
             .insert("owner/other".into(), repo(false, &["docs"]));
-        let config = settings.to_config(Path::new("/tmp/ws"));
+        let config = settings.to_config(Path::new("/tmp/ws"), "anthropic/claude".into());
         assert!(!config.forge.repos.contains_key("owner/other"));
         assert!(!config.forge.runs("docs", "owner/other"));
 
@@ -630,6 +649,31 @@ mod tests {
         assert_eq!(settings.proxy.api_key, "k");
     }
 
+    /// The setting used to be a `provider/model` ID. A config.json written
+    /// then keeps its provider, the next save writes only the provider, and
+    /// a provider the proxy doesn't route is a problem on the field rather
+    /// than a turn that can't start.
+    #[test]
+    fn a_config_that_named_a_model_keeps_its_provider() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "model": "openai/gpt-5.5",
+        }))
+        .unwrap();
+        assert_eq!(settings.provider, "openai");
+        let value = serde_json::to_value(&settings).unwrap();
+        assert!(value.get("model").is_none());
+        assert_eq!(value["provider"], "openai");
+        let back: Settings = serde_json::from_value(value).unwrap();
+        assert_eq!(back.provider, "openai");
+
+        let mut settings = configured();
+        settings.provider = "ollama".into();
+        let problems = settings.problems();
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].field, "s-provider");
+        assert!(problems[0].message.contains("ollama"));
+    }
+
     #[test]
     fn gitea_without_a_url_is_a_problem() {
         let mut settings = configured();
@@ -639,7 +683,7 @@ mod tests {
 
         settings.forge.url = "https://git.example.com".into();
         assert!(settings.problems().is_empty());
-        let config = settings.to_config(Path::new("/tmp/ws"));
+        let config = settings.to_config(Path::new("/tmp/ws"), "anthropic/claude".into());
         assert_eq!(config.forge.url, "https://git.example.com");
         // Gitea's credential user is the login, read off the forge later.
         assert_eq!(config.forge.credential_user(), "");
@@ -704,10 +748,10 @@ mod tests {
         let mut settings = configured();
         let mut incoming = configured();
         incoming.forge.token = String::new();
-        incoming.model = "anthropic/other".into();
+        incoming.provider = " openai ".into();
         settings.apply_update(incoming).unwrap();
         assert_eq!(settings.forge.token, "tok");
-        assert_eq!(settings.model, "anthropic/other");
+        assert_eq!(settings.provider, "openai");
 
         let mut overwrite = configured();
         overwrite.forge.token = " newtok ".into();
@@ -786,7 +830,7 @@ mod tests {
             "hourly_limit": 0.5,
         }))
         .unwrap();
-        assert_eq!(settings.model, "anthropic/claude");
+        assert_eq!(settings.provider, "anthropic");
         assert_eq!(settings.rate_limit, None);
         let value = serde_json::to_value(&settings).unwrap();
         assert!(value.get("hourly_limit").is_none());
@@ -803,7 +847,7 @@ mod tests {
                 "post_receipts": was,
             }))
             .unwrap();
-            assert_eq!(settings.model, "anthropic/claude");
+            assert_eq!(settings.provider, "anthropic");
             let value = serde_json::to_value(&settings).unwrap();
             assert!(value.get("post_receipts").is_none());
         }
@@ -830,7 +874,7 @@ mod tests {
             "ionice": "idle",
         }))
         .unwrap();
-        assert_eq!(settings.model, "anthropic/claude");
+        assert_eq!(settings.provider, "anthropic");
         let value = serde_json::to_value(&settings).unwrap();
         assert!(value.get("nice").is_none());
         assert!(value.get("ionice").is_none());
@@ -854,7 +898,7 @@ mod tests {
         assert_eq!(generation, 0);
         assert_eq!(settings.forge.token, "tok");
         assert_eq!(settings.forge.repos, configured().forge.repos);
-        assert_eq!(settings.model, "anthropic/claude");
+        assert_eq!(settings.provider, "anthropic");
 
         std::fs::write(&path, "not json").unwrap();
         assert!(SettingsStore::load(path).is_err());

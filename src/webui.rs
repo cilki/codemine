@@ -222,9 +222,9 @@ async fn pump(state: AppState, tx: Events) -> Option<()> {
         // blocks: the probe runs on a thread of its own.
         let forge = serde_json::to_string(&crate::identity::health(&settings))
             .unwrap_or_else(|_| "{}".into());
-        let (proxy_settings, model) = (settings.proxy, settings.model);
+        let (proxy_settings, provider) = (settings.proxy, settings.provider);
         let proxy = tokio::task::spawn_blocking(move || {
-            serde_json::to_string(&crate::proxy::card(&proxy_settings, &model))
+            serde_json::to_string(&crate::proxy::card(&proxy_settings, &provider))
                 .unwrap_or_else(|_| "null".into())
         })
         .await
@@ -464,24 +464,31 @@ fn appended(file: &mut std::fs::File, offset: u64) -> std::io::Result<(String, u
     ))
 }
 
-/// The choices the settings form renders: the models that can actually run a
-/// turn (an `opencode models` listing fetched once and cached, narrowed to
-/// what the proxy serves, so a provider whose auth didn't load and a model
-/// the proxy won't answer for are both visibly absent), the providers routed
-/// through the proxy that the selector offers them from, and the tasks, which
-/// come from the embedded sweep command so the per-repository toggles can't
-/// drift from the prompt.
+/// The choices the settings form renders: the providers routed through the
+/// proxy, each with the models its turns would run on (picked from
+/// `ranking.txt` out of an `opencode models` listing fetched once and cached,
+/// narrowed to what the proxy serves) or why there are none, and the tasks,
+/// which come from the embedded sweep command so the per-repository toggles
+/// can't drift from the prompt.
 async fn api_options(State(state): State<AppState>) -> Json<serde_json::Value> {
     let proxy = state.settings.snapshot().0.proxy;
     // A cache miss shells out to opencode, and the narrowing makes a blocking
     // request to the proxy; keep both off the current-thread runtime so status
     // polling stays responsive meanwhile.
-    let models = tokio::task::spawn_blocking(move || crate::config::models(&proxy))
+    let offered = tokio::task::spawn_blocking(move || crate::config::models(&proxy))
         .await
         .unwrap_or_default();
+    let providers: Vec<serde_json::Value> = crate::proxy::providers()
+        .into_iter()
+        .map(
+            |provider| match crate::models::resolve(provider, &offered, &Default::default()) {
+                Ok(models) => json!({ "id": provider, "models": models }),
+                Err(reason) => json!({ "id": provider, "unavailable": reason }),
+            },
+        )
+        .collect();
     Json(json!({
-        "models": models,
-        "providers": crate::proxy::providers(),
+        "providers": providers,
         "tasks": crate::prompts::tasks(),
     }))
 }
@@ -903,7 +910,7 @@ mod tests {
                 "token": "secret",
                 "repos": { "me/repo": { "enabled": true, "tasks": ["docs"] } },
             },
-            "model": "anthropic/claude",
+            "provider": "anthropic",
             "rate_limit": { "tasks": 1, "hours": 2 },
         });
         let response = request(addr, "PUT", "/api/settings", &update.to_string());
@@ -1198,20 +1205,24 @@ mod tests {
     }
 
     #[test]
-    fn options_lists_models_and_tasks() {
+    fn options_lists_providers_and_tasks() {
         let (addr, _dir) = serve_in_tempdir(&Shared::new());
         let value = body_json(&request(addr, "GET", "/api/options", ""));
-        // The model list mirrors `opencode models`, so its content depends on
-        // the machine; every entry is a provider/model ID either way.
-        assert!(
-            value["models"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|m| { m.as_str().is_some_and(|id| id.contains('/')) })
-        );
-        // The providers the selector offers models from are the proxy's.
-        assert_eq!(value["providers"], json!(crate::proxy::providers()));
+        // The providers are the proxy's. Which models they resolve to
+        // depends on what this machine's opencode lists, but each comes with
+        // either its models or why it has none.
+        let providers = value["providers"].as_array().unwrap();
+        let ids: Vec<&str> = providers.iter().filter_map(|p| p["id"].as_str()).collect();
+        assert_eq!(ids, crate::proxy::providers());
+        assert!(providers.iter().all(|provider| {
+            let models = &provider["models"];
+            match models.is_object() {
+                true => [&models["greater"], &models["lesser"]]
+                    .iter()
+                    .all(|id| id.as_str().is_some_and(|id| id.contains('/'))),
+                false => provider["unavailable"].is_string(),
+            }
+        }));
         let tasks = value["tasks"].as_array().unwrap();
         assert_eq!(tasks.len(), crate::prompts::tasks().len());
         // Each task carries the instructions it selects, for the UI tooltip.

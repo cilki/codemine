@@ -119,7 +119,8 @@ and Antigravity login callbacks; you only need the one for the provider you
 use.
 
 Open the URL it prints and approve the login. Then open http://localhost:8080 to
-pick a model, add a forge token, and enable some repositories.
+pick the provider you logged into, add a forge token, and enable some
+repositories.
 
 ### Features
 

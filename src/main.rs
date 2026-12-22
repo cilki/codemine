@@ -17,6 +17,7 @@ mod http;
 mod humans;
 mod identity;
 mod ledger;
+mod models;
 mod opencode;
 mod precheck;
 mod prompts;
@@ -35,6 +36,7 @@ mod usage;
 mod webui;
 mod workspace;
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -139,12 +141,11 @@ fn main() -> Result<()> {
     events::spawn(store.clone(), pending.clone())?;
 
     let mut applied_generation = None;
-    // The model a turn found opencode refusing, and what it said about it.
-    // Unlike the proxy auth gate (`Status::oauth_gated_until`) this has no
-    // expiry: a model ID the provider has renamed or retired is wrong until
-    // somebody picks another one, so it stands as a blocker against the model
-    // field until that model stops being the configured one.
-    let mut rejected_model: Option<(String, String)> = None;
+    // The models turns found opencode refusing. Unlike the proxy auth gate
+    // (`Status::oauth_gated_until`) this has no expiry: a model ID the
+    // provider has renamed or retired stays wrong, so it is passed over for
+    // the next one down the ranking for as long as the runner runs.
+    let mut refused: BTreeSet<String> = BTreeSet::new();
     // What was last logged as blocking turns, so a blocker that needs a
     // human says so once instead of once per pass.
     let mut blocked = Blocked::default();
@@ -185,19 +186,11 @@ fn main() -> Result<()> {
                 ));
             }
         }
-        // A refused model stands as a blocker for as long as it is the
-        // configured one; picking another retires it, and the turn that then
-        // runs is what reports the recovery.
-        if let Some((model, complaint)) = &rejected_model {
-            match *model == settings.model {
-                true => problems.push(Problem::new("s-model", complaint.clone())),
-                false => rejected_model = None,
-            }
-        }
         let cfg = match runnable(
             &cli.workspace,
             &settings,
             problems,
+            &refused,
             generation,
             &mut applied_generation,
         ) {
@@ -370,8 +363,11 @@ fn main() -> Result<()> {
                     Status::update(&status, |s| s.oauth_gated_until = Some(until));
                 }
                 if let Some(complaint) = verdict.rejected_model {
-                    error!("opencode refused the configured model: {complaint}");
-                    rejected_model = Some((cfg.model.clone(), complaint));
+                    error!(
+                        "opencode refused {}, passing over it from now on: {complaint}",
+                        cfg.model
+                    );
+                    refused.insert(cfg.model.clone());
                 }
                 if outcome == Outcome::Completed {
                     // Recorded with or without a limit, so one set later
@@ -524,9 +520,11 @@ impl Blocked {
 }
 
 /// Everything that has to hold before a turn can run, asked in the order
-/// that costs the least to find out: the proxy is reachable, the forge
-/// token's account is known (its login and commit email come from the forge,
-/// not the settings), and git and tea have been taught the current token.
+/// that costs the least to find out: the proxy is reachable, a ranked model
+/// of the provider is on offer (bar the `refused` ones opencode won't run),
+/// the forge token's account is known (its login and commit email come from
+/// the forge, not the settings), and git and tea have been taught the
+/// current token.
 /// `blocking` is what the caller already knows stands in the way — unsound
 /// settings, or the hold after a turn died on proxy auth — and short-circuits
 /// the rest, since every check below costs a round trip. The error side is
@@ -536,13 +534,14 @@ fn runnable(
     workspace: &Path,
     settings: &Settings,
     blocking: Vec<Problem>,
+    refused: &BTreeSet<String>,
     generation: u64,
     applied_generation: &mut Option<u64>,
 ) -> Result<Config, Vec<Problem>> {
     if !blocking.is_empty() {
         return Err(blocking);
     }
-    if let Some(problem) = proxy::problem(&settings.proxy, &settings.model) {
+    if let Some(problem) = proxy::problem(&settings.proxy, &settings.provider) {
         return Err(vec![problem]);
     }
     // The proxy just probed is the one the settings name; the one the agent
@@ -560,7 +559,13 @@ fn runnable(
             format!("failed to point opencode at the proxy: {err:#}"),
         )]
     })?;
-    let mut cfg = settings.to_config(workspace);
+    // Which of the provider's models the turn runs on, out of what opencode
+    // and the proxy offer now: a model the proxy stops serving, or a better
+    // one it starts to, moves the turns with it.
+    let offered = config::models(&settings.proxy);
+    let models = models::resolve(&settings.provider, &offered, refused)
+        .map_err(|reason| vec![Problem::new("s-provider", reason)])?;
+    let mut cfg = settings.to_config(workspace, models.greater);
 
     // Cached, so resolving is a map lookup on every pass but the first.
     // Errors are returned rather than logged here: the caller logs whatever
@@ -1339,9 +1344,9 @@ mod tests {
         // Nothing has blocked turns yet, so there is nothing to recover from.
         assert!(!blocked.cleared());
 
-        assert!(blocked.news(&reasons(&["model is not set"])));
-        assert!(!blocked.news(&reasons(&["model is not set"])));
-        // The model was picked and the forge still needs repositories: a
+        assert!(blocked.news(&reasons(&["provider is not set"])));
+        assert!(!blocked.news(&reasons(&["provider is not set"])));
+        // The provider was picked and the forge still needs repositories: a
         // different blocker, worth saying.
         assert!(blocked.news(&reasons(&["no repositories are enabled"])));
         assert!(!blocked.news(&reasons(&["no repositories are enabled"])));
@@ -1388,9 +1393,9 @@ mod tests {
             .unwrap()
             .unwrap()
         };
-        let err = once_only(&cli(&["--once"]), "model is not set").unwrap_err();
-        assert!(err.to_string().contains("model is not set"), "{err}");
+        let err = once_only(&cli(&["--once"]), "provider is not set").unwrap_err();
+        assert!(err.to_string().contains("provider is not set"), "{err}");
         // The long-running runner keeps going and retries instead.
-        assert!(once_only(&cli(&[]), "model is not set").is_ok());
+        assert!(once_only(&cli(&[]), "provider is not set").is_ok());
     }
 }

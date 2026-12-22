@@ -59,8 +59,8 @@ pub const ROUTES: [Route; 3] = [
     },
 ];
 
-/// The opencode provider IDs routed through the proxy, for the settings
-/// page's model selector.
+/// The opencode provider IDs routed through the proxy: the providers the
+/// settings can pick.
 pub fn providers() -> Vec<&'static str> {
     ROUTES.iter().map(|route| route.provider).collect()
 }
@@ -115,26 +115,17 @@ pub struct AuthHealth {
 }
 
 /// What blocks turns from running, tied to the field that fixes it; None
-/// when the proxy looks usable and will serve `model`. A failed management
+/// when the proxy looks usable for `provider`'s models. A failed management
 /// query does not block — inference may still work, and the error shows on
-/// the card instead.
-pub fn problem(proxy: &ProxySettings, model: &str) -> Option<Problem> {
-    blocking(
-        &proxy.base_url,
-        model,
-        &health(proxy, model),
-        served_models(proxy).as_ref(),
-    )
+/// the card instead. Whether the proxy serves a model worth running is
+/// `crate::models`' question, asked of what it lists.
+pub fn problem(proxy: &ProxySettings, provider: &str) -> Option<Problem> {
+    blocking(&proxy.base_url, &health(proxy, provider))
 }
 
 /// The decision behind [`problem`], kept pure (readings in, problem out) so
 /// every arm is testable without a proxy to answer them.
-fn blocking(
-    base_url: &str,
-    model: &str,
-    health: &AuthHealth,
-    served: Option<&BTreeSet<String>>,
-) -> Option<Problem> {
+fn blocking(base_url: &str, health: &AuthHealth) -> Option<Problem> {
     if !health.proxy_up {
         return Some(Problem::new(
             "proxy-card",
@@ -148,23 +139,6 @@ fn blocking(
                 "no account is logged into CLIProxyAPI; log in where the proxy \
                  runs, against the config it was started with — {LOGIN_HINT}"
             ),
-        ));
-    }
-    // The settings page only offers models the proxy serves, but the one in
-    // config.json was picked against whatever it served then — and opencode
-    // lists undated aliases (`claude-sonnet-4-5`) that CLIProxyAPI answers
-    // for only under their dated IDs, so configs written before this check
-    // existed can name a model that was never servable. Left to the turn it
-    // dies on `unknown provider for model ...`, which is also exactly what a
-    // credential-less proxy says: the runner reads it as a proxy auth
-    // failure, blames the login, and gates turns five minutes at a time
-    // forever. Naming the model instead says what to fix.
-    if let Some(served) = served
-        && !servable(model, served)
-    {
-        return Some(Problem::new(
-            "s-model",
-            format!("CLIProxyAPI does not serve {model}; pick a model it lists"),
         ));
     }
     None
@@ -216,11 +190,12 @@ fn cached<T: Clone>(
 static HEALTH: Cached<AuthHealth> = Mutex::new(None);
 
 /// The current health, probed through the management API when a key is
-/// configured and by plain reachability otherwise; cached briefly. `model`
-/// picks which login speaks for the account when the proxy holds several.
-pub fn health(proxy: &ProxySettings, model: &str) -> AuthHealth {
-    let key = format!("{}|{}|{model}", proxy.base_url, proxy.management_key);
-    cached(&HEALTH, PROBE_TTL, key, || probe(proxy, model))
+/// configured and by plain reachability otherwise; cached briefly.
+/// `provider` picks which login speaks for the account when the proxy holds
+/// several.
+pub fn health(proxy: &ProxySettings, provider: &str) -> AuthHealth {
+    let key = format!("{}|{}|{provider}", proxy.base_url, proxy.management_key);
+    cached(&HEALTH, PROBE_TTL, key, || probe(proxy, provider))
 }
 
 /// How long the proxy has to answer a probe. It is normally a loopback
@@ -266,7 +241,7 @@ fn parse_served(body: &str) -> Option<BTreeSet<String>> {
     (!ids.is_empty()).then_some(ids)
 }
 
-fn probe(proxy: &ProxySettings, model: &str) -> AuthHealth {
+fn probe(proxy: &ProxySettings, provider: &str) -> AuthHealth {
     if proxy.management_key.is_empty() {
         // Any HTTP answer at all proves the proxy is there; whether a login
         // is installed can't be known without the management API. Nothing
@@ -278,7 +253,7 @@ fn probe(proxy: &ProxySettings, model: &str) -> AuthHealth {
     let header = ("X-Management-Key", proxy.management_key.as_str());
     match crate::http::get(&url, Some(header), PROBE_TIMEOUT_SECS) {
         Ok((200, body)) => match serde_json::from_str(&body) {
-            Ok(files) => health_from(&files, model),
+            Ok(files) => health_from(&files, provider),
             Err(_) => unmanaged(true, Some("the management API returned unexpected output")),
         },
         Ok((status, _)) => unmanaged(
@@ -312,12 +287,11 @@ fn unmanaged(proxy_up: bool, error: Option<&str>) -> AuthHealth {
 
 /// Distill the management API's auth-files listing into health. Kept pure
 /// (JSON in, health out) so the parse is testable against captured fixtures.
-fn health_from(files: &serde_json::Value, model: &str) -> AuthHealth {
+fn health_from(files: &serde_json::Value, provider: &str) -> AuthHealth {
     // Only logins for a routed provider can serve a turn, and of those that
-    // aren't disabled, the first for the configured model's provider speaks
-    // for the account — or failing that, the first at all: codemine
-    // deployments hold a login or two, not a load-balanced pool.
-    let wanted = route_of(model).map(|route| route.provider);
+    // aren't disabled, the first for the configured provider speaks for the
+    // account — or failing that, the first at all: codemine deployments hold
+    // a login or two, not a load-balanced pool.
     let live: Vec<(&serde_json::Value, &Route, &str)> = files["files"]
         .as_array()
         .into_iter()
@@ -327,7 +301,7 @@ fn health_from(files: &serde_json::Value, model: &str) -> AuthHealth {
         .collect();
     let chosen = live
         .iter()
-        .find(|(_, route, _)| Some(route.provider) == wanted)
+        .find(|(_, route, _)| route.provider == provider)
         .or_else(|| live.first());
     let live = chosen.map(|(entry, _, _)| *entry);
     AuthHealth {
@@ -393,8 +367,8 @@ pub struct Card {
 /// The proxy card's reading. The usage windows are asked for only once the
 /// health says there is a logged-in account to ask about, and one whose
 /// provider reports them.
-pub fn card(proxy: &ProxySettings, model: &str) -> Card {
-    let health = health(proxy, model);
+pub fn card(proxy: &ProxySettings, provider: &str) -> Card {
+    let health = health(proxy, provider);
     let usage_tracked = usage_tracked(&health);
     let usage = match &health.auth_index {
         Some(auth_index) if usage_tracked => usage(proxy, auth_index),
@@ -687,32 +661,32 @@ mod tests {
         }
     }
 
-    /// A proxy holding logins for several providers answers for the one the
-    /// configured model runs on, and any routed login at all beats none —
-    /// whether that login serves the model is the listing's question.
+    /// A proxy holding logins for several providers answers for the
+    /// configured provider, and any routed login at all beats none — whether
+    /// that login serves a model is the listing's question.
     #[test]
-    fn health_speaks_for_the_configured_models_login() {
+    fn health_speaks_for_the_configured_providers_login() {
         let files = serde_json::json!({ "files": [
             { "id": "claude-a.json", "type": "claude", "email": "a@example.com" },
             { "id": "codex-b.json", "type": "codex", "email": "b@example.com" },
             { "id": "antigravity-c.json", "type": "antigravity", "email": "c@example.com" },
         ]});
-        for (model, login, email) in [
-            ("anthropic/claude-opus-5-5", "claude", "a@example.com"),
-            ("openai/gpt-6-astra", "codex", "b@example.com"),
-            ("google/gemini-4-argon", "antigravity", "c@example.com"),
+        for (provider, login, email) in [
+            ("anthropic", "claude", "a@example.com"),
+            ("openai", "codex", "b@example.com"),
+            ("google", "antigravity", "c@example.com"),
             // Unconfigured, or not a routed provider: the first one.
             ("", "claude", "a@example.com"),
-            ("opencode/big-pickle", "claude", "a@example.com"),
+            ("opencode", "claude", "a@example.com"),
         ] {
-            let health = health_from(&files, model);
-            assert!(health.connected, "{model}");
-            assert_eq!(health.login.as_deref(), Some(login), "{model}");
-            assert_eq!(health.email.as_deref(), Some(email), "{model}");
+            let health = health_from(&files, provider);
+            assert!(health.connected, "{provider}");
+            assert_eq!(health.login.as_deref(), Some(login), "{provider}");
+            assert_eq!(health.email.as_deref(), Some(email), "{provider}");
         }
 
         let codex_only = serde_json::json!({ "files": [{ "id": "codex-b.json", "type": "codex" }] });
-        let health = health_from(&codex_only, "anthropic/claude-opus-5-5");
+        let health = health_from(&codex_only, "anthropic");
         assert!(health.connected);
         assert_eq!(health.login.as_deref(), Some("codex"));
     }
@@ -808,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unservable_model_is_blamed_on_the_model_not_the_login() {
+    fn an_unreachable_proxy_or_a_missing_login_blocks_turns() {
         let healthy = AuthHealth {
             proxy_up: true,
             managed: true,
@@ -822,72 +796,35 @@ mod tests {
             error: None,
             auth_index: None,
         };
-        let served: BTreeSet<String> = ["claude-sonnet-4-5-20250929"].map(String::from).into();
-
-        let problem = blocking(
-            "http://127.0.0.1:8317",
-            "anthropic/claude-sonnet-4-5",
-            &healthy,
-            Some(&served),
-        )
-        .expect("a model the proxy won't answer for blocks turns");
-        // The field is what the page marks: this is fixed in the model
-        // selector, not by redoing the proxy login.
-        assert_eq!(problem.field, "s-model");
-        assert!(
-            problem.message.contains("anthropic/claude-sonnet-4-5"),
-            "{}",
-            problem.message
-        );
-
-        // A model it does serve is no problem, and neither is a proxy whose
-        // listing couldn't be read.
-        assert!(
-            blocking(
-                "http://127.0.0.1:8317",
-                "anthropic/claude-sonnet-4-5-20250929",
-                &healthy,
-                Some(&served),
-            )
-            .is_none()
-        );
-        assert!(
-            blocking(
-                "http://127.0.0.1:8317",
-                "anthropic/claude-sonnet-4-5",
-                &healthy,
-                None,
-            )
-            .is_none()
-        );
-
-        // An unreachable proxy or a missing login still answers for itself,
-        // and does so before the model is looked at.
+        assert!(blocking("http://127.0.0.1:8317", &healthy).is_none());
         let down = AuthHealth {
             proxy_up: false,
             ..healthy.clone()
         };
-        assert_eq!(
-            blocking("http://nope:1", "anthropic/claude-sonnet-4-5", &down, None)
-                .unwrap()
-                .field,
-            "proxy-card"
+        let problem = blocking("http://nope:1", &down).unwrap();
+        assert_eq!(problem.field, "proxy-card");
+        assert!(
+            problem.message.contains("http://nope:1"),
+            "{}",
+            problem.message
         );
         let logged_out = AuthHealth {
             connected: false,
             ..healthy.clone()
         };
         assert_eq!(
-            blocking(
-                "http://127.0.0.1:8317",
-                "anthropic/claude-sonnet-4-5",
-                &logged_out,
-                Some(&served),
-            )
-            .unwrap()
-            .field,
+            blocking("http://127.0.0.1:8317", &logged_out)
+                .unwrap()
+                .field,
             "proxy-card"
         );
+        // Without a management key a login can't be seen, so its absence
+        // can't block either.
+        let unmanaged = AuthHealth {
+            managed: false,
+            ..logged_out
+        };
+        assert!(blocking("http://127.0.0.1:8317", &unmanaged).is_none());
     }
 
     #[test]

@@ -534,7 +534,8 @@
       gap: 8px 12px;
     }
 
-    #notes-note {
+    #notes-note,
+    #s-provider-models {
       font-size: 0.85em;
     }
 
@@ -1254,8 +1255,9 @@
         <div class="forge-head" title="Turns reach the model through CLIProxyAPI, which handles the credentials.">
           <span class="name">CLIProxyAPI <span class="hint" aria-hidden="true">?</span></span>
         </div>
-        <div class="field"><label for="s-model">Model</label>
-          <select id="s-model"></select>
+        <div class="field"><label for="s-provider">Provider</label>
+          <select id="s-provider"></select>
+          <span class="muted" id="s-provider-models"></span>
         </div>
         <div class="field">
           <label for="proxy-base-url">URL
@@ -2017,27 +2019,35 @@
     // picked by hand.
     const repos = new Map();
 
-    // The choices from /api/options: the model IDs opencode can resolve right
-    // now, the providers routed through the proxy, and the tasks parsed out of
-    // the sweep command.
-    let options = {models: [], providers: [], tasks: []};
+    // The choices from /api/options: the providers routed through the proxy,
+    // each with the models ranking.txt picks for it out of what opencode and
+    // the proxy offer right now (or why there are none), and the tasks
+    // parsed out of the sweep command.
+    let options = {providers: [], tasks: []};
 
-    // A stored value that is no longer on offer (auth that stopped loading, a
-    // task slug an older sweep.md defined) is kept as an extra choice rather
-    // than silently rewritten to something else. Only models of the providers
-    // routed through the proxy are offered: the selector lives in the proxy
-    // card, and whatever else opencode can resolve isn't backed by it.
-    function renderModels(selected) {
-      const offered = options.models.filter(id =>
-        (options.providers || []).includes(id.split("/")[0]));
-      const choices = offered.map(id => ({value: id, textContent: id}));
-      if (selected && !offered.includes(selected))
+    // A stored value that is no longer on offer (a provider from a
+    // hand-edited config.json, a task slug an older sweep.md defined) is
+    // kept as an extra choice rather than silently rewritten to something
+    // else.
+    function renderProviders(selected) {
+      const choices = options.providers.map(p => ({value: p.id, textContent: p.id}));
+      if (selected && !options.providers.some(p => p.id === selected))
         choices.push({value: selected, textContent: `${selected} (not offered)`});
-      if (!choices.length)
-        choices.push({value: "", textContent: "none — is the proxy connected?", disabled: true});
-      $("s-model").replaceChildren(...choices.map(choice =>
+      if (!selected)
+        choices.unshift({value: "", textContent: "pick one", disabled: true});
+      $("s-provider").replaceChildren(...choices.map(choice =>
         Object.assign(document.createElement("option"), choice)));
-      $("s-model").value = selected;
+      $("s-provider").value = selected;
+      renderProviderModels();
+    }
+
+    // Which models the selected provider's turns would run on, under the
+    // selector, so a pick says what it buys before it is saved.
+    function renderProviderModels() {
+      const p = options.providers.find(p => p.id === $("s-provider").value);
+      $("s-provider-models").textContent = !p ? ""
+        : p.models ? `runs on ${p.models.greater}, lesser ${p.models.lesser}`
+        : p.unavailable;
     }
 
     // The task columns of the matrix: every task the sweep command defines,
@@ -2326,7 +2336,7 @@
     }
 
     function renderSettings(s) {
-      renderModels(s.model);
+      renderProviders(s.provider);
       $("proxy-base-url").value = s.proxy.base_url;
       // Both keys are optional, and each is useless for a different reason
       // when unset, so the empty placeholder says which.
@@ -2410,7 +2420,7 @@
           api_key: $("proxy-api-key").value,
           management_key: $("proxy-management-key").value,
         },
-        model: $("s-model").value,
+        provider: $("s-provider").value,
         rate_limit: tasks === null ? null : {tasks, hours: hours ?? 1},
         turn_timeout_secs: minutes === null ? 0 : minutes * 60,
         sign_commits: $("s-sign-commits").checked,
@@ -2650,6 +2660,7 @@
     $("settings").addEventListener("change", event => {
       if (event.target.id === "s-schedule-enabled") paintSchedule();
       if (event.target.id === "f-kind") switchForge(event.target.value);
+      if (event.target.id === "s-provider") renderProviderModels();
       scheduleSave(0);
     });
     // The octocat is already inlined for the forge card; reuse it.

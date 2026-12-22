@@ -1,0 +1,40 @@
+# The models turns may run on, per provider, best first within each tier.
+#
+# One `provider/model tier` per line. The provider is the one picked in the
+# settings, the model is the ID opencode and CLIProxyAPI both answer for
+# (CLIProxyAPI serves some models only under their dated IDs), and the tier
+# is `greater` (a turn that has to get things right) or `lesser` (one that
+# just has to get them done cheaply).
+#
+# Of the models both opencode and the proxy offer, codemine takes the first
+# `greater` line as the greater model and the first `lesser` line as the
+# lesser one. A provider with no `lesser` model on offer uses its greater one
+# for both, and one with no `greater` model on offer the other way round.
+# A model listed nowhere here is never picked, so a new release runs only
+# once it is added.
+
+anthropic/claude-opus-5-6 greater
+anthropic/claude-opus-5-5 greater
+anthropic/claude-opus-5 greater
+anthropic/claude-opus-4-8 greater
+anthropic/claude-opus-4-7 greater
+anthropic/claude-opus-4-6 greater
+anthropic/claude-sonnet-5-6 lesser
+anthropic/claude-sonnet-5-5 lesser
+anthropic/claude-sonnet-5 lesser
+anthropic/claude-sonnet-4-6 lesser
+anthropic/claude-haiku-5-5 lesser
+anthropic/claude-haiku-4-5-20251001 lesser
+
+openai/gpt-5.6 greater
+openai/gpt-5.5 greater
+openai/gpt-5.4 greater
+openai/gpt-5.2 greater
+openai/gpt-5.4-mini lesser
+
+google/gemini-3.1-pro-preview greater
+google/gemini-pro-latest greater
+google/gemini-3.8-flash lesser
+google/gemini-3.6-flash lesser
+google/gemini-3-flash-preview lesser
+google/gemini-flash-latest lesser

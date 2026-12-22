@@ -46,16 +46,16 @@ impl ForgeKind {
 /// The `opencode models` listing, cached until invalidated: it shells out
 /// to opencode, which can take the better part of a minute on small hosts.
 /// Only a non-empty listing sticks — caching a failure (say, opencode
-/// misconfigured at startup) would pin an empty dropdown until the next
+/// misconfigured at startup) would leave nothing to run on until the next
 /// restart, so an empty result is retried on the next call instead.
 static MODELS: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
-/// The models the web UI offers: what opencode can resolve, narrowed to
-/// what the proxy behind it will actually answer for. opencode lists the
-/// whole catalog its provider config covers, including undated aliases
-/// (`anthropic/claude-sonnet-4-5`) that CLIProxyAPI serves only under their
-/// dated IDs — offering those meant a reasonable pick from the dropdown
-/// killed every turn. A proxy whose listing can't be read narrows nothing.
+/// The models on offer, which `crate::models` picks the ranked ones from:
+/// what opencode can resolve, narrowed to what the proxy behind it will
+/// actually answer for. opencode lists the whole catalog its provider config
+/// covers, including undated aliases (`anthropic/claude-sonnet-4-5`) that
+/// CLIProxyAPI serves only under their dated IDs, and a turn on one of those
+/// dies at once. A proxy whose listing can't be read narrows nothing.
 pub fn models(proxy: &crate::settings::ProxySettings) -> Vec<String> {
     let listed = listing();
     match crate::proxy::served_models(proxy) {
@@ -240,6 +240,8 @@ impl Forge {
 /// turn so UI changes apply at the next turn boundary.
 pub struct Config {
     pub forge: Forge,
+    /// The `provider/model` ID the turn runs on: the configured provider's
+    /// greater model (see `crate::models`).
     pub model: String,
     pub turn_timeout: Duration,
     /// Root of the persistent workspace where repositories stay cloned across
