@@ -348,9 +348,16 @@
       color: #61afef;
     }
 
+    /* A cut gem: the crown's table and side facets over the pavilion's
+     three, shaded in the running blue so it still reads as that outcome. */
     .outcome.running::before {
-      content: "◆";
+      content: "";
+      display: inline-block;
+      width: 1.15em;
+      height: 1em;
+      vertical-align: -0.12em;
       margin-right: 6px;
+      background: no-repeat center / contain url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 14'%3E%3Cpolygon points='0,5 4,1 5,5' fill='%239fd4ff'/%3E%3Cpolygon points='4,1 12,1 11,5 5,5' fill='%23d6eeff'/%3E%3Cpolygon points='12,1 16,5 11,5' fill='%237cc0f5'/%3E%3Cpolygon points='0,5 5,5 8,14' fill='%2361afef'/%3E%3Cpolygon points='5,5 11,5 8,14' fill='%238ccaf7'/%3E%3Cpolygon points='11,5 16,5 8,14' fill='%233d8fd6'/%3E%3C/svg%3E");
       animation: pulse 1.5s infinite;
     }
 
