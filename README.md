@@ -139,6 +139,7 @@ repositories.
   PR settles.
 - **Token thrift**: a comment, review request, conflict, issue or push gets one
   turn rather than one per look, a merge nobody commented on gets none, each
-  turn leaves notes for the next, and recently active repos get turns first.
+  turn leaves notes for the next, and a cheap model picks the next turn from
+  what each task has found lately.
   Optional [codegraph](https://github.com/colbymchenry/codegraph) and
   [rtk](https://github.com/rtk-ai/rtk) support cut token usage further.

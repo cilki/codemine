@@ -115,6 +115,17 @@ fn parse(stdout: &str) -> Option<Version> {
 }
 
 #[cfg(test)]
+impl Version {
+    /// An opencode of this major version, for the tests that start one.
+    pub fn test(major: u64) -> Version {
+        Version {
+            text: format!("{major}.0.0"),
+            major,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

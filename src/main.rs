@@ -5,6 +5,7 @@
 //! configured through the always-on web UI and persisted in the workspace.
 
 mod child;
+mod chooser;
 mod commands;
 mod config;
 mod deliveries;
@@ -152,6 +153,12 @@ fn main() -> Result<()> {
     // How many draws in a row have found nothing, which is what lengthens the
     // gap before the next one — see `idle_gap`.
     let mut idle_draws: u32 = 0;
+    // What the chooser said that later passes act on: the pick it made
+    // while the last turn ran, and how long an answer of "nothing" stands.
+    let mut plan = chooser::Plan {
+        ahead: !cli.once,
+        ..chooser::Plan::default()
+    };
     loop {
         // Ahead of the settings: no edit on the page fixes an opencode that
         // can't say its version, and every turn would start it with flags
@@ -299,7 +306,7 @@ fn main() -> Result<()> {
         // ones not asked about within the hour; nothing at all most passes.
         ledger.settle(&cfg.forge, status::epoch_now());
         match turn::run(
-            &cfg, &opencode, &status, &pending, &marks, &ledger, &weights, draw,
+            &cfg, &opencode, &status, &pending, &marks, &ledger, &weights, draw, &mut plan,
         ) {
             // An off-hours pass whose queued activity turned out to be
             // handled already (or on a repository since disabled) says
@@ -349,7 +356,11 @@ fn main() -> Result<()> {
                 idle_draws = idle_draws.saturating_add(1);
                 sleep(&cli, None, &status, &pending, Some(idle_draws), edited);
             }
-            Ok(Report::Ran { verdict, outcome }) => {
+            Ok(Report::Ran {
+                verdict,
+                outcome,
+                model,
+            }) => {
                 idle_draws = 0;
                 if blocked.cleared() {
                     info!("taking turns again");
@@ -363,11 +374,8 @@ fn main() -> Result<()> {
                     Status::update(&status, |s| s.oauth_gated_until = Some(until));
                 }
                 if let Some(complaint) = verdict.rejected_model {
-                    error!(
-                        "opencode refused {}, passing over it from now on: {complaint}",
-                        cfg.model
-                    );
-                    refused.insert(cfg.model.clone());
+                    error!("opencode refused {model}, passing over it from now on: {complaint}");
+                    refused.insert(model);
                 }
                 if outcome == Outcome::Completed {
                     // Recorded with or without a limit, so one set later
@@ -565,7 +573,7 @@ fn runnable(
     let offered = config::models(&settings.proxy);
     let models = models::resolve(&settings.provider, &offered, refused)
         .map_err(|reason| vec![Problem::new("s-provider", reason)])?;
-    let mut cfg = settings.to_config(workspace, models.greater);
+    let mut cfg = settings.to_config(workspace, models);
 
     // Cached, so resolving is a map lookup on every pass but the first.
     // Errors are returned rather than logged here: the caller logs whatever

@@ -240,9 +240,10 @@ impl Forge {
 /// turn so UI changes apply at the next turn boundary.
 pub struct Config {
     pub forge: Forge,
-    /// The `provider/model` ID the turn runs on: the configured provider's
-    /// greater model (see `crate::models`).
-    pub model: String,
+    /// The configured provider's two models (see `crate::models`): a turn
+    /// runs on the greater one unless the chooser picked the lesser, and the
+    /// chooser itself runs on the lesser.
+    pub models: crate::models::Models,
     pub turn_timeout: Duration,
     /// Root of the persistent workspace where repositories stay cloned across
     /// turns.

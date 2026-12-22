@@ -94,7 +94,7 @@ impl Trigger {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Trigger::PrComment => "pr_comment",
             Trigger::IssueComment => "issue_comment",
@@ -337,6 +337,17 @@ impl<'a> Probe<'a> {
         self.items(task, repo)
             .iter()
             .any(|item| !self.marks.passed(task, self.forge.kind, repo, item))
+    }
+
+    /// What the task's forge triggers show on the repository, split as the
+    /// chooser is shown it: the items the task hasn't passed on, and how
+    /// many it has.
+    pub fn news(&self, task: &str, repo: &str) -> (Vec<String>, usize) {
+        let (passed, news): (Vec<String>, Vec<String>) = self
+            .items(task, repo)
+            .into_iter()
+            .partition(|item| self.marks.passed(task, self.forge.kind, repo, item));
+        (news, passed.len())
     }
 
     /// Whether a turn the user asked for by name has anything to act on,

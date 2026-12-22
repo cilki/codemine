@@ -8,10 +8,11 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use tracing::{info, warn};
 use wait_timeout::ChildExt;
 
+use crate::chooser::{self, Consulted};
 use crate::config::{Config, Forge, ForgeKind};
 use crate::deliveries::{CLOCK_SLACK_SECS, Deliveries, Opened};
 use crate::ledger::Ledger;
@@ -68,6 +69,8 @@ pub enum Report {
         /// one counts toward the rate limit, and after a cancelled one the
         /// main loop skips the between-turn sleep.
         outcome: Outcome,
+        /// The `provider/model` ID the turn ran on.
+        model: String,
     },
 }
 
@@ -242,6 +245,11 @@ impl Turn<'_> {
 /// queued — see `Draw`. `marks` is what each task has already passed on,
 /// which keeps one event from giving it two turns, and `weights` times and
 /// weighs the rest; `ledger` is where what the turn delivered is kept.
+/// `plan` is what the chooser said that this pass and the next act on.
+///
+/// Inside the schedule's window, and with no turn asked for by name, the
+/// chooser picks the pair — see `chooser` — and is asked again while the
+/// turn runs, for the next one. Without an answer from it the pass draws.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     cfg: &Config,
@@ -252,6 +260,7 @@ pub fn run(
     ledger: &Deliveries,
     weights: &Ledger,
     draw: Draw,
+    plan: &mut chooser::Plan,
 ) -> Result<Report> {
     let forge = &cfg.forge;
     let pool = pool(forge)?;
@@ -269,24 +278,57 @@ pub fn run(
     // What was waiting before the pick takes its choice off the queues, so a
     // pause that lands while it is probing can hand the choice back.
     let (asked, active) = (pending.requests(), pending.activity());
-    let picked = pick(
-        forge,
-        &pool,
-        pending,
-        draw,
-        |task, repo| probe.has_work(task, repo),
-        |task, repo| probe.fires(task, repo),
-        |task, repo| weights.overdue(task, forge.kind, repo, now, trigger::period(task)?),
-        |task, repo| {
-            !weights.resting(task, forge.kind, repo, now, || {
-                crate::humans::last_seen(forge, repo)
-            })
-        },
-        |task, repo| {
-            let seen = crate::humans::last_seen(forge, repo);
-            weights.weight(task, forge.kind, repo, now) * crate::humans::boost(seen, now)
-        },
-    );
+    // A turn asked for by name goes ahead of anything the chooser would
+    // pick, and off hours only the forge's own asks run: `pick` has both.
+    let consulted = match draw {
+        Draw::Any if asked.is_empty() => Some(chooser::consult(
+            plan,
+            !active.is_empty(),
+            now,
+            |chosen| resolve(forge, &pool, chosen).is_some(),
+            || {
+                ask_chooser(
+                    cfg,
+                    opencode,
+                    situation(cfg, &pool, &probe, weights, None, now),
+                )
+            },
+        )),
+        _ => None,
+    };
+    let chosen = match consulted {
+        Some(Consulted::Turn(chosen)) => Some(chosen),
+        Some(Consulted::Nothing) => {
+            // The activity that woke the chooser has had its answer.
+            while pending.pop().is_some() {}
+            return Ok(Report::Idle(Idle::NothingToDo));
+        }
+        Some(Consulted::Failed) | None => None,
+    };
+    let picked = match &chosen {
+        Some(chosen) => {
+            while pending.pop().is_some() {}
+            resolve(forge, &pool, chosen).map(|(task, repo)| (task, repo, None))
+        }
+        None => pick(
+            forge,
+            &pool,
+            pending,
+            draw,
+            |task, repo| probe.has_work(task, repo),
+            |task, repo| probe.fires(task, repo),
+            |task, repo| weights.overdue(task, forge.kind, repo, now, trigger::period(task)?),
+            |task, repo| {
+                !weights.resting(task, forge.kind, repo, now, || {
+                    crate::humans::last_seen(forge, repo)
+                })
+            },
+            |task, repo| {
+                let seen = crate::humans::last_seen(forge, repo);
+                weights.weight(task, forge.kind, repo, now) * crate::humans::boost(seen, now)
+            },
+        ),
+    };
     let Some((task, repo, focus)) = picked else {
         return Ok(Report::Idle(Idle::NothingToDo));
     };
@@ -294,9 +336,18 @@ pub fn run(
     // forge — the listing, then a probe per pair — before it has a turn to
     // start, and a pause clicked meanwhile must not be answered with one.
     if status.lock().paused {
-        put_back(pending, &asked, &active, forge.kind, task, repo, focus);
+        match chosen {
+            // The chooser's pick came off no queue, and is kept for the
+            // pass after the pause, as the queues keep theirs.
+            Some(chosen) => plan.next = Some(chosen),
+            None => put_back(pending, &asked, &active, forge.kind, task, repo, focus),
+        }
         return Ok(Report::Idle(Idle::Paused));
     }
+    let model = match chosen.as_ref().is_some_and(|chosen| chosen.lesser) {
+        true => cfg.models.lesser.clone(),
+        false => cfg.models.greater.clone(),
+    };
 
     let id = next_id();
     let (log_path, mut log) = open_log(&cfg.workspace.join("logs"), id)?;
@@ -319,7 +370,7 @@ pub fn run(
         clock: Instant::now(),
     };
     info!(
-        "new task: {} ({task} on {} {repo})",
+        "new task: {} ({task} on {} {repo}, on {model})",
         turn.dir.display(),
         turn.forge_name()
     );
@@ -350,6 +401,7 @@ pub fn run(
         return Ok(Report::Ran {
             verdict: Verdict::default(),
             outcome: Outcome::Failed,
+            model,
         });
     }
     // Whether the clone has a codegraph index, which is whether the prompt
@@ -384,8 +436,37 @@ pub fn run(
     if let Err(err) = workspace::private_dir(&turn.scratch) {
         warn!("{err:#}");
     }
-    let mut child = spawn_agent(cfg, opencode, &turn, indexed, &log)?;
-    let (exit, canceled, spent) = supervise(cfg, status, &turn, &mut child)?;
+    let mut child = spawn_agent(cfg, opencode, &model, &turn, indexed, &log)?;
+    // The chooser is asked for the next turn while this one runs, so its
+    // answer is waiting when this one ends. Off hours there is no next
+    // automatic turn to pick.
+    let ahead = plan.ahead && draw == Draw::Any;
+    let (supervised, next) = std::thread::scope(|scope| {
+        let next = ahead.then(|| {
+            scope.spawn(|| {
+                // A probe of its own: one holds its readings for one thread.
+                let probe = trigger::Probe::new(marks, forge);
+                let now = epoch_now();
+                let running = Some((task, repo));
+                ask_chooser(
+                    cfg,
+                    opencode,
+                    situation(cfg, &pool, &probe, weights, running, now),
+                )
+            })
+        });
+        let supervised = supervise(cfg, status, &turn, &mut child);
+        let next = next.map(|asking| {
+            asking
+                .join()
+                .unwrap_or_else(|_| Err(anyhow!("the chooser's thread panicked")))
+        });
+        (supervised, next)
+    });
+    let (exit, canceled, spent) = supervised?;
+    if let Some(next) = next {
+        chooser::keep(plan, next, (task, repo), epoch_now());
+    }
     let elapsed = turn.elapsed();
     // The clones in it were the turn's alone, and whatever it meant to keep
     // of them it pushed: left behind they are a build tree per turn.
@@ -426,10 +507,22 @@ pub fn run(
         Outcome::Completed => delivered(&turn),
         _ => Vec::new(),
     };
-    let own = turn.finish(status, ledger, weights, &tail, outcome, spent.clone(), opened);
-    turn.post_receipts(&cfg.model, &spent, &own);
+    let own = turn.finish(
+        status,
+        ledger,
+        weights,
+        &tail,
+        outcome,
+        spent.clone(),
+        opened,
+    );
+    turn.post_receipts(&model, &spent, &own);
 
-    Ok(Report::Ran { verdict, outcome })
+    Ok(Report::Ran {
+        verdict,
+        outcome,
+        model,
+    })
 }
 
 /// What a completed turn delivered: the PRs and issues the bot opened since
@@ -462,6 +555,89 @@ fn opened_across<'a>(
             })
         })
         .collect()
+}
+
+/// The chooser's pick as the pool spells it, or None when the pick names a
+/// repository outside the pool or a task that isn't on for it.
+fn resolve<'a>(
+    forge: &'a Forge,
+    pool: &'a [String],
+    chosen: &chooser::Chosen,
+) -> Option<(&'a str, &'a str)> {
+    let repo = pool.iter().find(|repo| **repo == chosen.repo)?;
+    let task = forge
+        .repos
+        .get(repo)?
+        .iter()
+        .find(|task| **task == chosen.task)?;
+    Some((task, repo))
+}
+
+/// Everything the chooser is shown about the pool, read now: every enabled
+/// pair with what the forge shows its task there, its history in the
+/// ledger, and the head of its notes; and when a person was last active on
+/// each repository. `running` is the turn under way, if any.
+fn situation<'a>(
+    cfg: &'a Config,
+    pool: &'a [String],
+    probe: &trigger::Probe,
+    weights: &Ledger,
+    running: Option<(&'a str, &'a str)>,
+    now: u64,
+) -> chooser::Situation<'a> {
+    let forge = &cfg.forge;
+    let seen = |repo: &str| crate::humans::last_seen(forge, repo);
+    let mut facts = Vec::new();
+    for repo in pool {
+        for task in forge.repos.get(repo).into_iter().flatten() {
+            let (news, passed) = probe.news(task, repo);
+            facts.push(chooser::Fact {
+                task,
+                repo,
+                news,
+                passed,
+                history: weights.history(task, forge.kind, repo),
+                // Only the random draw rests a pair: see `ledger`.
+                resting: trigger::random(task)
+                    && weights.resting(task, forge.kind, repo, now, || seen(repo)),
+                overdue: trigger::period(task)
+                    .and_then(|period| weights.overdue(task, forge.kind, repo, now, period)),
+                notes: chooser::notes_head(&workspace::notes_path(
+                    &cfg.workspace,
+                    forge.kind.name(),
+                    repo,
+                    task,
+                )),
+            });
+        }
+    }
+    chooser::Situation {
+        facts,
+        seen: pool
+            .iter()
+            .map(|repo| (repo.as_str(), seen(repo)))
+            .collect(),
+        running,
+        models: &cfg.models,
+        now,
+    }
+}
+
+/// Ask the chooser about `situation`, on the lesser model.
+fn ask_chooser(
+    cfg: &Config,
+    opencode: &crate::opencode::Version,
+    situation: chooser::Situation,
+) -> Result<chooser::Answer> {
+    let output = chooser::ask(
+        "opencode",
+        opencode,
+        &cfg.models.lesser,
+        &chooser::prompt(&situation),
+        &chooser::home(&cfg.workspace),
+        chooser::TIMEOUT,
+    )?;
+    chooser::parse(&output, &situation.facts)
 }
 
 /// Everything the draw may choose from: every enabled repository the forge
@@ -635,19 +811,20 @@ fn open_log(logs_dir: &Path, id: u64) -> Result<(PathBuf, File)> {
 fn spawn_agent(
     cfg: &Config,
     opencode: &crate::opencode::Version,
+    model: &str,
     turn: &Turn,
     indexed: bool,
     log: &File,
 ) -> Result<Child> {
     // Commits are attributed to the model that authored them; the email comes
     // from the forge's account via identity::resolve.
-    let author = crate::settings::model_author_name(&cfg.model);
+    let author = crate::settings::model_author_name(model);
     Command::new("opencode")
         .arg("run")
         // Which flags keep the session private and pre-approved depends on the
         // opencode: see `Version::run_flags`.
         .args(opencode.run_flags())
-        .args(["--model", &cfg.model])
+        .args(["--model", model])
         // One argument, so a clone path with spaces in it stays whole.
         .arg(crate::prompts::sweep_prompt(
             &crate::prompts::Assignment {
@@ -978,7 +1155,7 @@ mod tests {
 
     use super::{
         Draw, ExitStatus, Outcome, PAGE_SIZE, Verdict, listed_repo, note, open_log, opened_across,
-        outcome_of, paginate, pick, put_back, read_tail, safe_repo_path,
+        outcome_of, paginate, pick, put_back, read_tail, resolve, safe_repo_path,
     };
     use crate::config::{Forge, ForgeKind};
     use crate::events::Pending;
@@ -1122,6 +1299,28 @@ mod tests {
         );
         assert_eq!(picked, None);
         assert!(pending.is_empty());
+    }
+
+    /// The chooser's pick runs only as a pair the pool has on: a
+    /// repository the forge doesn't list, or a task that is off for it, is
+    /// no pick at all.
+    #[test]
+    fn a_chosen_pair_must_be_on_in_the_pool() {
+        let (mut forge, pool) = Forge::sweep(&["me/one", "me/two"], &["docs", "review"]);
+        forge.repos.get_mut("me/two").unwrap().remove("docs");
+        let chosen = |task: &str, repo: &str| crate::chooser::Chosen {
+            task: task.into(),
+            repo: repo.into(),
+            lesser: false,
+            why: String::new(),
+        };
+        assert_eq!(
+            resolve(&forge, &pool, &chosen("docs", "me/one")),
+            Some(("docs", "me/one"))
+        );
+        assert_eq!(resolve(&forge, &pool, &chosen("docs", "me/two")), None);
+        assert_eq!(resolve(&forge, &pool, &chosen("review", "me/gone")), None);
+        assert_eq!(resolve(&forge, &pool, &chosen("bump", "me/one")), None);
     }
 
     fn request(repo: &str, task: &'static str) -> crate::events::Request {

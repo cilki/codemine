@@ -25,6 +25,17 @@ pub struct Models {
     pub lesser: String,
 }
 
+#[cfg(test)]
+impl Models {
+    /// One model for both tiers, for the tests that need a config.
+    pub fn test(model: &str) -> Models {
+        Models {
+            greater: model.into(),
+            lesser: model.into(),
+        }
+    }
+}
+
 /// The ranking's `provider/model` IDs with their tiers, best first. A line
 /// that isn't `id tier` is a mistake in the file, which a test catches.
 fn ranking() -> impl Iterator<Item = (&'static str, Tier)> {

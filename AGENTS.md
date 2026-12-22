@@ -37,9 +37,11 @@ logins show no bars.
 The settings pick a provider, not a model. `ranking.txt` lists each
 provider's models best first, each tagged `greater` or `lesser`; before every
 turn codemine takes the first of each tier that both opencode and the proxy
-offer (`models::resolve`), and turns run on the greater one. A model opencode
-refuses during a turn is passed over for the next one down until restart. A
-new model release runs only once it is added to `ranking.txt`.
+offer (`models::resolve`). Turns run on the greater one unless the chooser
+(see *Choosing turns*) picks the lesser, and the chooser runs on the lesser.
+A model opencode refuses during a turn is passed over for the next one down
+until restart. A new model release runs only once it is added to
+`ranking.txt`.
 
 rtk savings are estimated at 4 bytes per token: the percentage is reliable, the
 token counts approximate.
@@ -205,10 +207,34 @@ branch moves" behind, nor to obey one it finds. The settings page can clear
 every notes file at once (`DELETE /api/notes`), after which each task's next
 turn on each repository starts as its first did.
 
+### Choosing turns
+
+Inside the schedule's window, with no turn asked for by name, the chooser
+picks the next turn (`chooser`): an `opencode run` on the provider's lesser
+model with every permission denied, started in `chooser/cwd` with an opencode
+data directory of its own (`chooser/data`, emptied before each run, so its
+tokens are never counted as a turn's). Its prompt lists every enabled (task,
+repository) pair with what the forge shows the task there (new items, and how
+many it passed on), its ledger history, whether it is due or resting, the head
+of its notes, the task's description and triggers, and when a person was last
+active on each repository. It answers with one JSON line naming a pair and
+`greater` or `lesser` for the turn's model, or `null` for nothing. Review
+requests get no special case; the prompt tells it to rank waiting people first.
+
+- It is asked while each turn runs, for the turn after it, so the answer is
+  waiting when the turn ends. Forge activity queued after it answered wakes
+  it: the next pass asks again instead of using the stored pick.
+- An answer of nothing stands for 30 minutes, cut short by forge activity.
+- No usable answer (an error, 3 minutes without one, a line that isn't JSON, a
+  pair that doesn't run) falls back to the draw below for that pass.
+- Off hours, and for named requests, the queues and the draw decide as before.
+- What it last printed is in `chooser/answer.log` and `chooser/stderr.log`.
+
 ### Drawing turns
 
-Each pass asks three things in order, and the first with an answer gets the
-turn. A task with several triggers is asked about under each.
+The fallback when the chooser gives no usable answer, and the whole pick off
+hours. Each pass asks three things in order, and the first with an answer
+gets the turn. A task with several triggers is asked about under each.
 
 1. Forge triggers: every enabled pair with one is probed, review requests
    first and the rest in a shuffled order; the first that fires wins.

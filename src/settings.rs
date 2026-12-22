@@ -336,15 +336,15 @@ impl Settings {
         problems
     }
 
-    /// The runnable snapshot for a turn, run on `model`. Only for settings
-    /// whose `problems` came back empty, which the main loop has already
-    /// asked by the time it gets here.
-    pub fn to_config(&self, workspace: &Path, model: String) -> Config {
+    /// The runnable snapshot for a turn, run on one of `models`. Only for
+    /// settings whose `problems` came back empty, which the main loop has
+    /// already asked by the time it gets here.
+    pub fn to_config(&self, workspace: &Path, models: crate::models::Models) -> Config {
         Config {
             forge: self
                 .runtime_forge()
                 .expect("a forge without problems is active"),
-            model,
+            models,
             turn_timeout: Duration::from_secs(self.turn_timeout_secs),
             workspace: workspace.to_owned(),
         }
@@ -539,7 +539,10 @@ mod tests {
     fn configured_settings_build_a_config() {
         let settings = configured();
         assert!(settings.problems().is_empty());
-        let config = settings.to_config(Path::new("/tmp/ws"), "anthropic/claude".into());
+        let config = settings.to_config(
+            Path::new("/tmp/ws"),
+            crate::models::Models::test("anthropic/claude"),
+        );
         assert_eq!(config.forge.kind, ForgeKind::Github);
         assert_eq!(config.forge.url, "https://github.com");
         assert_eq!(config.forge.credential_user(), "x-access-token");
@@ -565,7 +568,10 @@ mod tests {
             .repos
             .insert("owner/repo".into(), repo(true, &["lint", "docs"]));
         assert!(settings.problems().is_empty());
-        let config = settings.to_config(Path::new("/tmp/ws"), "anthropic/claude".into());
+        let config = settings.to_config(
+            Path::new("/tmp/ws"),
+            crate::models::Models::test("anthropic/claude"),
+        );
         assert_eq!(config.forge.repos["owner/repo"], ["docs".to_owned()].into());
         // The stored picks are left alone, so a hand-edited config.json isn't
         // rewritten behind the user's back.
@@ -591,7 +597,10 @@ mod tests {
             .forge
             .repos
             .insert("owner/other".into(), repo(false, &["docs"]));
-        let config = settings.to_config(Path::new("/tmp/ws"), "anthropic/claude".into());
+        let config = settings.to_config(
+            Path::new("/tmp/ws"),
+            crate::models::Models::test("anthropic/claude"),
+        );
         assert!(!config.forge.repos.contains_key("owner/other"));
         assert!(!config.forge.runs("docs", "owner/other"));
 
@@ -683,7 +692,10 @@ mod tests {
 
         settings.forge.url = "https://git.example.com".into();
         assert!(settings.problems().is_empty());
-        let config = settings.to_config(Path::new("/tmp/ws"), "anthropic/claude".into());
+        let config = settings.to_config(
+            Path::new("/tmp/ws"),
+            crate::models::Models::test("anthropic/claude"),
+        );
         assert_eq!(config.forge.url, "https://git.example.com");
         // Gitea's credential user is the login, read off the forge later.
         assert_eq!(config.forge.credential_user(), "");

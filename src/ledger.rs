@@ -162,6 +162,30 @@ impl Ledger {
         let key = key(task, forge, repo);
         weigh(self.entries.lock().get(&key), now)
     }
+
+    /// The pair's history as the chooser is shown it; None for a pair that
+    /// has never had a turn.
+    pub fn history(&self, task: &str, forge: ForgeKind, repo: &str) -> Option<History> {
+        let entries = self.entries.lock();
+        let entry = entries.get(&key(task, forge, repo))?;
+        Some(History {
+            drawn: entry.drawn,
+            completed: entry.completed,
+            skipped: entry.skipped,
+            streak: entry.streak,
+        })
+    }
+}
+
+/// One pair's history, read out of the ledger: when its latest turn
+/// started, how many of its turns completed and skipped, and how many of
+/// the latest skipped in a row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct History {
+    pub drawn: u64,
+    pub completed: u32,
+    pub skipped: u32,
+    pub streak: u32,
 }
 
 /// One task's entry for one repository. None of the three parts can contain a
