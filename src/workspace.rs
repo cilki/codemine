@@ -280,17 +280,7 @@ pub struct JsonStore<T> {
 
 impl<T: serde::de::DeserializeOwned + serde::Serialize + Default> JsonStore<T> {
     pub fn load(path: PathBuf) -> JsonStore<T> {
-        let value = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
-                warn!("ignoring {}: {err}", path.display());
-                T::default()
-            }),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => T::default(),
-            Err(err) => {
-                warn!("failed to read {}: {err}", path.display());
-                T::default()
-            }
-        };
+        let value = read_json(&path);
         JsonStore {
             path: Some(path),
             value: Mutex::new(value),
@@ -307,6 +297,23 @@ impl<T: serde::de::DeserializeOwned + serde::Serialize + Default> JsonStore<T> {
             && let Err(err) = write_json(path, value)
         {
             warn!("failed to save {}: {err:#}", path.display());
+        }
+    }
+}
+
+/// Read what [`write_json`] wrote, for a file the runner can rebuild from
+/// scratch: one that is missing reads as the default, and one that can't be
+/// read or parsed is logged and read as the default too.
+pub fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+            warn!("ignoring {}: {err}", path.display());
+            T::default()
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => T::default(),
+        Err(err) => {
+            warn!("failed to read {}: {err}", path.display());
+            T::default()
         }
     }
 }

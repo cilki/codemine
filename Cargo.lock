@@ -413,7 +413,6 @@ dependencies = [
  "anyhow",
  "axum",
  "cilki",
- "fastrand",
  "libc",
  "reqwest",
  "rusqlite",

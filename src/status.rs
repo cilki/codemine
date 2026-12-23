@@ -459,22 +459,12 @@ impl Status {
     /// the previous process, and write to it from here on. Each record's log
     /// is `logs/<id>.log`; any other log there — a turn the process died
     /// during, say — is deleted, since no record leads to it. Completions too
-    /// old for any window are dropped. Like the skip cache, a file that is
-    /// missing or can't be read is logged and started over: it isn't the
-    /// user's to fix. Returns the largest turn id on record, for
+    /// old for any window are dropped. Like the ledgers, a file that is
+    /// missing or can't be read is started over (see
+    /// [`crate::workspace::read_json`]): it isn't the user's to fix. Returns the largest turn id on record, for
     /// `turn::resume_ids_after`.
     pub fn restore(&mut self, history: PathBuf, logs: &Path) -> u64 {
-        let loaded: History = match std::fs::read(&history) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
-                warn!("ignoring {}: {err}", history.display());
-                History::default()
-            }),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => History::default(),
-            Err(err) => {
-                warn!("failed to read {}: {err}", history.display());
-                History::default()
-            }
-        };
+        let loaded: History = crate::workspace::read_json(&history);
         let mut turns = loaded.turns;
         turns.truncate(HISTORY);
         for record in &mut turns {
