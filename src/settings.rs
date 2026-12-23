@@ -23,11 +23,14 @@ pub struct Settings {
     /// The one forge the runner sweeps.
     pub forge: ForgeSettings,
     /// The provider whose models turns run on, one of the proxy's routes
-    /// (`anthropic`, `openai`, `google`); empty means unconfigured. Which of
-    /// its models is `crate::models`' call. Configs written while this was a
-    /// `model` setting still load, with that model's provider.
+    /// (`anthropic`, `openai`, `google`); empty means unconfigured. Configs
+    /// written while this was a `model` setting still load, with that
+    /// model's provider.
     #[serde(alias = "model", deserialize_with = "provider_of")]
     pub provider: String,
+    /// The models picked over the ranking's for either tier. Picks of another
+    /// provider's models are kept but don't apply (see `crate::models`).
+    pub models: crate::models::Picks,
     /// At most this many completed (not skipped) tasks in any rolling
     /// window; None is unlimited. Configs written while this was a
     /// fractional `hourly_limit` still load: the old key is ignored, so the
@@ -55,6 +58,7 @@ impl Default for Settings {
             proxy: ProxySettings::default(),
             forge: ForgeSettings::default(),
             provider: String::new(),
+            models: Default::default(),
             rate_limit: None,
             turn_timeout_secs: 21600,
             schedule: Schedule::default(),

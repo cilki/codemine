@@ -1,10 +1,11 @@
-//! Which models a provider's turns run on. The settings name a provider, not
-//! a model: the models come from `ranking.txt`, which this repository keeps
-//! up to date, matched against what opencode and the proxy offer right now.
+//! Which models a provider's turns run on. The settings name a provider and,
+//! optionally, a model for either tier; a tier left alone takes its best model
+//! from `ranking.txt`, which this repository keeps up to date, matched against
+//! what opencode and the proxy offer right now.
 
 use std::collections::BTreeSet;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The ranking, as maintained in the repository.
 const RANKING: &str = include_str!("../ranking.txt");
@@ -23,6 +24,15 @@ pub struct Models {
     pub greater: String,
     /// The best cheap model on offer, for turns that only have to get done.
     pub lesser: String,
+}
+
+/// The models picked by hand in the settings, as `provider/model` IDs. None
+/// follows the ranking, so a better release takes over once it is listed.
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Picks {
+    pub greater: Option<String>,
+    pub lesser: Option<String>,
 }
 
 #[cfg(test)]
@@ -54,26 +64,43 @@ fn ranking() -> impl Iterator<Item = (&'static str, Tier)> {
         })
 }
 
+/// `provider`'s ranked models out of those `offered`, best first.
+fn on_offer(provider: &str, offered: &[String]) -> impl Iterator<Item = (&'static str, Tier)> {
+    ranking().filter(move |(id, _)| {
+        id.split_once('/').is_some_and(|(p, _)| p == provider)
+            && offered.iter().any(|offer| offer == id)
+    })
+}
+
+/// The models the settings can pick from for `provider`, best first.
+pub fn choices(provider: &str, offered: &[String]) -> Vec<&'static str> {
+    on_offer(provider, offered).map(|(id, _)| id).collect()
+}
+
 /// The models `provider`'s turns run on, out of those `offered` (the
 /// `provider/model` IDs opencode can resolve and the proxy serves), leaving
-/// out the ones opencode has `refused`. Err says why there are none.
+/// out the ones opencode has `refused`. A pick that isn't among them (another
+/// provider's, say) counts as no pick. Err says why there are none.
 pub fn resolve(
     provider: &str,
+    picks: &Picks,
     offered: &[String],
     refused: &BTreeSet<String>,
 ) -> Result<Models, String> {
-    let best = |tier| {
-        ranking()
-            .filter(|(id, of)| {
-                *of == tier
-                    && id.split_once('/').is_some_and(|(p, _)| p == provider)
-                    && !refused.contains(*id)
-                    && offered.iter().any(|offer| offer == id)
-            })
-            .map(|(id, _)| id.to_owned())
-            .next()
+    let usable: Vec<_> = on_offer(provider, offered)
+        .filter(|(id, _)| !refused.contains(*id))
+        .collect();
+    let model = |tier, pick: &Option<String>| {
+        usable
+            .iter()
+            .find(|(id, _)| pick.as_deref() == Some(*id))
+            .or_else(|| usable.iter().find(|(_, of)| *of == tier))
+            .map(|(id, _)| (*id).to_owned())
     };
-    match (best(Tier::Greater), best(Tier::Lesser)) {
+    match (
+        model(Tier::Greater, &picks.greater),
+        model(Tier::Lesser, &picks.lesser),
+    ) {
         (Some(greater), Some(lesser)) => Ok(Models { greater, lesser }),
         (Some(only), None) | (None, Some(only)) => Ok(Models {
             greater: only.clone(),
@@ -119,6 +146,14 @@ mod tests {
                     "{provider} has no {tier:?} model"
                 );
             }
+            // The settings' slider reads the lines as strongest to weakest.
+            let tiers = ranking().filter(|(id, _)| id.starts_with(&format!("{provider}/")));
+            assert!(
+                tiers
+                    .map(|(_, of)| of)
+                    .is_sorted_by_key(|of| of == Tier::Lesser),
+                "{provider} has a lesser model above a greater one"
+            );
         }
         for (id, _) in ranking() {
             let (provider, model) = id.split_once('/').expect("a provider/model ID");
@@ -134,6 +169,7 @@ mod tests {
     fn the_best_offered_model_of_each_tier_is_picked() {
         let models = resolve(
             "anthropic",
+            &Picks::default(),
             &offered(&[
                 "anthropic/claude-haiku-4-5-20251001",
                 "anthropic/claude-opus-4-6",
@@ -160,14 +196,20 @@ mod tests {
     fn a_missing_tier_borrows_the_other() {
         let only_lesser = resolve(
             "anthropic",
+            &Picks::default(),
             &offered(&["anthropic/claude-haiku-5-5"]),
             &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(only_lesser.greater, "anthropic/claude-haiku-5-5");
         assert_eq!(only_lesser.lesser, "anthropic/claude-haiku-5-5");
-        let only_greater =
-            resolve("openai", &offered(&["openai/gpt-5.5"]), &BTreeSet::new()).unwrap();
+        let only_greater = resolve(
+            "openai",
+            &Picks::default(),
+            &offered(&["openai/gpt-5.5"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(only_greater.lesser, "openai/gpt-5.5");
     }
 
@@ -177,12 +219,55 @@ mod tests {
     fn a_refused_model_gives_way_to_the_next() {
         let on_offer = offered(&["anthropic/claude-opus-5-6", "anthropic/claude-opus-5"]);
         let refused: BTreeSet<String> = ["anthropic/claude-opus-5-6".to_owned()].into();
-        let models = resolve("anthropic", &on_offer, &refused).unwrap();
+        let models = resolve("anthropic", &Picks::default(), &on_offer, &refused).unwrap();
         assert_eq!(models.greater, "anthropic/claude-opus-5");
 
-        let err = resolve("anthropic", &on_offer[..1], &refused).unwrap_err();
+        let err = resolve("anthropic", &Picks::default(), &on_offer[..1], &refused).unwrap_err();
         assert!(err.contains("anthropic/claude-opus-5-6"), "{err}");
-        let err = resolve("google", &on_offer, &BTreeSet::new()).unwrap_err();
+        let err = resolve("google", &Picks::default(), &on_offer, &BTreeSet::new()).unwrap_err();
         assert!(err.contains("google"), "{err}");
+    }
+
+    /// A pick decides its own tier, whichever tier the ranking has the model
+    /// in, and leaves the other to the ranking. One that can't run (not on
+    /// offer, refused, another provider's) gives way to the ranking's.
+    #[test]
+    fn a_pick_overrides_the_ranking_while_it_can_run() {
+        let on_offer = offered(&[
+            "anthropic/claude-opus-5-6",
+            "anthropic/claude-sonnet-5-6",
+            "anthropic/claude-haiku-5-5",
+            "openai/gpt-5.6",
+        ]);
+        assert_eq!(
+            choices("anthropic", &on_offer),
+            [
+                "anthropic/claude-opus-5-6",
+                "anthropic/claude-sonnet-5-6",
+                "anthropic/claude-haiku-5-5",
+            ]
+        );
+        let none = BTreeSet::new();
+        let picks = Picks {
+            greater: Some("anthropic/claude-sonnet-5-6".into()),
+            lesser: None,
+        };
+        let models = resolve("anthropic", &picks, &on_offer, &none).unwrap();
+        assert_eq!(models.greater, "anthropic/claude-sonnet-5-6");
+        assert_eq!(models.lesser, "anthropic/claude-sonnet-5-6");
+
+        let picks = Picks {
+            greater: Some("openai/gpt-5.6".into()),
+            lesser: Some("anthropic/claude-haiku-5-5".into()),
+        };
+        let models = resolve("anthropic", &picks, &on_offer, &none).unwrap();
+        assert_eq!(models.greater, "anthropic/claude-opus-5-6");
+        assert_eq!(models.lesser, "anthropic/claude-haiku-5-5");
+
+        let refused = ["anthropic/claude-haiku-5-5".to_owned()].into();
+        let models = resolve("anthropic", &picks, &on_offer, &refused).unwrap();
+        assert_eq!(models.lesser, "anthropic/claude-sonnet-5-6");
+        let models = resolve("anthropic", &picks, &on_offer[..2], &none).unwrap();
+        assert_eq!(models.lesser, "anthropic/claude-sonnet-5-6");
     }
 }

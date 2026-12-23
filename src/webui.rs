@@ -465,9 +465,10 @@ fn appended(file: &mut std::fs::File, offset: u64) -> std::io::Result<(String, u
 }
 
 /// The choices the settings form renders: the providers routed through the
-/// proxy, each with the models its turns would run on (picked from
+/// proxy, each with the models to pick from, best first (the ones in
 /// `ranking.txt` out of an `opencode models` listing fetched once and cached,
-/// narrowed to what the proxy serves) or why there are none, and the tasks,
+/// narrowed to what the proxy serves), and the two its turns run on when none
+/// is picked, or why there are none; and the tasks,
 /// which come from the embedded sweep command so the per-repository toggles
 /// can't drift from the prompt.
 async fn api_options(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -481,8 +482,17 @@ async fn api_options(State(state): State<AppState>) -> Json<serde_json::Value> {
     let providers: Vec<serde_json::Value> = crate::proxy::providers()
         .into_iter()
         .map(
-            |provider| match crate::models::resolve(provider, &offered, &Default::default()) {
-                Ok(models) => json!({ "id": provider, "models": models }),
+            |provider| match crate::models::resolve(
+                provider,
+                &Default::default(),
+                &offered,
+                &Default::default(),
+            ) {
+                Ok(models) => json!({
+                    "id": provider,
+                    "models": models,
+                    "choices": crate::models::choices(provider, &offered),
+                }),
                 Err(reason) => json!({ "id": provider, "unavailable": reason }),
             },
         )
@@ -911,6 +921,7 @@ mod tests {
                 "repos": { "me/repo": { "enabled": true, "tasks": ["docs"] } },
             },
             "provider": "anthropic",
+            "models": { "greater": null, "lesser": "anthropic/claude-haiku-5-5" },
             "rate_limit": { "tasks": 1, "hours": 2 },
         });
         let response = request(addr, "PUT", "/api/settings", &update.to_string());
@@ -923,6 +934,7 @@ mod tests {
         assert_eq!(status["allowance"]["hours"], 2);
         assert_eq!(status["allowance"]["completions"], json!([]));
         let value = body_json(&response);
+        assert_eq!(value["models"], update["models"]);
         assert_eq!(value["forge"]["kind"], "gitlab");
         assert_eq!(value["forge"]["token_set"], true);
         assert!(value["forge"].get("token").is_none());
@@ -1219,7 +1231,7 @@ mod tests {
             match models.is_object() {
                 true => [&models["greater"], &models["lesser"]]
                     .iter()
-                    .all(|id| id.as_str().is_some_and(|id| id.contains('/'))),
+                    .all(|id| provider["choices"].as_array().unwrap().contains(id)),
                 false => provider["unavailable"].is_string(),
             }
         }));

@@ -546,6 +546,81 @@
       font-size: 0.85em;
     }
 
+    /* Two range inputs on one track. Only the thumbs take the pointer, so
+     the input on top doesn't cover the other's. */
+    .slider {
+      position: relative;
+      height: 20px;
+    }
+
+    .slider::before {
+      content: "";
+      position: absolute;
+      inset: 8px 0;
+      border-radius: 2px;
+      background: rgb(62, 68, 70);
+    }
+
+    .slider input {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      border: none;
+      background: none;
+      appearance: none;
+      pointer-events: none;
+    }
+
+    .slider input::-webkit-slider-thumb {
+      appearance: none;
+      box-sizing: border-box;
+      width: 16px;
+      height: 16px;
+      border: 2px solid var(--accent);
+      border-radius: 50%;
+      background: var(--thumb);
+      cursor: pointer;
+      pointer-events: auto;
+    }
+
+    .slider input::-moz-range-thumb {
+      box-sizing: border-box;
+      width: 16px;
+      height: 16px;
+      border: 2px solid var(--accent);
+      border-radius: 50%;
+      background: var(--thumb);
+      cursor: pointer;
+      pointer-events: auto;
+    }
+
+    .slider input:focus-visible::-webkit-slider-thumb {
+      outline: 2px solid #e8eaed;
+    }
+
+    .slider input:focus-visible::-moz-range-thumb {
+      outline: 2px solid #e8eaed;
+    }
+
+    #s-lesser {
+      --thumb: rgb(24, 26, 27);
+    }
+
+    #s-greater {
+      --thumb: var(--accent);
+    }
+
+    .slider-ends {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 2px 16px;
+      font-size: 0.85em;
+    }
+
     #pause.active {
       border-color: #e67e22;
       color: #e67e22;
@@ -1265,6 +1340,17 @@
         <div class="field"><label for="s-provider">Provider</label>
           <select id="s-provider"></select>
           <span class="muted" id="s-provider-models"></span>
+          <div id="s-models" hidden
+            title="Weakest model on the left, strongest on the right. The filled handle is the greater model, which turns run on unless the work is mechanical; the hollow one is the lesser model, which does the mechanical turns and picks what runs next. A handle left on its default moves to newer models as codemine adds them.">
+            <div class="slider">
+              <input id="s-lesser" type="range" min="0" step="1" aria-label="lesser model">
+              <input id="s-greater" type="range" min="0" step="1" aria-label="greater model">
+            </div>
+            <div class="slider-ends muted">
+              <span id="s-lesser-name"></span>
+              <span id="s-greater-name"></span>
+            </div>
+          </div>
         </div>
         <div class="field">
           <label for="proxy-base-url">URL
@@ -2028,10 +2114,14 @@
     const repos = new Map();
 
     // The choices from /api/options: the providers routed through the proxy,
-    // each with the models ranking.txt picks for it out of what opencode and
-    // the proxy offer right now (or why there are none), and the tasks
-    // parsed out of the sweep command.
+    // each with the ranked models opencode and the proxy offer right now,
+    // best first, and the two that run when none is picked (or why there are
+    // none), and the tasks parsed out of the sweep command.
     let options = {providers: [], tasks: []};
+
+    // The models picked over those two; null follows the ranking. A pick that
+    // isn't on offer is kept, not rewritten, until its handle is moved.
+    let picks = {greater: null, lesser: null};
 
     // A stored value that is no longer on offer (a provider from a
     // hand-edited config.json, a task slug an older sweep.md defined) is
@@ -2049,13 +2139,42 @@
       renderProviderModels();
     }
 
-    // Which models the selected provider's turns would run on, under the
-    // selector, so a pick says what it buys before it is saved.
+    const providerOption = () => options.providers.find(p => p.id === $("s-provider").value);
+
+    // The slider of the selected provider's models, weakest to strongest,
+    // with a handle on each of the two its turns run on.
     function renderProviderModels() {
-      const p = options.providers.find(p => p.id === $("s-provider").value);
-      $("s-provider-models").textContent = !p ? ""
-        : p.models ? `runs on ${p.models.greater}, lesser ${p.models.lesser}`
-        : p.unavailable;
+      const p = providerOption();
+      $("s-provider-models").textContent = p?.unavailable ?? "";
+      $("s-models").hidden = !p?.models;
+      if (!p?.models) return;
+      const last = p.choices.length - 1;
+      for (const tier of ["lesser", "greater"]) {
+        const picked = p.choices.includes(picks[tier]);
+        const model = picked ? picks[tier] : p.models[tier];
+        const name = model.slice(p.id.length + 1);
+        const input = $("s-" + tier);
+        input.max = last;
+        input.value = last - p.choices.indexOf(model);
+        input.disabled = !last;
+        input.setAttribute("aria-valuetext", name);
+        const missing = !picked && picks[tier]?.startsWith(p.id + "/")
+          ? `${picks[tier].slice(p.id.length + 1)} not offered` : "default";
+        $(`s-${tier}-name`).textContent = `${tier}: ${name}` + (picked ? "" : ` (${missing})`);
+      }
+    }
+
+    // A handle moved past the other takes it along, so the greater model is
+    // never the weaker one and two handles on one spot can't get stuck.
+    function moveModel(tier) {
+      const p = providerOption();
+      const at = Number($("s-" + tier).value);
+      const other = tier === "greater" ? "lesser" : "greater";
+      const passed = tier === "greater" ? at < $("s-lesser").value : at > $("s-greater").value;
+      const model = p.choices[p.choices.length - 1 - at];
+      for (const t of passed ? [tier, other] : [tier])
+        picks[t] = model === p.models[t] ? null : model;
+      renderProviderModels();
     }
 
     // The task columns of the matrix: every task the sweep command defines,
@@ -2344,6 +2463,7 @@
     }
 
     function renderSettings(s) {
+      picks = s.models;
       renderProviders(s.provider);
       $("proxy-base-url").value = s.proxy.base_url;
       // Both keys are optional, and each is useless for a different reason
@@ -2429,6 +2549,7 @@
           management_key: $("proxy-management-key").value,
         },
         provider: $("s-provider").value,
+        models: picks,
         rate_limit: tasks === null ? null : {tasks, hours: hours ?? 1},
         turn_timeout_secs: minutes === null ? 0 : minutes * 60,
         sign_commits: $("s-sign-commits").checked,
@@ -2662,6 +2783,8 @@
     // save at once. Secret fields (the forge token, proxy keys) are left to
     // `change` alone, so a partial secret is never stored. The tasks dialog's
     // controls save themselves.
+    for (const tier of ["lesser", "greater"])
+      $("s-" + tier).oninput = () => moveModel(tier);
     $("settings").addEventListener("input", event => {
       if (event.target.type !== "password") scheduleSave(600);
     });

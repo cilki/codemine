@@ -589,7 +589,7 @@ fn runnable(
     // and the proxy offer now: a model the proxy stops serving, or a better
     // one it starts to, moves the turns with it.
     let offered = config::models(&settings.proxy);
-    let models = models::resolve(&settings.provider, &offered, refused)
+    let models = models::resolve(&settings.provider, &settings.models, &offered, refused)
         .map_err(|reason| vec![Problem::new("s-provider", reason)])?;
     let mut cfg = settings.to_config(workspace, models);
 

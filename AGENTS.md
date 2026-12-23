@@ -41,10 +41,13 @@ polls the account's 5-hour and 7-day usage through the proxy every five
 minutes while the page is open; only Claude logins report usage, so other
 logins show no bars.
 
-The settings pick a provider, not a model. `ranking.txt` lists each
-provider's models best first, each tagged `greater` or `lesser`; before every
-turn codemine takes the first of each tier that both opencode and the proxy
-offer (`models::resolve`). Turns run on the greater one unless the chooser
+The settings pick a provider and, with a two-handled slider, optionally its
+greater and lesser models. `ranking.txt` lists each provider's models best
+first, each tagged `greater` or `lesser`; before every turn codemine takes, for
+each tier, the picked model, or without a pick the first of that tier, out of
+those both opencode and the proxy offer (`models::resolve`). A handle left on
+the default stores no pick, so it moves on to newer models, and a pick that
+can't run falls back to the default without being forgotten. Turns run on the greater one unless the chooser
 (see *Choosing turns*) picks the lesser, and the chooser runs on the lesser.
 A model opencode refuses during a turn is passed over for the next one down
 until restart. A new model release runs only once it is added to

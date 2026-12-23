@@ -6,7 +6,9 @@
 # is `greater` (a turn that has to get things right) or `lesser` (one that
 # just has to get them done cheaply).
 #
-# Of the models both opencode and the proxy offer, codemine takes the first
+# The settings' slider runs through a provider's lines in this order, so list
+# its `greater` models before its `lesser` ones. For a handle nobody moved:
+# of the models both opencode and the proxy offer, codemine takes the first
 # `greater` line as the greater model and the first `lesser` line as the
 # lesser one. A provider with no `lesser` model on offer uses its greater one
 # for both, and one with no `greater` model on offer the other way round.
