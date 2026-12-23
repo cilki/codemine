@@ -10,7 +10,6 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::config::ForgeKind;
-use crate::trigger::Trigger;
 
 /// The prompt every turn runs, rendered by `sweep_prompt`. It is written as
 /// an opencode command (front matter, `$1`–`$4`) but no longer installed as
@@ -83,18 +82,21 @@ fn edit_json(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) -> Result<(
     crate::workspace::write_json(path, &after)
 }
 
+/// The tasks that answer what the forge's activity brings in, a comment or
+/// a review request, which the chooser gives a turn of their own as soon as
+/// that activity lands.
+const ANSWERING: [&str; 2] = ["respond", "review"];
+
 /// The tasks a turn of `task` may take on as part of its own work: every
 /// task in the pool that `enabled` says is ticked for the repository, less
-/// `task` itself and the tasks the forge's activity queues (`review` and
-/// `respond`), which get turns of their own the moment that activity lands.
-/// The rest wait for their own triggers, so a `respond` turn that recognizes
-/// one of their jobs in a comment or an assigned issue does it rather than
-/// leaving it for a draw that may be days away.
+/// `task` itself and the tasks in [`ANSWERING`]. The rest may wait a while
+/// for a turn, so a `respond` turn that recognizes one of their jobs in a
+/// comment or an assigned issue does it rather than leaving it for later.
 pub fn other_tasks(task: &str, enabled: impl Fn(&str) -> bool) -> Vec<&'static str> {
     tasks()
         .iter()
         .map(|t| t.slug.as_str())
-        .filter(|slug| *slug != task && !crate::trigger::queued(slug))
+        .filter(|slug| *slug != task && !ANSWERING.contains(slug))
         .filter(|slug| enabled(slug))
         .collect()
 }
@@ -136,10 +138,13 @@ pub struct Assignment<'a> {
     /// The workspace's notes directory, which the prompt spells the shared
     /// notes files out from: see `workspace::notes_dir`.
     pub notes_dir: &'a Path,
+    /// The unread notification threads the turn was picked for, which the
+    /// runner marks read once it answers: see [`threads_section`].
+    pub threads: &'a [crate::events::Thread],
 }
 
 /// The sweep prompt for one turn: `SWEEP`, with the user's own tasks merged
-/// into its task sections and its trigger lines dropped, without its front matter, with
+/// into its task sections, without its front matter, with
 /// `$1`–`$9` replaced by the turn's [`Assignment`], and the paragraph between
 /// the `codegraph` markers kept only when the tool it recommends is there to
 /// use — `install_mcp` wires `codegraph_explore` in on the same condition,
@@ -151,8 +156,9 @@ pub struct Assignment<'a> {
 /// Replaced in a single pass, so a value that itself contains `$2` and the
 /// like is inserted as it is rather than expanded again. A turn a forge
 /// comment asked for gets a closing section quoting it (see
-/// [`focus_section`]), added after the replacement so nothing in the comment
-/// is expanded either.
+/// [`focus_section`]), and one the chooser picked for notification threads
+/// a section listing them ([`threads_section`]), both added after the
+/// replacement so nothing in them is expanded either.
 pub fn sweep_prompt(
     turn: &Assignment,
     codegraph: bool,
@@ -203,7 +209,35 @@ pub fn sweep_prompt(
     if let Some(focus) = focus {
         prompt.push_str(&focus_section(focus));
     }
+    if !turn.threads.is_empty() {
+        prompt.push_str(&threads_section(turn.threads));
+    }
     prompt
+}
+
+/// The section that tells a turn which unread notification threads it was
+/// picked to answer, so it knows which the runner will mark read for it.
+fn threads_section(threads: &[crate::events::Thread]) -> String {
+    let mut section = String::from(
+        "\n# Notifications\n\n\
+         This turn was picked to answer these unread notification threads. The runner\n\
+         marks them read once the turn ends with a marker, whichever marker it is:\n\n",
+    );
+    for thread in threads {
+        let what = match thread.subject {
+            crate::events::Subject::Pr => "PR",
+            _ => "issue",
+        };
+        section.push_str(&format!("- thread {}: {what}", thread.id));
+        if let Some(number) = thread.number {
+            section.push_str(&format!(" #{number}"));
+        }
+        if !thread.title.is_empty() {
+            section.push_str(&format!(" \"{}\"", thread.title));
+        }
+        section.push('\n');
+    }
+    section
 }
 
 /// The section that tells a turn a forge comment asked for it: who asked,
@@ -412,26 +446,10 @@ fn configures_codegraph(path: &Path) -> bool {
 pub struct Task {
     pub slug: String,
     pub description: String,
-    /// What gives the task a turn, as the section's `<!-- trigger: … -->`
-    /// lines declare it, in the order they come; empty when it declares
-    /// none.
-    #[serde(skip)]
-    triggers: Vec<Trigger>,
     /// The section's markdown as the prompt carries it: no heading, no
-    /// trigger lines, no surrounding blank lines.
+    /// surrounding blank lines.
     #[serde(skip)]
     body: String,
-}
-
-impl Task {
-    /// What gives the task a turn. A section that declares no trigger is
-    /// drawn at random.
-    pub fn triggers(&self) -> &[Trigger] {
-        match self.triggers.is_empty() {
-            true => &[Trigger::Random],
-            false => &self.triggers,
-        }
-    }
 }
 
 /// The sweep command taken apart into the prose before its task sections,
@@ -521,7 +539,7 @@ fn parse_sweep(source: &str) -> Result<Sweep> {
     let tasks = sections
         .into_iter()
         .map(|(slug, lines)| section(slug, &lines))
-        .collect::<Result<_>>()?;
+        .collect();
     Ok(Sweep {
         preamble,
         tasks,
@@ -537,34 +555,29 @@ fn section_slug(line: &str) -> Option<&str> {
         .and_then(|s| s.strip_suffix('"'))
 }
 
-/// One task section's lines as a task: its `<!-- trigger: … -->` lines read
-/// off and dropped, the rest kept as the body.
-fn section(slug: &str, lines: &[&str]) -> Result<Task> {
-    let mut triggers = Vec::new();
+/// One task section's lines as a task, kept as its body. A
+/// `<!-- trigger: … -->` line, which said what gave the task a turn before
+/// the chooser picked every turn, is dropped with a warning: it is for the
+/// runner and not the agent, and the runner no longer reads it. What the
+/// task's prose says is what the chooser goes by.
+fn section(slug: &str, lines: &[&str]) -> Task {
     let mut body = Vec::new();
     for line in lines {
         if let Some(name) = directive(line, "trigger") {
-            let trigger = Trigger::from_name(name).with_context(|| {
-                format!(
-                    "task \"{slug}\" declares an unknown trigger \"{name}\" \
-                     (expected one of {})",
-                    Trigger::NAMES
-                )
-            })?;
-            if !triggers.contains(&trigger) {
-                triggers.push(trigger);
-            }
+            tracing::warn!(
+                "task \"{slug}\": trigger lines are no longer read; dropping \"{name}\" \
+                 (say how often the task is worth a turn in its instructions instead)"
+            );
         } else {
             body.push(line.trim_end_matches(['\n', '\r']));
         }
     }
     let body = body.join("\n").trim_matches('\n').to_owned();
-    Ok(Task {
+    Task {
         slug: slug.to_owned(),
         description: describe(&body),
-        triggers,
         body,
-    })
+    }
 }
 
 /// The value a `<!-- key: value -->` line gives `key`.
@@ -580,9 +593,8 @@ fn directive<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 /// The built-in command with the user's task file merged in, and rendered
 /// back out for the prompt. A custom section for a slug the command defines
-/// appends to its instructions, and replaces its triggers when it declares
-/// any of its own; a section for any other slug is a new task, after the
-/// built-in ones. Anything in the file outside a task section is ignored.
+/// appends to its instructions; a section for any other slug is a new task,
+/// after the built-in ones. Anything in the file outside a task section is ignored.
 fn merge(mut sweep: Sweep, custom: &str) -> Result<Sweep> {
     for task in parse_sweep(custom)?.tasks {
         if let Some(existing) = sweep.tasks.iter_mut().find(|t| t.slug == task.slug) {
@@ -592,9 +604,6 @@ fn merge(mut sweep: Sweep, custom: &str) -> Result<Sweep> {
                 }
                 existing.body.push_str(&task.body);
                 existing.description = describe(&existing.body);
-            }
-            if !task.triggers.is_empty() {
-                existing.triggers = task.triggers;
             }
         } else {
             validate_slug(&task.slug)?;
@@ -699,17 +708,18 @@ mod tests {
         );
     }
 
-    /// Taking the command apart and putting it back together changes nothing
-    /// but the trigger lines, which are for the runner and not the agent.
+    /// Taking the command apart and putting it back together changes
+    /// nothing, and it carries no trigger line for the runner to warn about.
     #[test]
-    fn the_builtin_command_renders_as_written_less_its_trigger_lines() {
+    fn the_builtin_command_renders_as_written() {
         let source = str::from_utf8(SWEEP).unwrap();
-        let expected: String = source
-            .split_inclusive('\n')
-            .filter(|line| directive(line, "trigger").is_none())
-            .collect();
-        assert_ne!(expected, source, "sweep.md declares no trigger");
-        assert_eq!(sweep().rendered, expected);
+        assert!(
+            !source
+                .lines()
+                .any(|line| directive(line, "trigger").is_some()),
+            "sweep.md still declares a trigger"
+        );
+        assert_eq!(sweep().rendered, source);
         assert!(sweep().trailer.starts_with("# General information"));
     }
 
@@ -734,57 +744,41 @@ mod tests {
         );
         assert!(!pool.rendered.contains("prose nobody reads"));
         assert_eq!(pool.tasks.len(), tasks().len());
-        // Without a trigger line of its own, the built-in triggers stand.
-        let bump = merged("## \"bump\"\n- Also the lockfile\n").unwrap();
-        let bump = bump.tasks.iter().find(|t| t.slug == "bump").unwrap();
-        assert_eq!(bump.triggers(), [Trigger::Weekly]);
     }
 
-    /// The trigger lines of a custom section replace the built-in task's
-    /// rather than adding to them, or there would be no way to drop one.
+    /// A trigger line left in a task file from before the chooser picked
+    /// every turn is dropped, from the instructions and the prompt both,
+    /// whatever it names, rather than failing startup.
     #[test]
-    fn a_custom_section_can_change_a_builtin_tasks_triggers() {
-        let pool = merged("## \"respond\"\n<!-- trigger: issue_comment -->\n").unwrap();
-        let respond = pool.tasks.iter().find(|t| t.slug == "respond").unwrap();
-        assert_eq!(respond.triggers(), [Trigger::IssueComment]);
-        assert_eq!(respond.description, task("respond").unwrap().description);
-        assert!(!pool.rendered.contains("trigger"), "{}", pool.rendered);
-    }
-
-    /// A section may carry several trigger lines, each naming one; a
-    /// repeated one counts once, and a section with none is drawn at random.
-    #[test]
-    fn a_task_takes_every_trigger_its_section_names() {
+    fn a_trigger_line_is_dropped() {
         let pool = merged(
-            "## \"changelog\"\n<!-- trigger: monthly -->\n<!-- trigger: pr_comment -->\n\
-             <!-- trigger: monthly -->\n- Keep CHANGELOG.md\n\n## \"labels\"\n- Label new issues\n",
+            "## \"respond\"\n<!-- trigger: issue_comment -->\n\n\
+             ## \"changelog\"\n<!-- trigger: hourly -->\n- Keep CHANGELOG.md\n",
         )
         .unwrap();
         let by_slug = |slug| pool.tasks.iter().find(|t| t.slug == slug).unwrap();
         assert_eq!(
-            by_slug("changelog").triggers(),
-            [Trigger::Monthly, Trigger::PrComment]
+            by_slug("respond").description,
+            task("respond").unwrap().description
         );
-        assert_eq!(by_slug("labels").triggers(), [Trigger::Random]);
         assert_eq!(by_slug("changelog").description, "- Keep CHANGELOG.md");
+        assert!(!pool.rendered.contains("trigger"), "{}", pool.rendered);
     }
 
     #[test]
     fn a_custom_section_for_a_new_slug_is_a_new_task() {
         let pool = merged(
-            "## \"changelog\"\n<!-- trigger: daily -->\n\n- Keep CHANGELOG.md in step \
+            "## \"changelog\"\n\n- Keep CHANGELOG.md in step \
              with the\n  merged PRs on $2\n\n## \"labels\"\n\n- Label new issues\n",
         )
         .unwrap();
         let slugs: Vec<&str> = pool.tasks.iter().map(|t| t.slug.as_str()).collect();
         assert_eq!(&slugs[slugs.len() - 2..], ["changelog", "labels"]);
         let changelog = &pool.tasks[slugs.len() - 2];
-        assert_eq!(changelog.triggers(), [Trigger::Daily]);
         assert_eq!(
             changelog.description,
             "- Keep CHANGELOG.md in step with the merged PRs on $2"
         );
-        assert_eq!(pool.tasks[slugs.len() - 1].triggers(), [Trigger::Random]);
         // New sections land after the built-in ones and before the trailer.
         assert!(
             pool.rendered.contains(
@@ -798,10 +792,6 @@ mod tests {
 
     #[test]
     fn a_malformed_task_file_is_refused() {
-        let Err(err) = merged("## \"x\"\n<!-- trigger: hourly -->\n- y\n") else {
-            panic!("an unknown trigger was accepted");
-        };
-        assert!(format!("{err:#}").contains("unknown trigger \"hourly\""), "{err:#}");
         for slug in ["a:b", "two words", ""] {
             assert!(merged(&format!("## \"{slug}\"\n- y\n")).is_err(), "{slug}");
         }
@@ -890,6 +880,7 @@ mod tests {
                 repos: &["cilki/lib", "cilki/$4-site"],
                 scratch: Path::new("/work/scratch/12"),
                 notes_dir: Path::new("/work/notes"),
+                threads: &[],
             },
             true,
             None,
@@ -957,11 +948,59 @@ mod tests {
                 repos: &[],
                 scratch: Path::new("/s"),
                 notes_dir: Path::new("/work/notes"),
+                threads: &[],
             },
             true,
             None,
         );
-        assert!(prompt.contains("enabled on this repository: none."), "{prompt}");
+        assert!(
+            prompt.contains("enabled on this repository: none."),
+            "{prompt}"
+        );
+    }
+
+    /// A turn picked for notification threads is told which, after the
+    /// rest of the prompt, with what each is about where the feed said.
+    #[test]
+    fn sweep_prompt_lists_the_threads_the_turn_was_picked_for() {
+        use crate::events::{Subject, Thread};
+        let threads = [
+            Thread {
+                id: "55".into(),
+                stamp: "t1".into(),
+                subject: Subject::Pr,
+                number: Some(12),
+                title: "Fix $1".into(),
+            },
+            Thread {
+                id: "56".into(),
+                stamp: "t1".into(),
+                subject: Subject::Issue,
+                number: None,
+                title: String::new(),
+            },
+        ];
+        let assignment = |threads| Assignment {
+            task: "respond",
+            repo: "me/repo",
+            forge: "gitea",
+            dir: Path::new("/r"),
+            notes: Path::new("/n/respond.md"),
+            others: &[],
+            repos: &[],
+            scratch: Path::new("/s"),
+            notes_dir: Path::new("/work/notes"),
+            threads,
+        };
+        let plain = sweep_prompt(&assignment(&[]), true, None);
+        assert!(!plain.contains("# Notifications"));
+        let picked = sweep_prompt(&assignment(&threads), true, None);
+        let section = picked.strip_prefix(plain.as_str()).expect("appended");
+        assert!(section.starts_with("\n# Notifications\n"), "{section}");
+        assert!(
+            section.ends_with("- thread 55: PR #12 \"Fix $1\"\n- thread 56: issue\n"),
+            "{section}"
+        );
     }
 
     /// A turn a forge comment asked for ends on that comment, quoted as it
@@ -985,6 +1024,7 @@ mod tests {
                 repos: &[],
                 scratch: Path::new("/s"),
                 notes_dir: Path::new("/work/notes"),
+                threads: &[],
             },
             true,
             None,
@@ -1000,6 +1040,7 @@ mod tests {
                 repos: &[],
                 scratch: Path::new("/s"),
                 notes_dir: Path::new("/work/notes"),
+                threads: &[],
             },
             true,
             Some(&focus),
@@ -1026,6 +1067,7 @@ mod tests {
                 repos: &[],
                 scratch: Path::new("/s"),
                 notes_dir: Path::new("/work/notes"),
+                threads: &[],
             },
             true,
             Some(&bare),
@@ -1053,6 +1095,7 @@ mod tests {
                 repos: &[],
                 scratch: Path::new("/s"),
                 notes_dir: Path::new("/work/notes"),
+                threads: &[],
             },
             true,
             None,
@@ -1068,6 +1111,7 @@ mod tests {
                 repos: &[],
                 scratch: Path::new("/s"),
                 notes_dir: Path::new("/work/notes"),
+                threads: &[],
             },
             false,
             None,
@@ -1109,6 +1153,7 @@ mod tests {
                     repos,
                     scratch: Path::new("/s/3"),
                     notes_dir: Path::new("/work/notes"),
+                    threads: &[],
                 },
                 true,
                 None,

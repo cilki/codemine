@@ -1,125 +1,19 @@
-//! The draw, and the forge reads behind it: cheap answers to whether a task
-//! has anything to act on, so the runner can tell before burning an agent
-//! session discovering it. The same reads decide priority: something
-//! happening on the forge outranks whatever the clock or a blind draw would
-//! have picked.
+//! The forge reads behind the chooser's picture of each repository — cheap
+//! answers to whether anything is waiting there, so the runner can tell
+//! before burning an agent session discovering it — and the rest of what
+//! the runner asks the forge directly: what a turn opened, what became of
+//! it, its receipt, and the branch it leaves behind.
 
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use reqwest::Method;
-use tracing::{debug, info};
 
 use crate::config::{Forge, ForgeKind};
-use crate::trigger;
 
 /// Open PRs examined per repository; the bot's own open PRs, and the ones it
 /// is asked to review, fit well inside one page.
 pub const PR_LIMIT: usize = 20;
-
-/// Draw a (task, repo) pair worth an agent turn. The pairs are every
-/// repository in `pool` with every task it has on (`Forge::repos`), and each
-/// task's triggers say which of three passes it is asked about in; a task
-/// with several is in each of theirs.
-///
-/// The tasks something on the forge triggers go first, and the first pair
-/// `fires` says has news wins, so responsive work (a review request, a
-/// comment, a conflicting PR) is never waiting on a lucky draw. Review
-/// requests are asked about ahead of the rest — see `events` — and the
-/// order is otherwise shuffled.
-///
-/// Then the timed tasks: `overdue` says how far past its period a pair is,
-/// and the one furthest past it wins.
-///
-/// Only once neither has anything do the random tasks get their turn, as
-/// one pass in an order drawn by `weigh`: a pair is placed ahead of another
-/// with the odds their weights give it, so a heavier pair is more likely —
-/// never certain — to go first. The caller's weights favour a repository a
-/// person has been active on lately (`humans`). `check` passes over the
-/// pairs that are resting. None when nothing at all is worth a turn.
-pub fn draw<'a>(
-    forge: &'a Forge,
-    pool: &'a [String],
-    fires: impl Fn(&str, &str) -> bool,
-    overdue: impl Fn(&str, &str) -> Option<u64>,
-    check: impl Fn(&str, &str) -> bool,
-    weigh: impl Fn(&str, &str) -> f64,
-) -> Option<(&'a str, &'a str)> {
-    let candidates = |wanted: fn(&str) -> bool| -> Vec<(&'a str, &'a str)> {
-        pool.iter()
-            .flat_map(|repo| {
-                forge
-                    .repos
-                    .get(repo)
-                    .into_iter()
-                    .flatten()
-                    .filter(|task| wanted(task))
-                    .map(move |task| (task.as_str(), repo.as_str()))
-            })
-            .collect()
-    };
-
-    let mut events = candidates(trigger::on_events);
-    fastrand::shuffle(&mut events);
-    // Stable, so the shuffle still orders the pairs on either side.
-    events.sort_by_key(|(task, _)| !trigger::reviews(task));
-    for (task, repo) in events {
-        if fires(task, repo) {
-            return Some((task, repo));
-        }
-        // A miss here is worth a line of its own: there are few of these
-        // pairs and each cost a forge round trip. The random pass can cover
-        // every task on every repository, so its misses stay at debug.
-        info!("nothing for {task} on {repo}");
-    }
-
-    let mut due: Vec<(u64, (&'a str, &'a str))> =
-        candidates(|task| trigger::period(task).is_some())
-            .into_iter()
-            .filter_map(|(task, repo)| Some((overdue(task, repo)?, (task, repo))))
-            .collect();
-    // Shuffled first, so pairs equally overdue — every one that has never
-    // run, on a fresh ledger — aren't taken in the pool's order.
-    fastrand::shuffle(&mut due);
-    if let Some((_, pair)) = due.into_iter().max_by_key(|(late, _)| *late) {
-        return Some(pair);
-    }
-
-    // Weighed only now: a weight can cost a forge request (see `humans`),
-    // which a draw that ends above never needs.
-    for (task, repo) in weighted_order(candidates(trigger::random), |(task, repo)| {
-        weigh(task, repo)
-    }) {
-        if check(task, repo) {
-            return Some((task, repo));
-        }
-        debug!("nothing for {task} on {repo}");
-    }
-    None
-}
-
-/// `items` in a random order where each is placed with the odds its weight
-/// gives it: a weighted sample without replacement, taken all at once by
-/// keying every item with `u^(1/w)` for a uniform `u` and sorting the keys
-/// down (Efraimidis and Spirakis). The whole order is wanted, not just the
-/// first item, because the caller walks it until `check` accepts one; an
-/// order makes that one pass where a redraw per rejected item would not.
-/// A weight that isn't positive keys as 0, which lands the item last.
-fn weighted_order<T>(items: Vec<T>, weight: impl Fn(&T) -> f64) -> Vec<T> {
-    let mut keyed: Vec<(f64, T)> = items
-        .into_iter()
-        .map(|item| {
-            let weight = weight(&item);
-            let key = match weight > 0.0 {
-                true => fastrand::f64().powf(1.0 / weight),
-                false => 0.0,
-            };
-            (key, item)
-        })
-        .collect();
-    keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
-    keyed.into_iter().map(|(_, item)| item).collect()
-}
 
 /// One GET against a forge's API, through whichever CLI speaks it: `tea` has
 /// no generic api subcommand so Gitea goes over HTTP, while gh and glab
@@ -188,34 +82,38 @@ fn login(forge: &Forge) -> Result<&str> {
     }
 }
 
-/// The commit the repository's default branch is at, which is the `push`
-/// trigger's one item: a push, a merge, anything that moves the branch gives
-/// it a new one. One request, for one row of the commit listing.
-pub fn head_sha(forge: &Forge, repo: &str) -> Result<String> {
-    let commits = forge_json(
+/// When the repository's default branch last moved, in epoch seconds: the
+/// date its newest commit was committed, which a push, a merge or a rebase
+/// sets to when it happened. One request, for one row of the commit
+/// listing. None for a repository with no commit yet.
+pub fn head_moved(forge: &Forge, repo: &str) -> Result<Option<u64>> {
+    let commits = forge_rows(
         forge,
         &format!("repos/{repo}/commits?limit=1&stat=false&verification=false&files=false"),
         &format!("repos/{repo}/commits?per_page=1"),
         &format!("projects/{}/repository/commits?per_page=1", project(repo)),
     )?;
-    first_sha(&commits).context("the commit listing named no commit")
+    let Some(first) = commits.first() else {
+        return Ok(None);
+    };
+    commit_date(first)
+        .map(Some)
+        .context("the newest commit names no date")
 }
 
-/// The first commit's SHA in a listing, under either forge spelling of the
-/// field; None for an empty listing (a repository with no commits yet) or any
-/// other shape.
-fn first_sha(commits: &serde_json::Value) -> Option<String> {
-    let first = commits.as_array()?.first()?;
-    first["sha"]
+/// When a commit-listing row was committed, under each forge's spelling:
+/// `commit.committer.date` on Gitea and GitHub, `committed_date` on GitLab.
+fn commit_date(commit: &serde_json::Value) -> Option<u64> {
+    commit["commit"]["committer"]["date"]
         .as_str()
-        .or_else(|| first["id"].as_str())
-        .map(str::to_owned)
+        .or_else(|| commit["committed_date"].as_str())
+        .and_then(crate::deliveries::parse_rfc3339)
 }
 
 /// One page of the repository's open PRs, as every forge spells that listing.
 /// Both PR probes read this same page — `rebase` looks through it for the
 /// bot's own conflicting PRs, `review` for the ones it has been asked
-/// about — so a draw fetches it once per repository and answers both
+/// about — so a reading fetches it once per repository and answers both
 /// questions off it rather than making the identical request twice.
 ///
 /// An unresolved login is an error rather than an empty page, as is a
@@ -247,8 +145,8 @@ pub fn open_prs(forge: &Forge, repo: &str) -> Result<Vec<serde_json::Value>> {
 /// The bot's open PRs that conflict with their base branch, as sorted
 /// `number@head-sha` keys, read off the page [`open_prs`] fetched. A branch
 /// that is merely behind but merges cleanly doesn't count: there is nothing a
-/// rebase turn would have to resolve. These are the `pr_conflict` trigger's
-/// items: a conflict appearing adds a key, and a push to the branch moves
+/// rebase turn would have to resolve. The chooser is shown these as the
+/// repository's conflicts: a conflict appearing adds a key, and a push to the branch moves
 /// one.
 pub fn conflicting_prs(
     forge: &Forge,
@@ -288,8 +186,8 @@ pub fn conflicting_prs(
 /// The open PRs on which the bot is a pending requested reviewer, as sorted
 /// `number@head-sha` keys, read off the same page [`open_prs`] fetched. Who
 /// authored the PR doesn't come into it: a request on one of the bot's own
-/// PRs is as much work as any other. These are the `pr_review` trigger's
-/// items: submitting the review clears the request, and a push to the
+/// PRs is as much work as any other. The chooser is shown these as the
+/// repository's review requests: submitting the review clears the request, and a push to the
 /// branch moves the key.
 pub fn review_requests(
     forge: &Forge,
@@ -356,7 +254,7 @@ fn is_pr(row: &serde_json::Value) -> bool {
 /// the last word on an issue; the caller remembers its answers, since each
 /// can cost a request.
 ///
-/// These are the `issue_activity` trigger's items: a new issue adds a key, a
+/// The chooser is shown these as the issues owed an answer: a new issue adds a key, a
 /// new comment or an edit moves `updated_at`, and the bot's own answer drops
 /// the issue out.
 pub fn untriaged_issues(
@@ -690,7 +588,7 @@ fn api_call(
 
 /// How long one Gitea API request may take. Without a cap a forge that
 /// accepts the connection and then says nothing hangs the caller forever,
-/// and the callers are the activity watcher and the draw's probes — the
+/// and the callers are the activity watcher and the chooser's probes — the
 /// runner would stop taking turns at all.
 const API_TIMEOUT_SECS: u64 = 30;
 
@@ -778,8 +676,6 @@ fn pr_key(pr: &serde_json::Value) -> Option<String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::BTreeSet;
-
     use serde_json::json;
 
     use super::*;
@@ -1016,253 +912,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A draw with nothing due and every pair weighted alike, where `check`
-    /// answers for the forge triggers and the random pass both: the uniform
-    /// draw most of the tests below are about.
-    fn uniform<'a>(
-        forge: &'a Forge,
-        pool: &'a [String],
-        check: impl Fn(&str, &str) -> bool,
-    ) -> Option<(&'a str, &'a str)> {
-        draw(forge, pool, &check, |_, _| None, &check, |_, _| 1.0)
-    }
-
-    /// The weights decide the random order: a pair weighted so far above
-    /// the rest that its key rounds to 1 comes first every time, and a pair
-    /// weighted at nothing comes last.
-    #[test]
-    fn draw_takes_the_random_pairs_in_weighted_order() {
-        let (forge, pool) = Forge::sweep(&["me/one", "me/two", "me/three"], &["docs"]);
-        for _ in 0..64 {
-            let probed = std::cell::RefCell::new(Vec::new());
-            assert!(
-                draw(
-                    &forge,
-                    &pool,
-                    |_, _| false,
-                    |_, _| None,
-                    |_, repo| {
-                        probed.borrow_mut().push(repo.to_owned());
-                        false
-                    },
-                    |_, repo| match repo {
-                        "me/one" => 1e300,
-                        "me/two" => 1.0,
-                        _ => 0.0,
-                    },
-                )
-                .is_none()
-            );
-            let probed = probed.borrow();
-            assert_eq!(*probed, ["me/one", "me/two", "me/three"]);
-        }
-    }
-
-    /// A heavier pair is more likely to go first, not certain to: the order
-    /// is still a draw, so a lighter pair gets its turn now and then.
-    #[test]
-    fn a_lighter_pair_is_still_drawn_sometimes() {
-        let (forge, pool) = Forge::sweep(&["me/heavy", "me/light"], &["docs"]);
-        let mut light_first = 0;
-        for _ in 0..512 {
-            let (_, repo) = draw(
-                &forge,
-                &pool,
-                |_, _| false,
-                |_, _| None,
-                |_, _| true,
-                |_, repo| if repo == "me/heavy" { 3.0 } else { 1.0 },
-            )
-            .unwrap();
-            if repo == "me/light" {
-                light_first += 1;
-            }
-        }
-        // Expected one in four; the bounds are many standard deviations
-        // out, so the test is about the shape of the draw and not its seed.
-        assert!((40..=220).contains(&light_first), "{light_first}");
-    }
-
-    /// A draw that lands on forge or timed work never weighs anything: a
-    /// weight can cost a forge request, which that draw has no use for.
-    #[test]
-    fn work_ahead_of_the_random_pass_is_drawn_without_weighing() {
-        let weighed = std::cell::Cell::new(0);
-        let weigh = |_: &str, _: &str| {
-            weighed.set(weighed.get() + 1);
-            1.0
-        };
-        let (forge, pool) = Forge::sweep(&["me/one", "me/two"], &["docs", "rebase"]);
-        let (task, _) = draw(&forge, &pool, |_, _| true, |_, _| None, |_, _| true, weigh).unwrap();
-        assert_eq!(task, "rebase");
-
-        let (forge, pool) = Forge::sweep(&["me/one", "me/two"], &["docs", "bump"]);
-        let due = |_: &str, _: &str| Some(0);
-        let (task, _) = draw(&forge, &pool, |_, _| false, due, |_, _| true, weigh).unwrap();
-        assert_eq!(task, "bump");
-        assert_eq!(weighed.get(), 0);
-    }
-
-    /// Each pass asks only after the tasks whose triggers put them in it:
-    /// a forge-triggered task is never asked whether it is due or drawn at
-    /// random, and so on round.
-    #[test]
-    fn each_pass_asks_only_after_its_own_tasks() {
-        let (forge, pool) = Forge::sweep(&["me/repo"], &["rebase", "bump", "docs"]);
-        let asked = std::cell::RefCell::new(Vec::new());
-        let note = |pass: &str, task: &str| asked.borrow_mut().push(format!("{pass} {task}"));
-        let picked = draw(
-            &forge,
-            &pool,
-            |task, _| {
-                note("fires", task);
-                false
-            },
-            |task, _| {
-                note("overdue", task);
-                None
-            },
-            |task, _| {
-                note("check", task);
-                false
-            },
-            |_, _| 1.0,
-        );
-        assert_eq!(picked, None);
-        assert_eq!(
-            *asked.borrow(),
-            ["fires rebase", "overdue bump", "check docs"]
-        );
-    }
-
-    /// The passes run in order: forge work, then whatever is due, then the
-    /// random draw.
-    #[test]
-    fn forge_work_outranks_due_work_which_outranks_the_random_draw() {
-        let (forge, pool) = Forge::sweep(&["me/repo"], &["rebase", "bump", "docs"]);
-        let due = |_: &str, _: &str| Some(0);
-        for _ in 0..16 {
-            let picked = draw(&forge, &pool, |_, _| true, due, |_, _| true, |_, _| 1e6);
-            assert_eq!(picked, Some(("rebase", "me/repo")));
-            let picked = draw(&forge, &pool, |_, _| false, due, |_, _| true, |_, _| 1e6);
-            assert_eq!(picked, Some(("bump", "me/repo")));
-            let picked = draw(
-                &forge,
-                &pool,
-                |_, _| false,
-                |_, _| None,
-                |_, _| true,
-                |_, _| 1e6,
-            );
-            assert_eq!(picked, Some(("docs", "me/repo")));
-        }
-    }
-
-    /// Among the pairs that are due, the one furthest past its period goes
-    /// first, and a pair that isn't due is never drawn on the clock.
-    #[test]
-    fn the_most_overdue_pair_is_drawn_first() {
-        let (forge, pool) = Forge::sweep(&["me/one", "me/two", "me/three"], &["bump"]);
-        for _ in 0..16 {
-            let picked = draw(
-                &forge,
-                &pool,
-                |_, _| false,
-                |_, repo| match repo {
-                    "me/one" => Some(60),
-                    "me/two" => Some(3600),
-                    _ => None,
-                },
-                |_, _| true,
-                |_, _| 1.0,
-            );
-            assert_eq!(picked, Some(("bump", "me/two")));
-        }
-        assert!(uniform(&forge, &pool, |_, _| true).is_none());
-    }
-
-    /// A review request is asked about ahead of every other forge trigger,
-    /// so a comment task can't claim the request's notification first.
-    #[test]
-    fn review_requests_are_asked_about_first() {
-        let (forge, pool) = Forge::sweep(&["me/one", "me/two"], &["respond", "review", "rebase"]);
-        for _ in 0..16 {
-            let asked = std::cell::RefCell::new(Vec::new());
-            assert!(
-                uniform(&forge, &pool, |task, _| {
-                    asked.borrow_mut().push(task.to_owned());
-                    false
-                })
-                .is_none()
-            );
-            let asked = asked.borrow();
-            assert_eq!(asked.len(), 6, "{asked:?}");
-            assert!(asked[..2].iter().all(|task| task == "review"), "{asked:?}");
-        }
-    }
-
-    #[test]
-    fn weighted_order_keeps_every_item_and_sinks_weightless_ones() {
-        let order = weighted_order(vec![0.0, 2.0, -1.0, 5.0, 1.0], |w| *w);
-        assert_eq!(order.len(), 5);
-        assert!(order[3..].iter().all(|w| *w <= 0.0), "{order:?}");
-        assert!(weighted_order(Vec::<f64>::new(), |w| *w).is_empty());
-    }
-
-    /// Every (forge-triggered task, repo) pair is probed before giving up
-    /// on them.
-    #[test]
-    fn draw_probes_every_repository() {
-        let (forge, pool) = Forge::sweep(&["me/one", "me/two", "me/three"], &["respond", "rebase"]);
-        let seen = std::cell::RefCell::new(BTreeSet::new());
-        assert!(
-            uniform(&forge, &pool, |task, repo| {
-                seen.borrow_mut().insert(format!("{task} {repo}"));
-                false
-            })
-            .is_none()
-        );
-        assert_eq!(seen.borrow().len(), 2 * pool.len());
-    }
-
-    /// The random pass is checked too, so a resting pair is passed over;
-    /// only once nothing is left does the draw come up empty.
-    #[test]
-    fn draw_skips_a_random_task_the_check_rejects() {
-        let (forge, pool) = Forge::sweep(&["me/repo"], &["docs", "todo"]);
-        for _ in 0..16 {
-            let (task, _) = uniform(&forge, &pool, |task, _| task != "docs").unwrap();
-            assert_eq!(task, "todo");
-        }
-        assert!(uniform(&forge, &pool, |_, _| false).is_none());
-    }
-
-    /// Tasks are picked per repository: a task that is off for one
-    /// repository is never drawn there, however often it is on elsewhere,
-    /// and a repository the forge lists but the settings don't enable
-    /// contributes no pairs at all.
-    #[test]
-    fn draw_only_pairs_a_task_with_the_repositories_that_have_it_on() {
-        let (mut forge, mut pool) = Forge::sweep(&["me/one", "me/two"], &["docs", "todo"]);
-        forge.repos.get_mut("me/two").unwrap().remove("docs");
-        pool.push("me/unlisted".into());
-        let seen = std::cell::RefCell::new(BTreeSet::new());
-        assert!(
-            uniform(&forge, &pool, |task, repo| {
-                seen.borrow_mut().insert(format!("{task} {repo}"));
-                false
-            })
-            .is_none()
-        );
-        let seen = seen.borrow();
-        assert_eq!(
-            *seen,
-            ["docs me/one", "todo me/one", "todo me/two"]
-                .map(str::to_owned)
-                .into()
-        );
-    }
-
     /// A settled PR's branch is deleted only when nothing says it is still
     /// somebody's, read off each forge's spelling of the branch and of the
     /// open PRs; a field the answer leaves out keeps the branch.
@@ -1356,23 +1005,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn first_sha_reads_either_field() {
+    fn commit_date_reads_either_spelling() {
+        let at = "2026-12-01T10:00:00Z";
+        let expected = crate::deliveries::parse_rfc3339(at);
+        assert!(expected.is_some());
         assert_eq!(
-            first_sha(&json!([{"sha": "abc"}, {"sha": "old"}])),
-            Some("abc".to_owned())
+            commit_date(&json!({"commit": {"committer": {"date": at}}})),
+            expected
         );
-        assert_eq!(first_sha(&json!([{"id": "abc"}])), Some("abc".to_owned()));
-        assert_eq!(first_sha(&json!([])), None);
-        assert_eq!(first_sha(&json!({"message": "empty repository"})), None);
+        assert_eq!(commit_date(&json!({"committed_date": at})), expected);
+        assert_eq!(commit_date(&json!({"sha": "abc"})), None);
     }
 
-    /// The default branch's commit is the newest row of the commit listing,
-    /// asked for alone; a repository with no commits has none to name.
+    /// The default branch moved when its newest commit was made, asked for
+    /// alone; a repository with no commits hasn't moved at all.
     #[test]
-    fn the_head_is_the_first_commit_listed() {
-        let (url, requests) = serve(vec![("200 OK", r#"[{"sha": "abc123"}]"#)]);
+    fn the_branch_moved_when_its_newest_commit_was_made() {
+        let (url, requests) = serve(vec![(
+            "200 OK",
+            r#"[{"sha": "abc123", "commit": {"committer": {"date": "2026-12-01T10:00:00Z"}}}]"#,
+        )]);
         let forge = Forge::test(ForgeKind::Gitea, &url);
-        assert_eq!(head_sha(&forge, "me/repo").unwrap(), "abc123");
+        assert_eq!(
+            head_moved(&forge, "me/repo").unwrap(),
+            crate::deliveries::parse_rfc3339("2026-12-01T10:00:00Z")
+        );
         let requests = requests.join().unwrap();
         assert!(
             requests[0].starts_with("GET /api/v1/repos/me/repo/commits?limit=1&"),
@@ -1381,8 +1038,15 @@ pub(crate) mod tests {
         );
 
         let (url, requests) = serve(vec![("200 OK", "[]")]);
-        let err = head_sha(&Forge::test(ForgeKind::Gitea, &url), "me/repo").unwrap_err();
-        assert!(format!("{err:#}").contains("named no commit"), "{err:#}");
+        assert_eq!(
+            head_moved(&Forge::test(ForgeKind::Gitea, &url), "me/repo").unwrap(),
+            None
+        );
+        requests.join().unwrap();
+
+        let (url, requests) = serve(vec![("200 OK", r#"[{"sha": "abc"}]"#)]);
+        let err = head_moved(&Forge::test(ForgeKind::Gitea, &url), "me/repo").unwrap_err();
+        assert!(format!("{err:#}").contains("no date"), "{err:#}");
         requests.join().unwrap();
     }
 

@@ -130,16 +130,14 @@ repositories.
 - **On-demand turns** from the web UI, or by commenting `@codemine <task>` on an
   issue or PR. A turn still waiting can be cancelled.
 - **Custom tasks** written in markdown, alongside or extending the built-in
-  ones, each started by the triggers it names: a comment, a review request, a
-  conflict, a new issue, a push, a daily, weekly or monthly clock, or a random
-  draw.
+  ones, each saying in its own words when it is worth a turn.
 - **Signed commits** with a key **codemine** generates.
 - **Turn receipts**: every PR and issue a turn opens is linked from the turn and
   has what it cost added to its description. Branches are cleaned up once their
   PR settles.
-- **Token thrift**: a comment, review request, conflict, issue or push gets one
-  turn rather than one per look, a merge nobody commented on gets none, each
-  turn leaves notes for the next, and a cheap model picks the next turn from
-  what each task has found lately.
+- **Token thrift**: a cheap model picks every turn from what the forge shows
+  and what each task has found lately, so a comment, review request, conflict
+  or issue gets one turn rather than one per look, a merge nobody commented on
+  gets none, and each turn leaves notes for the next.
   Optional [codegraph](https://github.com/colbymchenry/codegraph) and
   [rtk](https://github.com/rtk-ai/rtk) support cut token usage further.

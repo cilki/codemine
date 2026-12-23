@@ -1,13 +1,13 @@
 //! When a person — anyone but the bot — last did something on a repository,
-//! so the draw can favour the repositories people are working on. A push, a
+//! so the chooser can favour the repositories people are working on. A push, a
 //! new issue, a comment, a merge of one of the bot's PRs: each says someone
 //! is looking at the repository now, which is where a turn's work is most
 //! likely to be read and most likely to matter. A repository only the bot
 //! has touched in weeks is the opposite.
 //!
 //! Read off each forge's repository activity feed, one page per repository,
-//! and held for a few minutes so back-to-back draws don't ask again. Purely
-//! advisory: a feed that can't be read gives the repository no boost, never
+//! and held for a few minutes so back-to-back readings don't ask again.
+//! Purely advisory: a feed that can't be read reads as nobody active, never
 //! an error.
 
 use std::collections::BTreeMap;
@@ -21,23 +21,13 @@ use crate::precheck::{forge_rows, project};
 
 /// How long a repository's reading stands before its feed is asked again.
 /// Turns are minutes long, so this spares the forge a page per repository on
-/// every draw without letting the reading go meaningfully stale.
+/// every ask of the chooser without letting the reading go meaningfully
+/// stale.
 const TTL: Duration = Duration::from_secs(10 * 60);
 
 /// How many of the newest feed entries are looked through. The bot's own
 /// entries come first on a busy run, so the page needs room past them.
 const FEED_LIMIT: u32 = 50;
-
-/// How long human activity keeps counting, in hours. The boost is at its
-/// height for activity this very moment and fades linearly to nothing by
-/// the end of the window.
-const WINDOW_HOURS: f64 = 72.0;
-
-/// How much heavier a repository with human activity this very moment weighs
-/// than one with none in the window, less one: ten times as heavy at the
-/// height, so it is drawn first about nine times in ten against a quiet one
-/// with the same history.
-const BOOST: f64 = 9.0;
 
 type Key = (ForgeKind, String, String);
 
@@ -99,25 +89,10 @@ pub fn newest_human(kind: ForgeKind, rows: &[serde_json::Value], login: &str) ->
         .max()
 }
 
-/// The factor a repository's weight is multiplied by at `now`, given when a
-/// person last acted on it: 1 + BOOST for activity this moment, fading
-/// linearly to 1 at the end of the window, and 1 for none at all. Never
-/// below 1, so a quiet repository keeps the weight its history earned.
-pub fn boost(seen: Option<u64>, now: u64) -> f64 {
-    let Some(seen) = seen else {
-        return 1.0;
-    };
-    let age_hours = now.saturating_sub(seen) as f64 / 3600.0;
-    1.0 + BOOST * (1.0 - age_hours / WINDOW_HOURS).max(0.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    const NOW: u64 = 1_700_000_000;
-    const HOUR: u64 = 3600;
 
     /// The bot's own entries, however new, don't count; the newest of the
     /// rest does, whatever order the feed lists them in.
@@ -166,21 +141,5 @@ mod tests {
         );
         // The same rows read under another forge's spelling name nobody.
         assert_eq!(newest_human(ForgeKind::Gitea, &github, "codemine"), None);
-    }
-
-    /// The boost is highest for activity now, fades with age, is gone once
-    /// the window is past, and never drops a repository below its own
-    /// weight.
-    #[test]
-    fn the_boost_fades_over_the_window() {
-        let now = boost(Some(NOW), NOW);
-        let day = boost(Some(NOW - 24 * HOUR), NOW);
-        let gone = boost(Some(NOW - 30 * 24 * HOUR), NOW);
-        assert_eq!(now, 1.0 + BOOST);
-        assert!(1.0 < day && day < now, "{day}");
-        assert_eq!(gone, 1.0);
-        assert_eq!(boost(None, NOW), 1.0);
-        // A stamp from a clock running ahead reads as now, not more.
-        assert_eq!(boost(Some(NOW + HOUR), NOW), 1.0 + BOOST);
     }
 }

@@ -1484,12 +1484,13 @@
 
     // The states whose name doesn't say the whole of it, as the runner tile's
     // tooltip. "idle" is the one that needs it most: it looks like "sleeping"
-    // but means the draw found nothing to do, which is where a runner sits
-    // once it has caught up — or when its enabled tasks never had any work.
+    // but means the chooser found nothing worth a turn, which is where a
+    // runner sits once it has caught up — or when its enabled tasks never had
+    // any work.
     const STATE_NOTES = {
-      idle: "every enabled task has nothing to do on any enabled repository",
+      idle: "the chooser found nothing worth a turn on any enabled repository",
       sleeping: "pausing between turns",
-      off_hours: "outside the schedule's daily window; automatic turns wait, forge activity still starts one",
+      off_hours: "outside the schedule's daily window; automatic turns wait, forge activity still has the chooser asked",
       rate_limited: "the rate limit's window is full; waiting for its oldest completed task to age out",
       usage_limit: "the model's usage window is exhausted",
       unconfigured: "something in the settings has to be fixed first",
@@ -1677,7 +1678,7 @@
       const row = turnRow(entry.task, entry.repo, entry.forge, "queued", origin, "");
       row.className = "turn queued";
       row.title = entry.focus?.text
-        || (entry.task ? "" : "review or respond, whichever the notification turns out to need");
+        || (entry.task ? "" : "whichever turn the chooser finds the notification needs, if any");
       // The row is cancelled by what the status listed it as. One asked for
       // by name just leaves the queue; a notification's threads are marked
       // read as well, since they are what would draw the turn anyway. The row

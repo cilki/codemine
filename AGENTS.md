@@ -4,7 +4,7 @@
 
 Everything that must survive the container lives in the workspace volume:
 settings, the CLIProxyAPI config and login, `ledger.json`, `deliveries.json`,
-`heads.json`, `notes/`, `signing/id_ed25519`, and the user's `tasks.md`.
+`notes/`, `signing/id_ed25519`, and the user's `tasks.md`.
 Repository clones live there too but are recloned fresh on every start, so one
 runner owns a workspace: a second runner pointed at the same one refuses to
 start rather than clearing the clones and turn logs the first is using.
@@ -49,9 +49,9 @@ token counts approximate.
 ### Scheduling and limits
 
 - The schedule only gates when automatic turns _start_, read against the
-  container's clock. Forge-requested turns (review requests, comments on the
-  bot's PRs) start whenever they arrive: those of the tasks triggered by
-  `pr_review`, `pr_comment` or `issue_comment`.
+  container's clock. Forge activity (review requests, comments on the bot's
+  PRs) still has the chooser asked off hours, told that only someone waiting
+  justifies a turn, and a turn asked for by name runs whenever.
 - The rate limit (_N_ tasks per rolling _W_ ≤ 24 hours) applies to all turns,
   but only turns that make real changes count; skipped, failed, timed-out and
   cancelled ones don't.
@@ -61,17 +61,15 @@ token counts approximate.
 ### Queued turns
 
 - A queued turn runs next, after the running turn and once the rate limit has
-  room, but ignores the schedule, the task's triggers and what it has already
-  passed on. A task that only forge triggers start, with nothing for any of
-  them to act on (e.g. `rebase` with no conflicting PR), is dropped with a
-  warning.
+  room, but ignores the schedule, the chooser and what the task has already
+  passed on: it always runs.
 - `POST /api/run` with `{"task": "docs", "repo": "owner/name"}` queues a turn
   even if the task is off for that repository.
 - A queued turn can be cancelled from its row, like the running one. One asked
   for by name just leaves the queue. One a forge notification queued also has
-  that repository's unread PR and issue threads marked read, since they would
-  start the same turn at the next draw; a pending review request is not
-  withdrawn by that and still gets its `review` turn. `POST /api/unqueue`
+  that repository's unread PR and issue threads marked read, since the chooser
+  would be shown them again at the next pass; a pending review request is not
+  withdrawn by that, and the chooser still sees it. `POST /api/unqueue`
   takes the row as `/api/status` lists it under `requested` or `notified`.
 - `codemine --once --task docs --repo owner/name` runs exactly that turn and
   exits.
@@ -123,67 +121,6 @@ It is kept if it lives in a fork, is the default or a protected branch, has
 commits the PR doesn't, or heads another open PR. A failed deletion is logged
 and not retried. Only PRs recorded in `deliveries.json` are covered.
 
-### Triggers
-
-Each task declares what gives it a turn with `<!-- trigger: … -->` lines under
-its heading in `commands/sweep.md`, one trigger per line; the lines are
-stripped from the prompt. A task with no such line is `random`.
-
-- `pr_comment`, `issue_comment`: an unread notification thread on one of the
-  repository's PRs or issues (`respond` has both). A thread about anything
-  else, a commit or a release, triggers nothing. Neither does one that only
-  says its PR or issue was merged or closed, with no comment since the bot's
-  own last: the runner marks it read without a turn. Only Gitea's feed names
-  the state, so on GitHub and GitLab such a thread still gets its turn.
-- `pr_review`: an open PR the bot is a pending requested reviewer on
-  (`review`). Submitting a review clears the request.
-- `pr_conflict`: one of the bot's own open PRs conflicts with its base
-  (`rebase`). No forge announces that on all three, so it is read off the PR
-  listing.
-- `issue_activity`: an open issue the bot owes an answer (`triage`): one where
-  the newest comment, or the issue itself when it has none, isn't the bot's.
-  Issues assigned to the bot are `respond`'s and left out. Who had the last
-  word is remembered per issue and `updated_at` for the life of the process,
-  so a draw pays one comment read per issue that moved.
-- `push`: the repository's default branch is at a commit the task hasn't had a
-  turn at (`simplify`): a push, a merge, the bot's own PRs landing. Several
-  pushes between two draws are one turn.
-- `daily`, `weekly`, `monthly`: 1, 7 or 30 days since the task's last turn on
-  the repository started, whatever became of that turn (`roleplay` is daily,
-  `bump` and `audit` weekly). A task that has never run there is due at once.
-- `random`: the weighted draw (every other built-in task).
-
-A forge trigger fires once per event. Each thread, PR and issue it reads has a
-version (the thread's stamp, the PR's head commit, the issue's `updated_at`),
-and a turn that reports nothing to do has passed on everything it was shown:
-none of it gives the task another turn on that repository until its version
-moves. A turn that changed something passes on nothing, so whatever it left
-behind (a backlog `triage` stopped short of) fires once more, and a turn that
-failed, timed out or was cancelled is retried. What a task has passed on is
-kept per task and repository, in memory only: after a restart everything still
-on the forge fires once again.
-
-`push` differs on both counts, because a default branch never leaves the
-forge. A turn that changed something has answered for the commit as much as
-one that skipped, so a push gets one turn rather than turn after turn for as
-long as each finds something; and the commit is kept in `heads.json`, so a
-restart doesn't give every `push` task a turn on every repository. A workspace
-with no `heads.json` yet does exactly that, once.
-
-After a completed or skipped turn the runner marks read the unread threads
-the task's comment triggers showed it when the turn began, so a thread gets
-one answered turn and stays answered across restarts. A thread that moved
-while the turn ran is left unread for the next turn. The first task to answer
-for a thread clears it, so two tasks sharing a comment trigger on a repository
-don't both get a turn for it.
-
-Nothing happens to make a `random` task actionable, so it is rested instead: a
-turn of one that reports nothing to do takes the task out of the random draw
-on that repository for an hour, and for twice as long each time it does so
-again in a row, up to a day. A completed turn clears the count. Anyone but the
-bot doing something on the repository ends the rest early, and a queued turn
-ignores it. Forge and timed triggers never rest.
-
 ### Turn notes
 
 Each turn reads and updates three notes files, from the widest to the
@@ -209,55 +146,56 @@ turn on each repository starts as its first did.
 
 ### Choosing turns
 
-Inside the schedule's window, with no turn asked for by name, the chooser
-picks the next turn (`chooser`): an `opencode run` on the provider's lesser
-model with every permission denied, started in `chooser/cwd` with an opencode
-data directory of its own (`chooser/data`, emptied before each run, so its
-tokens are never counted as a turn's). Its prompt lists every enabled (task,
-repository) pair with what the forge shows the task there (new items, and how
-many it passed on), its ledger history, whether it is due or resting, the head
-of its notes, the task's description and triggers, and when a person was last
-active on each repository. It answers with one JSON line naming a pair and
-`greater` or `lesser` for the turn's model, or `null` for nothing. Review
-requests get no special case; the prompt tells it to rank waiting people first.
+Every turn nobody asked for by name is picked by the chooser (`chooser`): an
+`opencode run` on the provider's lesser model with every permission denied,
+started in `chooser/cwd` with an opencode data directory of its own
+(`chooser/data`, emptied before each run, so its tokens are never counted as a
+turn's). Its prompt has each task's description, then each enabled repository
+with what the forge shows there (`probe`), then every enabled (task,
+repository) pair with its ledger history (`ledger.json`), what it passed on,
+and the head of its notes. It answers with one JSON line naming a pair,
+`greater` or `lesser` for the turn's model, and the notification threads the
+turn answers; or `null` for nothing. Review requests get no special case; the
+prompt tells it to rank waiting people first.
 
+- Per repository it is shown the unread notification threads about PRs and
+  issues (with their number and title), the PRs the bot is a pending
+  requested reviewer on, the bot's own open PRs that conflict with their base,
+  the open issues owed an answer (newest word not the bot's, not assigned to
+  it), when the default branch's newest commit was made, and when a person
+  (anyone but the bot or a `[bot]` app) was last active there. Who had the
+  last word on each issue is remembered per `updated_at`, so a reading pays
+  one comment read per issue that moved; the activity feed is read at most
+  every ten minutes.
+- How often a task is due is in its description ("about once a week",
+  "each time the default branch moves"); the chooser compares that with the
+  pair's last turn and the branch's last move.
+- Each item has a version (a thread's stamp, a PR's head commit, an issue's
+  `updated_at`). A turn that reports nothing to do has passed on everything
+  its repository showed when it started, and the chooser is told so for that
+  pair until the item moves. A turn that changed something passes on
+  nothing; a failed, timed-out or cancelled one leaves things as they were.
+  This is kept in memory only.
+- After a completed or skipped turn the runner marks read the threads the
+  chooser named, as they stood when the turn began; the turn's prompt lists
+  them. A thread that moved while the turn ran is left unread.
 - It is asked while each turn runs, for the turn after it, so the answer is
   waiting when the turn ends. Forge activity queued after it answered wakes
   it: the next pass asks again instead of using the stored pick.
 - An answer of nothing stands for 30 minutes, cut short by forge activity.
 - No usable answer (an error, 3 minutes without one, a line that isn't JSON, a
-  pair that doesn't run) falls back to the draw below for that pass.
-- Off hours, and for named requests, the queues and the draw decide as before.
+  pair that doesn't run) takes no turn; the next pass asks again, backing off
+  like a pass with nothing to do.
+- Off hours it is asked only when forge activity wakes it.
 - What it last printed is in `chooser/answer.log` and `chooser/stderr.log`.
-
-### Drawing turns
-
-The fallback when the chooser gives no usable answer, and the whole pick off
-hours. Each pass asks three things in order, and the first with an answer
-gets the turn. A task with several triggers is asked about under each.
-
-1. Forge triggers: every enabled pair with one is probed, review requests
-   first and the rest in a shuffled order; the first that fires wins.
-2. Timed triggers: of the pairs that are due, the one furthest past its period.
-3. `random`: a turn is drawn from the pairs that aren't resting, weighted by
-   how long the (task, repository) pair has gone without a turn (up to a week)
-   and how often its turns completed rather than skipped. Never-run pairs
-   outrank just-run ones and skipping pairs sink.
-
-A pool with nothing left to do goes idle instead of drawing its least bad pair
-every minute. History lives in `ledger.json`.
-
-Each random pair's weight is then multiplied by up to 10× for activity on the
-repository (anyone but the bot or a `[bot]` app), fading to nothing over three
-days. A repository's feed is read at most every ten minutes, only when nothing
-ahead of the random draw had work; an unreadable feed gives no boost.
 
 ### Custom tasks
 
 `tasks.md` in the workspace uses the same format as `commands/sweep.md`: a
-`## "slug"` heading per task followed by its instructions. A built-in slug
-appends to that task (and replaces its triggers if any are declared); any
-other slug is a new task. New slugs are limited to ASCII letters, digits, `-`
+`## "slug"` heading per task followed by its instructions, which the chooser
+reads too, so say there how often the task is worth a turn. A built-in slug
+appends to that task; any other slug is a new task. A leftover
+`<!-- trigger: … -->` line is dropped with a warning. New slugs are limited to ASCII letters, digits, `-`
 and `_`. `$2`, `$3` and `$4` are filled with the repository, forge and clone.
 Content outside a task section is ignored. The file is read once at startup,
 and a parse failure stops startup.

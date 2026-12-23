@@ -21,6 +21,7 @@ mod ledger;
 mod models;
 mod opencode;
 mod precheck;
+mod probe;
 mod prompts;
 mod proxy;
 mod receipt;
@@ -31,7 +32,6 @@ mod settings;
 mod signing;
 mod status;
 mod sync;
-mod trigger;
 mod turn;
 mod usage;
 mod webui;
@@ -80,7 +80,7 @@ fn main() -> Result<()> {
         },
         None => None,
     };
-    // `--once --task --repo` takes that turn and nothing the draw would.
+    // `--once --task --repo` takes that turn and nothing the chooser would.
     let named = run.is_some();
 
     let store = Arc::new(SettingsStore::load(cli.workspace.join("config.json"))?);
@@ -88,19 +88,25 @@ fn main() -> Result<()> {
     // re-runs this whenever the proxy settings change, and `runnable` before
     // every turn, since a turn can leave the file pointing elsewhere.
     prompts::install_provider(&prompts::opencode_config_dir(), &store.snapshot().0.proxy)?;
-    // What each task has already passed on — a thread, a review request, a
-    // conflict it found nothing to do about — so the same event doesn't give
-    // it a second turn. Held in memory: a restart reads the forge afresh,
-    // but for the commits the push tasks answered for, which every
-    // repository would otherwise fire again.
-    let marks = trigger::Marks::load(cli.workspace.join("heads.json"));
+    // What each pair has already passed on — a thread, a review request, a
+    // conflict it found nothing to do about — which the chooser is shown so
+    // the same event doesn't give it a second turn. Held in memory: a
+    // restart reads the forge afresh.
+    let marks = probe::Marks::default();
+    // Where the commits the push tasks had answered for were kept before
+    // the chooser compared the default branch's last move with the ledger.
+    if let Err(err) = std::fs::remove_file(cli.workspace.join("heads.json"))
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!("failed to remove the old heads.json: {err}");
+    }
     // The PRs and issues turns opened and what became of them: what the page
     // colors each turn's links by.
     let ledger = Arc::new(deliveries::Deliveries::load(
         cli.workspace.join("deliveries.json"),
     ));
-    // What every pair has yielded and when it last ran, which times the
-    // daily, weekly and monthly tasks and weighs the random draw.
+    // What every pair has yielded and when it last ran, which the chooser
+    // is shown.
     let weights = ledger::Ledger::load(cli.workspace.join("ledger.json"));
     let status = Shared::new();
     // The stored limit, from here on kept current by the web UI's settings
@@ -108,8 +114,8 @@ fn main() -> Result<()> {
     Status::update(&status, |s| {
         s.allowance.set_limit(store.snapshot().0.rate_limit)
     });
-    // What jumps the draw: forge activity the watcher below queues, and the
-    // turns the user asks for by name, from the web UI or `--task`.
+    // What wakes the chooser — forge activity the watcher below queues — and
+    // the turns the user asks for by name, from the web UI or `--task`.
     let pending = events::Pending::new();
     let addr = webui::spawn(
         cli.listen,
@@ -135,10 +141,10 @@ fn main() -> Result<()> {
         .name("models".into())
         .spawn(move || drop(config::models(&warm_against)))?;
 
-    // Watch the forge for activity: a comment on a PR or issue queues that
-    // repository for a respond turn ahead of the draw, ends the between-turn
-    // sleep early, and starts a turn outside the schedule's window, which
-    // holds only the automatic turns.
+    // Watch the forge for activity: a comment, a review request or an
+    // assignment wakes the chooser, ends the between-turn sleep early, and
+    // has the chooser asked outside the schedule's window too, where only
+    // someone waiting justifies a turn.
     events::spawn(store.clone(), pending.clone())?;
 
     let mut applied_generation = None;
@@ -255,19 +261,20 @@ fn main() -> Result<()> {
             continue;
         }
 
-        // The schedule's window gates automatic turns only: a turn the forge
-        // asked for — a review request, a comment on the bot's PR — starts
-        // whenever it arrives, and a closed window narrows the pass to those.
+        // The schedule's window gates the turns the chooser picks on its own:
+        // forge activity — a review request, a comment on the bot's PR —
+        // still has it asked off hours, told that only someone waiting
+        // justifies a turn, and a turn asked for by name runs regardless.
         // Off-hours holds come before the rate limit, whose completions age
         // out across the closed stretch the same as any idle time; a turn
         // already under way is left to finish, since the window gates when
         // turns start, not how long they may run.
         let draw = match settings.schedule.hold(schedule::local_second_of_day()) {
-            _ if named => Draw::QueuedOnly,
+            _ if named => Draw::Named,
             None => Draw::Any,
             Some(_) if !pending.is_empty() => {
-                info!("forge activity off hours; drawing from the queue alone");
-                Draw::QueuedOnly
+                info!("forge activity off hours; asking the chooser about it");
+                Draw::OffHours
             }
             Some(closed) => {
                 let until = status::epoch_now() + closed;
@@ -308,25 +315,24 @@ fn main() -> Result<()> {
         match turn::run(
             &cfg, &opencode, &status, &pending, &marks, &ledger, &weights, draw, &mut plan,
         ) {
-            // An off-hours pass whose queued activity turned out to be
-            // handled already (or on a repository since disabled) says
-            // nothing about the pool: it never drew from it. Straight back
-            // around into the hold, with no idle gap and no "nothing to do"
-            // — the queue was drained, and the watcher only refills it on a
-            // newer feed stamp, so there is nothing to spin on.
-            Ok(Report::Idle(Idle::NothingToDo)) if draw == Draw::QueuedOnly => {
-                if named {
-                    bail!("--once: the named turn could not run; the log above says why");
-                }
-                info!("the queued activity needed no turn; back to the hold");
+            Ok(Report::Idle(_)) if named => {
+                bail!("--once: the named turn could not run; the log above says why");
             }
-            // Paused while the draw was under way: straight back around into
-            // the pause, with whatever the draw had picked back on its queue.
+            // An off-hours pass whose activity the chooser found needed no
+            // turn says nothing about the pool. Straight back around into
+            // the hold, with no idle gap and no "nothing to do" — the queue
+            // was drained, and the watcher only refills it on a newer feed
+            // stamp, so there is nothing to spin on.
+            Ok(Report::Idle(Idle::NothingToDo | Idle::ChooserFailed)) if draw == Draw::OffHours => {
+                info!("the activity off hours needed no turn; back to the hold");
+            }
+            // Paused while the pass was under way: straight back around into
+            // the pause, with whatever it had picked kept for after it.
             Ok(Report::Idle(Idle::Paused)) => {
                 once_only(&cli, "the runner is paused")?;
                 continue;
             }
-            // The draw took no turn because not one enabled repository is
+            // The pass took no turn because not one enabled repository is
             // listed: renamed, deleted, archived, or out of the token's
             // reach. Only a human can clear that, so it is a blocker like any
             // settings problem, tied to the repository picker that fixes it.
@@ -353,6 +359,13 @@ fn main() -> Result<()> {
                 if blocked.news(&[NOTHING_TO_DO.to_owned()]) {
                     info!("{NOTHING_TO_DO}");
                 }
+                idle_draws = idle_draws.saturating_add(1);
+                sleep(&cli, None, &status, &pending, Some(idle_draws), edited);
+            }
+            // The chooser gave no usable answer, which it has logged. Backed
+            // off like a pass with nothing to do, so a chooser that keeps
+            // failing is asked every ten minutes rather than every minute.
+            Ok(Report::Idle(Idle::ChooserFailed)) => {
                 idle_draws = idle_draws.saturating_add(1);
                 sleep(&cli, None, &status, &pending, Some(idle_draws), edited);
             }
@@ -430,10 +443,10 @@ const DISK_RETRY: u64 = 300;
 /// where the settings cost nothing to re-read.
 const POOL_RETRY: u64 = 60;
 
-/// Said when the draw has nothing to work with. Not a blocker — this is what
+/// Said when the chooser finds nothing worth a turn. Not a blocker — this is what
 /// a runner that has caught up with its repositories looks like — so it is
 /// reported as the runner's state rather than as something to fix.
-const NOTHING_TO_DO: &str = "every enabled task has nothing to do on any enabled repository";
+const NOTHING_TO_DO: &str = "the chooser found nothing worth a turn on any enabled repository";
 
 /// Log, show, and (under `--once`) give up on whatever is keeping turns from
 /// running. The web UI shows the problems against the fields that fix them,
@@ -885,9 +898,10 @@ const MAX_IDLE_GAP: u64 = 10 * TURN_GAP;
 /// not what notices work arriving: the activity watcher polls the forge's
 /// feed on its own thread and pushes onto `pending`, which cuts this wait
 /// short, and a settings edit cuts it short too. What is left to wait for is
-/// a conflict or a new issue the feed doesn't announce, a timed task coming
-/// due, or a rest running out — work that was not urgent a minute ago and
-/// is not urgent ten minutes later either.
+/// a conflict or a new issue the feed doesn't announce, a push, or a task
+/// coming due — work that was not urgent a minute ago and is not urgent ten
+/// minutes later either. A chooser that answered "nothing" isn't asked again
+/// before `chooser::QUIET_SECS` anyway.
 fn idle_gap(streak: u32) -> u64 {
     // Clamped before the shift: `TURN_GAP << 64` is undefined, and anything
     // past the fourth doubling is already over the cap.

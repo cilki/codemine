@@ -675,8 +675,8 @@ struct Queued {
 
 /// Take a waiting turn off the queue: the cancel on a queued row. A pair
 /// asked for by name is simply dropped. A repository queued by a forge
-/// notification is only a wake-up call for the triggers, which would find the
-/// same unread threads at the next draw, so those are marked read as well —
+/// notification is only a wake-up call for the chooser, which would be shown
+/// the same unread threads at the next pass, so those are marked read as well —
 /// that is what keeps the turn from happening. A turn the runner has already
 /// taken is not waiting any more, and has the running row's cancel instead.
 async fn api_post_unqueue(State(state): State<AppState>, Json(incoming): Json<Queued>) -> Response {

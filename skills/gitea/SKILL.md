@@ -164,12 +164,13 @@ tea notifications ls           # unread threads on this repository; add --mine f
 tea notifications read <id>    # mark one read, by the ID the listing shows
 ```
 
-On a task that answers notifications, as `respond` does, the runner marks the
-threads that were unread when your turn began as read once the turn ends with
-a marker, whichever marker it is, so you don't have to; a thread that gets a new comment while you work stays
-unread for the next turn. Everything unread is therefore yours to deal with in
-this turn: there is no leaving one for later. A review request's notification
-is the exception: after submitting a review, mark that one read yourself.
+When your turn was picked to answer notification threads, the prompt lists
+them under "Notifications", and the runner marks those read once the turn ends
+with a marker, whichever marker it is, so you don't have to; a thread that gets
+a new comment while you work stays unread for the next turn. The threads listed
+are therefore yours to deal with in this turn: there is no leaving one for
+later. A review request's notification is the exception: after submitting a
+review, mark that one read yourself.
 
 ## Issues
 

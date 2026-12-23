@@ -234,12 +234,12 @@ glab api todos                                  # your pending todos, with the p
 glab api --method POST todos/<id>/mark_as_done  # mark one done, by the id the listing shows
 ```
 
-On a task that answers todos, as `respond` does, the runner marks the todos
-that were pending when your turn began as done once the turn ends with a
-marker, whichever marker it is, so you don't have to; one created while you work stays pending for the next turn.
-Everything pending is therefore yours to deal with in this turn: there is no
-leaving one for later. A review request's todo is the exception: after
-submitting a review, mark that one done yourself.
+When your turn was picked to answer todos, the prompt lists them under
+"Notifications", and the runner marks those done once the turn ends with a
+marker, whichever marker it is, so you don't have to; one that moves while you
+work stays pending for the next turn. The todos listed are therefore yours to
+deal with in this turn: there is no leaving one for later. A review request's
+todo is the exception: after submitting a review, mark that one done yourself.
 
 ## Issues
 

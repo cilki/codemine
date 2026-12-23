@@ -115,8 +115,6 @@ If the task is too complicated for a single PR, open an issue instead and let
 the user decide what to do.
 
 ## "respond"
-<!-- trigger: pr_comment -->
-<!-- trigger: issue_comment -->
 
 - Respond to reviewer comments on your open PRs
 - If you are assigned an issue, create a PR to address it
@@ -130,7 +128,6 @@ the user decide what to do.
   task's, not yours: leave it
 
 ## "rebase"
-<!-- trigger: pr_conflict -->
 
 - Work only on branches that have an open PR your own forge account authored. A
   branch with no such PR is not yours: do not rebase it and do not delete it
@@ -145,7 +142,6 @@ the user decide what to do.
 - If the scope of the PR changes, edit the PR description accordingly
 
 ## "review"
-<!-- trigger: pr_review -->
 
 - Review the open PRs on which your own forge account is a pending requested
   reviewer. Who opened the PR doesn't matter: one of your own is yours to review
@@ -178,7 +174,6 @@ the user decide what to do.
   `$3` skill describes
 
 ## "triage"
-<!-- trigger: issue_activity -->
 
 - Answer the open issues that are owed an answer: those where the last word —
   the newest comment, or the issue itself when nobody has commented — isn't
@@ -210,15 +205,15 @@ the user decide what to do.
   task: comments, labels and the closing above are the whole delivery
 
 ## "bump"
-<!-- trigger: weekly -->
 
+- This task is due about once a week on each repository
 - Bump the project's dependencies to the latest releases in `Cargo.toml`
   - Only make a PR if we had to make code changes as a result of the dependency
     bump
 
 ## "simplify"
-<!-- trigger: push -->
 
+- This task is due once each time the default branch moves
 - Search for dead code and remove it
 - Search for implementations that could be simplified
 - Remove useless or trivial tests
@@ -231,21 +226,19 @@ the user decide what to do.
 - Always include the non-test lines added/removed in the PR description.
 
 ## "todo"
-<!-- trigger: random -->
 
 - Handle a TODO comment in the code or a TODO list item from the project's
   AGENTS.md
 
 ## "roleplay"
-<!-- trigger: daily -->
 
+- This task is due about once a day on each repository
 - Attempt to run the software as a user typically would and fix any issues you
   encounter
 - Run the test suite and fix any failures
 - Any part of the software is yours to try, not only what changed lately
 
 ## "benchmark"
-<!-- trigger: random -->
 
 - Run the software while measuring its performance: use the project's own
   benchmarks if it has any, otherwise measure whatever fits it best (startup
@@ -265,8 +258,8 @@ the user decide what to do.
   reviewer can weigh the numbers against the code
 
 ## "audit"
-<!-- trigger: weekly -->
 
+- This task is due about once a week on each repository
 - Audit dependencies for known vulnerabilities (`cargo audit`, `npm audit`, or
   the ecosystem's equivalent) and update or patch the affected ones
 - Look for the classic mistakes: injection points, path traversal, secrets
@@ -274,7 +267,6 @@ the user decide what to do.
 - Open an issue instead of a PR for anything too large to fix safely in one turn
 
 ## "docs"
-<!-- trigger: random -->
 
 - Compare the project's documentation against the source code and fix any drift
   such as:
@@ -287,7 +279,6 @@ the user decide what to do.
 - Verify that documented examples actually work before committing them
 
 ## "coverage"
-<!-- trigger: random -->
 
 - Find an important code path with no test coverage and add a meaningful test
   for it
@@ -295,7 +286,6 @@ the user decide what to do.
 - Do not add trivial tests just to raise the count
 
 ## "mutation"
-<!-- trigger: random -->
 
 - Mutation test the project: pick a well-tested module and mutate it, one
   load-bearing detail at a time (flip a comparison, swap a boundary, negate a
@@ -311,7 +301,6 @@ the user decide what to do.
 - Skip the turn if no mutation survives — a clean run is not worth a PR
 
 ## "feature"
-<!-- trigger: random -->
 
 - Come up with a brand new feature that fits the project's purpose and would
   genuinely help its users

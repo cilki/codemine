@@ -1,17 +1,20 @@
-//! The chooser: a run of the provider's lesser model that picks the next
-//! turn. It is shown every enabled (task, repository) pair with what the
-//! runner knows about it — what the forge shows the task there, how its
-//! turns have gone, how long since the last one, what its notes say, when a
-//! person was last active on the repository — and answers with one pair and
-//! the model the turn should run on, or with nothing at all.
+//! The chooser: a run of the provider's lesser model that picks every turn
+//! nobody asked for by name. It is shown what the forge shows on each
+//! repository — unread threads, review requests, conflicting PRs, issues
+//! owed an answer, when the default branch last moved, when a person was
+//! last active there — and every enabled (task, repository) pair with how
+//! its turns have gone, how long since the last one, what its last empty
+//! turn already looked at, and what its notes say. It answers with one pair,
+//! the model the turn should run on and the notification threads the turn
+//! answers, or with nothing at all.
 //!
 //! The chooser is asked while a turn runs, for the turn after it, so its
 //! answer is waiting when the turn ends. Forge activity that lands after it
 //! answered makes that answer stale, and the next pass asks again before it
-//! starts anything. A chooser that fails — no answer in time, an answer that
-//! isn't one line of JSON, a pair that isn't on the list — costs choice
-//! quality, never turns: the pass falls back to the weighted draw
-//! (`precheck::draw`).
+//! starts anything. Off hours it is asked only when forge activity wakes
+//! it. A chooser that fails — no answer in time, an answer that isn't one
+//! line of JSON, a pair that isn't on the list — idles the pass, and the
+//! next pass asks again.
 //!
 //! The run has no tools: every permission is denied, it starts in an empty
 //! directory, and its opencode data lives apart from the turns' so its
@@ -29,10 +32,10 @@ use wait_timeout::ChildExt;
 
 use crate::ledger::History;
 use crate::models::Models;
+use crate::probe::State;
 
 /// How long the chooser may take to answer. A lesser model answers a
-/// prompt this size in well under a minute; past this it is stuck, and the
-/// draw is the better answer.
+/// prompt this size in well under a minute; past this it is stuck.
 pub const TIMEOUT: Duration = Duration::from_secs(180);
 
 /// How long an answer of "nothing" stands. Until then a pass with no fresh
@@ -45,50 +48,57 @@ pub const QUIET_SECS: u64 = 30 * 60;
 /// a few tens of thousands of tokens.
 const NOTES_SHOWN: usize = 400;
 
-/// The most forge items listed per pair; the count says how many more.
+/// The most items of one kind listed per repository; the count says how
+/// many more.
 const ITEMS_SHOWN: usize = 8;
+
+/// One repository of the pool, as the forge shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place<'a> {
+    pub repo: &'a str,
+    pub state: State,
+    /// When a person was last active on it.
+    pub seen: Option<u64>,
+}
 
 /// One enabled pair, and what the runner knows about it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fact<'a> {
     pub task: &'a str,
     pub repo: &'a str,
-    /// What the task's forge triggers show on the repository that the task
-    /// hasn't passed on yet: an unread thread, a review request, a
-    /// conflicting PR, an issue owed an answer, a commit it hasn't seen.
-    pub news: Vec<String>,
-    /// How many items they show that an earlier turn found nothing to do
-    /// about, and so passed on.
-    pub passed: usize,
+    /// What the repository shows now that the pair's last turn, which came
+    /// up empty, was shown too.
+    pub passed: Vec<String>,
     pub history: Option<History>,
-    /// Whether the weighted draw would leave the pair alone for now, its
-    /// latest turns having come up empty.
-    pub resting: bool,
-    /// How far past its period a timed task is, in seconds.
-    pub overdue: Option<u64>,
     /// The head of the task's notes on the repository.
     pub notes: String,
 }
 
 /// Everything the chooser is asked about.
 pub struct Situation<'a> {
+    pub places: Vec<Place<'a>>,
     pub facts: Vec<Fact<'a>>,
-    /// When a person was last active on each repository of the pool.
-    pub seen: Vec<(&'a str, Option<u64>)>,
     /// The turn running while the chooser is asked, whose successor it is
     /// picking.
     pub running: Option<(&'a str, &'a str)>,
+    /// Whether the schedule's window is closed, so only someone waiting
+    /// justifies a turn.
+    pub off_hours: bool,
     pub models: &'a Models,
     pub now: u64,
 }
 
-/// What the chooser picked: a pair, the model tier the turn runs on, and
-/// the reason it gave, which goes in the log.
+/// What the chooser picked: a pair, the model tier the turn runs on, the
+/// notification threads the turn answers, and the reason it gave, which
+/// goes in the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chosen {
     pub task: String,
     pub repo: String,
     pub lesser: bool,
+    /// The ids of the repository's unread threads the turn is for: what it
+    /// is shown, and what the runner marks read once it answers.
+    pub threads: Vec<String>,
     pub why: String,
 }
 
@@ -116,7 +126,7 @@ pub struct Plan {
 pub enum Consulted {
     Turn(Chosen),
     Nothing,
-    /// No usable answer: the pass falls back to the draw.
+    /// No usable answer: the pass idles, and the next one asks again.
     Failed,
 }
 
@@ -166,7 +176,7 @@ pub fn consult(
         }
         Ok(Answer::Turn(chosen)) => {
             tracing::warn!(
-                "chooser: picked {} on {}, which doesn't run; drawing instead",
+                "chooser: picked {} on {}, which doesn't run; asking again next pass",
                 chosen.task,
                 chosen.repo
             );
@@ -178,7 +188,7 @@ pub fn consult(
             Consulted::Nothing
         }
         Err(err) => {
-            tracing::warn!("chooser: {err:#}; drawing instead");
+            tracing::warn!("chooser: {err:#}; asking again next pass");
             Consulted::Failed
         }
     }
@@ -256,12 +266,14 @@ fn span(secs: u64) -> String {
 /// The prompt the chooser is asked with.
 pub fn prompt(situation: &Situation) -> String {
     let Situation {
+        places,
         facts,
-        seen,
         running,
+        off_hours,
         models,
         now,
     } = situation;
+    let ago = |at: u64| format!("{} ago", span(now.saturating_sub(at)));
     let mut out = String::new();
     out.push_str(
         "You pick the next turn for codemine, a runner that keeps an AI agent working on a \
@@ -279,19 +291,29 @@ pub fn prompt(situation: &Situation) -> String {
     );
     out.push_str(
         "How to weigh the candidates:\n\
-         - Someone on the forge waiting comes first: a pending review request, unread comments \
-         on the bot's PRs or on issues assigned to it, the bot's own PRs in conflict, issues \
-         owed an answer. These show as `new` forge items.\n\
-         - A task's schedule says how often it wants to run. A timed task shown as overdue is \
-         due; a `push` task is due when the default branch moved (a new `push:` item).\n\
-         - Items marked `passed on` were already shown to a turn that found nothing to do; \
-         they are not news.\n\
+         - Someone on the forge waiting comes first: a pending review request, unread \
+         notification threads (comments on the bot's PRs, issues assigned to it), the bot's \
+         own PRs in conflict, issues owed an answer. Each repository lists what it has; the \
+         task descriptions say which task answers what.\n\
+         - A task's description may say how often it is due. Compare that with the pair's \
+         last turn, and a task due when the default branch moves with when it last moved.\n\
+         - Items a pair has `passed on` were shown to its last turn, which found nothing to \
+         do about them; they are no reason to run that pair again until they move.\n\
          - A pair whose recent turns skipped is unlikely to do better now unless something \
-         moved since: new forge items, or a person active on the repository after its last \
-         turn. Its notes say what earlier turns covered and ruled out.\n\
+         moved since: new forge items, the default branch, or a person active on the \
+         repository after its last turn. Its notes say what earlier turns covered and ruled \
+         out.\n\
          - Spread the turns: a pair that ran a moment ago, with nothing new, can wait.\n\
          - If nothing is worth a session, say so. That is a fine answer.\n\n",
     );
+    if *off_hours {
+        out.push_str(
+            "The schedule's window is closed. Only someone waiting on the forge justifies a \
+             turn now: a review request, or a notification thread someone is waiting on an \
+             answer to. Everything else waits for the window to open; if nobody is waiting, \
+             answer with nothing.\n\n",
+        );
+    }
     if let Some((task, repo)) = running {
         let _ = writeln!(
             out,
@@ -305,27 +327,60 @@ pub fn prompt(situation: &Situation) -> String {
     tasks.sort_unstable();
     tasks.dedup();
     for slug in tasks {
-        let (schedule, description) = match crate::prompts::task(slug) {
-            Some(task) => (
-                task.triggers()
-                    .iter()
-                    .map(|trigger| trigger.name())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                task.description.as_str(),
-            ),
-            None => (String::new(), ""),
-        };
-        let _ = writeln!(out, "## {slug} (schedule: {schedule})\n{description}\n");
+        let description = crate::prompts::task(slug).map_or("", |task| task.description.as_str());
+        let _ = writeln!(out, "## {slug}\n{description}\n");
     }
 
-    out.push_str("Repositories, with when a person was last active on each:\n");
-    for (repo, seen) in seen {
-        let when = match seen {
-            Some(at) => format!("{} ago", span(now.saturating_sub(*at))),
-            None => "not lately".to_owned(),
-        };
-        let _ = writeln!(out, "- {repo}: {when}");
+    out.push_str("Repositories, with what the forge shows on each:\n");
+    for place in places {
+        let state = &place.state;
+        let _ = write!(out, "- {}: a person was last active ", place.repo);
+        match place.seen {
+            Some(at) => out.push_str(&ago(at)),
+            None => out.push_str("not lately"),
+        }
+        match state.moved {
+            Some(at) => {
+                let _ = write!(out, "; the default branch last moved {}", ago(at));
+            }
+            None => out.push_str("; the default branch's last move is unknown"),
+        }
+        out.push('\n');
+        let threads: Vec<String> = state
+            .threads
+            .iter()
+            .map(|thread| {
+                let what = match thread.subject {
+                    crate::events::Subject::Pr => "PR",
+                    _ => "issue",
+                };
+                let number = thread.number.map(|n| format!(" #{n}")).unwrap_or_default();
+                let title = match thread.title.is_empty() {
+                    true => String::new(),
+                    false => format!(" \"{}\"", thread.title),
+                };
+                format!("thread {} on {what}{number}{title}", thread.id)
+            })
+            .collect();
+        for (label, items) in [
+            ("unread notification threads", &threads),
+            ("review requested from the bot (PR@head)", &state.reviews),
+            ("the bot's own PRs in conflict (PR@head)", &state.conflicts),
+            (
+                "issues owed an answer, not assigned to the bot (issue@updated)",
+                &state.issues,
+            ),
+        ] {
+            if items.is_empty() {
+                continue;
+            }
+            let shown: Vec<&str> = items.iter().take(ITEMS_SHOWN).map(String::as_str).collect();
+            let _ = write!(out, "  - {label}: {}", shown.join(", "));
+            if items.len() > shown.len() {
+                let _ = write!(out, " and {} more", items.len() - shown.len());
+            }
+            out.push('\n');
+        }
     }
 
     out.push_str("\nCandidates:\n");
@@ -335,8 +390,8 @@ pub fn prompt(situation: &Situation) -> String {
             Some(history) => {
                 let _ = write!(
                     out,
-                    " last turn {} ago; {} completed, {} skipped",
-                    span(now.saturating_sub(history.drawn)),
+                    " last turn {}; {} completed, {} skipped",
+                    ago(history.drawn),
                     history.completed,
                     history.skipped
                 );
@@ -346,31 +401,17 @@ pub fn prompt(situation: &Situation) -> String {
             }
             None => out.push_str(" never run"),
         }
-        if fact.resting {
-            out.push_str("; resting");
-        }
-        if let Some(late) = fact.overdue {
-            match late {
-                u64::MAX => out.push_str("; due"),
-                late => {
-                    let _ = write!(out, "; overdue by {}", span(late));
-                }
-            }
-        }
-        if !fact.news.is_empty() {
+        if !fact.passed.is_empty() {
             let shown: Vec<&str> = fact
-                .news
+                .passed
                 .iter()
                 .take(ITEMS_SHOWN)
                 .map(String::as_str)
                 .collect();
-            let _ = write!(out, "; new: {}", shown.join(", "));
-            if fact.news.len() > shown.len() {
-                let _ = write!(out, " and {} more", fact.news.len() - shown.len());
+            let _ = write!(out, "; passed on: {}", shown.join(", "));
+            if fact.passed.len() > shown.len() {
+                let _ = write!(out, " and {} more", fact.passed.len() - shown.len());
             }
-        }
-        if fact.passed > 0 {
-            let _ = write!(out, "; {} item(s) passed on", fact.passed);
         }
         if !fact.notes.is_empty() {
             let _ = write!(out, "; notes: {}", fact.notes);
@@ -382,8 +423,10 @@ pub fn prompt(situation: &Situation) -> String {
         "\nYou have no tools; answer from the above alone. End your answer with exactly one \
          line of JSON and nothing after it, either\n\
          {\"task\": \"<task>\", \"repo\": \"<owner/name>\", \"model\": \"greater\" or \
-         \"lesser\", \"why\": \"<one sentence>\"}\n\
-         naming one of the candidates, or\n\
+         \"lesser\", \"threads\": [\"<thread id>\", ...], \"why\": \"<one sentence>\"}\n\
+         naming one of the candidates and the repository's unread notification threads the \
+         turn answers (an empty list for none; the runner marks them read once the turn \
+         ends), or\n\
          {\"task\": null, \"why\": \"<one sentence>\"}\n\
          when none of them is worth a session.\n",
     );
@@ -391,8 +434,11 @@ pub fn prompt(situation: &Situation) -> String {
 }
 
 /// Read the chooser's answer out of its output: the last line that is a
-/// JSON object with a `task` member. A pick has to name one of `facts`.
-pub fn parse(output: &str, facts: &[Fact]) -> Result<Answer> {
+/// JSON object with a `task` member. A pick has to name one of `facts`;
+/// the threads it names are kept only where `places` lists them unread on
+/// the picked repository, since a made-up id would mark nothing read and
+/// one from another repository isn't the turn's to answer.
+pub fn parse(output: &str, places: &[Place], facts: &[Fact]) -> Result<Answer> {
     let answer = output
         .lines()
         .rev()
@@ -418,10 +464,28 @@ pub fn parse(output: &str, facts: &[Fact]) -> Result<Answer> {
     {
         bail!("the chooser picked {task} on {repo}, which is not a candidate");
     }
+    let unread: Vec<&str> = places
+        .iter()
+        .filter(|place| place.repo == repo)
+        .flat_map(|place| &place.state.threads)
+        .map(|thread| thread.id.as_str())
+        .collect();
+    let threads = answer["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| match id {
+            serde_json::Value::String(id) => Some(id.clone()),
+            serde_json::Value::Number(id) => Some(id.to_string()),
+            _ => None,
+        })
+        .filter(|id| unread.contains(&id.as_str()))
+        .collect();
     Ok(Answer::Turn(Chosen {
         task: task.clone(),
         repo: repo.to_owned(),
         lesser: answer["model"].as_str() == Some("lesser"),
+        threads,
         why,
     }))
 }
@@ -498,16 +562,14 @@ pub fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::{Subject, Thread};
 
     fn fact<'a>(task: &'a str, repo: &'a str) -> Fact<'a> {
         Fact {
             task,
             repo,
-            news: Vec::new(),
-            passed: 0,
+            passed: Vec::new(),
             history: None,
-            resting: false,
-            overdue: None,
             notes: String::new(),
         }
     }
@@ -517,86 +579,144 @@ mod tests {
             task: task.into(),
             repo: repo.into(),
             lesser: false,
+            threads: Vec::new(),
             why: "because".into(),
         }
     }
 
+    fn thread(id: &str, subject: Subject, number: u64, title: &str) -> Thread {
+        Thread {
+            id: id.into(),
+            stamp: "t1".into(),
+            subject,
+            number: Some(number),
+            title: title.into(),
+        }
+    }
+
+    /// `me/two` with unread threads 55 and 56.
+    fn places() -> Vec<Place<'static>> {
+        vec![
+            Place {
+                repo: "me/one",
+                state: State::default(),
+                seen: None,
+            },
+            Place {
+                repo: "me/two",
+                state: State {
+                    threads: vec![
+                        thread("55", Subject::Pr, 3, "Port it"),
+                        thread("56", Subject::Issue, 4, ""),
+                    ],
+                    ..State::default()
+                },
+                seen: None,
+            },
+        ]
+    }
+
     #[test]
     fn a_pick_is_read_off_the_last_answer_line() {
-        let facts = [fact("docs", "me/one"), fact("rebase", "me/two")];
+        let facts = [fact("docs", "me/one"), fact("respond", "me/two")];
         let output = "Thinking it over.\n\
                       {\"task\": \"docs\", \"repo\": \"me/one\", \"model\": \"greater\", \"why\": \"draft\"}\n\
                       ```json\n\
-                      {\"task\": \"rebase\", \"repo\": \"me/two\", \"model\": \"lesser\", \"why\": \"conflict\"}\n\
+                      {\"task\": \"respond\", \"repo\": \"me/two\", \"model\": \"lesser\", \"threads\": [\"55\"], \"why\": \"comment\"}\n\
                       ```\n";
         assert_eq!(
-            parse(output, &facts).unwrap(),
+            parse(output, &places(), &facts).unwrap(),
             Answer::Turn(Chosen {
-                task: "rebase".into(),
+                task: "respond".into(),
                 repo: "me/two".into(),
                 lesser: true,
-                why: "conflict".into(),
+                threads: vec!["55".into()],
+                why: "comment".into(),
             })
         );
-        // Anything but `lesser` runs on the greater model.
+        // Anything but `lesser` runs on the greater model, and no threads
+        // named is none.
         let output = r#"{"task": "docs", "repo": "me/one", "why": "x"}"#;
         assert!(matches!(
-            parse(output, &facts).unwrap(),
-            Answer::Turn(Chosen { lesser: false, .. })
+            parse(output, &places(), &facts).unwrap(),
+            Answer::Turn(Chosen { lesser: false, ref threads, .. }) if threads.is_empty()
         ));
+    }
+
+    /// Only threads the picked repository has unread are the turn's: one
+    /// of another repository's, or an id nobody listed, is dropped, and a
+    /// numeric id reads as its digits.
+    #[test]
+    fn a_pick_keeps_only_its_repositorys_threads() {
+        let facts = [fact("respond", "me/one"), fact("respond", "me/two")];
+        let output = r#"{"task": "respond", "repo": "me/two", "threads": [56, "55", "99", null]}"#;
+        let Answer::Turn(chosen) = parse(output, &places(), &facts).unwrap() else {
+            panic!("no pick");
+        };
+        assert_eq!(chosen.threads, ["56", "55"]);
+        let output = r#"{"task": "respond", "repo": "me/one", "threads": ["55"]}"#;
+        let Answer::Turn(chosen) = parse(output, &places(), &facts).unwrap() else {
+            panic!("no pick");
+        };
+        assert!(chosen.threads.is_empty());
     }
 
     #[test]
     fn nothing_is_an_answer() {
         let output = r#"{"task": null, "why": "all caught up"}"#;
         assert_eq!(
-            parse(output, &[fact("docs", "me/one")]).unwrap(),
+            parse(output, &places(), &[fact("docs", "me/one")]).unwrap(),
             Answer::Nothing("all caught up".into())
         );
     }
 
     /// A pick off the list, or no answer line at all, is a failed ask, not
-    /// a turn: the pass draws instead.
+    /// a turn.
     #[test]
     fn an_answer_that_names_no_candidate_is_an_error() {
         let facts = [fact("docs", "me/one")];
-        assert!(parse(r#"{"task": "docs", "repo": "me/two"}"#, &facts).is_err());
-        assert!(parse(r#"{"task": "bump", "repo": "me/one"}"#, &facts).is_err());
-        assert!(parse(r#"{"task": 3}"#, &facts).is_err());
-        assert!(parse("I'd go with docs on me/one.", &facts).is_err());
-        assert!(parse("", &facts).is_err());
+        let parse = |output| parse(output, &places(), &facts);
+        assert!(parse(r#"{"task": "docs", "repo": "me/two"}"#).is_err());
+        assert!(parse(r#"{"task": "bump", "repo": "me/one"}"#).is_err());
+        assert!(parse(r#"{"task": 3}"#).is_err());
+        assert!(parse("I'd go with docs on me/one.").is_err());
+        assert!(parse("").is_err());
     }
 
     #[test]
-    fn the_prompt_shows_every_candidate_and_what_is_known_of_it() {
+    fn the_prompt_shows_every_repository_and_candidate_and_what_is_known_of_them() {
         let models = Models {
             greater: "anthropic/big".into(),
             lesser: "anthropic/small".into(),
         };
         let now = 10 * 86_400;
+        let mut places = places();
+        places[0].seen = Some(now - 120);
+        places[0].state = State {
+            reviews: vec!["4@abc".into()],
+            issues: (1..=10).map(|n| format!("{n}@t")).collect(),
+            moved: Some(now - 2 * 86_400),
+            ..State::default()
+        };
         let facts = vec![
             Fact {
-                news: vec!["pr_review:4@abc".into()],
-                passed: 2,
+                passed: vec!["review:4@abc".into()],
                 history: Some(History {
                     drawn: now - 3 * 3600,
                     completed: 1,
                     skipped: 3,
                     streak: 2,
                 }),
-                resting: true,
                 notes: "looked at README".into(),
                 ..fact("review", "me/one")
             },
-            Fact {
-                overdue: Some(u64::MAX),
-                ..fact("bump", "me/two")
-            },
+            fact("bump", "me/two"),
         ];
         let situation = Situation {
+            places,
             facts,
-            seen: vec![("me/one", Some(now - 120)), ("me/two", None)],
             running: Some(("docs", "me/two")),
+            off_hours: false,
             models: &models,
             now,
         };
@@ -605,16 +725,32 @@ mod tests {
             "anthropic/big",
             "anthropic/small",
             "A turn of docs on me/two is running now",
-            "## review (schedule: pr_review)",
-            "## bump (schedule: weekly)",
-            "- me/one: 2m ago",
-            "- me/two: not lately",
+            "## review\n- Review the open PRs",
+            "## bump\n- This task is due about once a week",
+            "- me/one: a person was last active 2m ago; the default branch last moved 2d ago\n",
+            "  - review requested from the bot (PR@head): 4@abc\n",
+            "  - issues owed an answer, not assigned to the bot (issue@updated): 1@t, 2@t, 3@t, \
+             4@t, 5@t, 6@t, 7@t, 8@t and 2 more\n",
+            "- me/two: a person was last active not lately; the default branch's last move is \
+             unknown\n",
+            "  - unread notification threads: thread 55 on PR #3 \"Port it\", thread 56 on \
+             issue #4\n",
             "- review on me/one: last turn 3h ago; 1 completed, 3 skipped (the latest 2 in a row \
-             skipped); resting; new: pr_review:4@abc; 2 item(s) passed on; notes: looked at README",
-            "- bump on me/two: never run; due",
+             skipped); passed on: review:4@abc; notes: looked at README",
+            "- bump on me/two: never run\n",
         ] {
             assert!(prompt.contains(expected), "{expected:?} not in:\n{prompt}");
         }
+        assert!(!prompt.contains("window is closed"));
+
+        let off_hours = Situation {
+            off_hours: true,
+            running: None,
+            ..situation
+        };
+        let prompt = super::prompt(&off_hours);
+        assert!(prompt.contains("The schedule's window is closed"));
+        assert!(!prompt.contains("is running now"));
     }
 
     #[test]
@@ -698,10 +834,10 @@ mod tests {
         assert_eq!(asked.get(), 3);
     }
 
-    /// A chooser that errs, or picks a pair that doesn't run, hands the
-    /// pass to the draw.
+    /// A chooser that errs, or picks a pair that doesn't run, fails the
+    /// pass, and starts no quiet stretch: the next pass asks again.
     #[test]
-    fn a_failed_ask_falls_back() {
+    fn a_failed_ask_fails_the_pass() {
         let mut plan = Plan::default();
         let failed = consult(&mut plan, false, 0, |_| true, || bail!("timed out"));
         assert_eq!(failed, Consulted::Failed);
@@ -713,6 +849,7 @@ mod tests {
             || Ok(Answer::Turn(chosen("docs", "me/one"))),
         );
         assert_eq!(off, Consulted::Failed);
+        assert_eq!(plan.quiet_until, 0);
     }
 
     #[test]
