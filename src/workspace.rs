@@ -270,11 +270,9 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
 /// file that is missing, unreadable or malformed is logged and read as the
 /// default rather than failing startup, and a failed write is logged rather
 /// than propagated.
-#[derive(Default)]
 pub struct JsonStore<T> {
-    /// Where the value is written back; nowhere for a store made from
-    /// nothing, which lives in memory only.
-    path: Option<PathBuf>,
+    /// Where the value is written back.
+    path: PathBuf,
     value: Mutex<T>,
 }
 
@@ -282,7 +280,7 @@ impl<T: serde::de::DeserializeOwned + serde::Serialize + Default> JsonStore<T> {
     pub fn load(path: PathBuf) -> JsonStore<T> {
         let value = read_json(&path);
         JsonStore {
-            path: Some(path),
+            path,
             value: Mutex::new(value),
         }
     }
@@ -293,10 +291,8 @@ impl<T: serde::de::DeserializeOwned + serde::Serialize + Default> JsonStore<T> {
 
     /// Write back `value`, the guard [`lock`](Self::lock) handed out.
     pub fn save(&self, value: &T) {
-        if let Some(path) = &self.path
-            && let Err(err) = write_json(path, value)
-        {
-            warn!("failed to save {}: {err:#}", path.display());
+        if let Err(err) = write_json(&self.path, value) {
+            warn!("failed to save {}: {err:#}", self.path.display());
         }
     }
 }

@@ -16,25 +16,27 @@ use crate::config::ForgeKind;
 use crate::status::Outcome;
 use crate::workspace::JsonStore;
 
-/// One pair's history.
-#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq, Debug)]
-struct Entry {
+/// One pair's history, as the ledger keeps it and the chooser is shown it:
+/// when its latest turn started, how many of its turns completed and
+/// skipped, and how many of the latest skipped in a row.
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct History {
     /// When the pair's most recent turn started, in epoch seconds.
-    drawn: u64,
+    pub drawn: u64,
     /// Turns that changed something on the forge.
-    completed: u32,
+    pub completed: u32,
     /// Turns that answered `TASK SKIPPED`.
-    skipped: u32,
+    pub skipped: u32,
     /// How many of those the pair's latest turns are, back to the last one
     /// that completed. Absent from a ledger written before it was counted,
     /// where it reads as none.
     #[serde(default)]
-    streak: u32,
+    pub streak: u32,
 }
 
 /// The per-pair history, keyed by forge, repository, and task.
 pub struct Ledger {
-    entries: JsonStore<BTreeMap<String, Entry>>,
+    entries: JsonStore<BTreeMap<String, History>>,
 }
 
 impl Ledger {
@@ -72,26 +74,8 @@ impl Ledger {
     /// The pair's history as the chooser is shown it; None for a pair that
     /// has never had a turn.
     pub fn history(&self, task: &str, forge: ForgeKind, repo: &str) -> Option<History> {
-        let entries = self.entries.lock();
-        let entry = entries.get(&key(task, forge, repo))?;
-        Some(History {
-            drawn: entry.drawn,
-            completed: entry.completed,
-            skipped: entry.skipped,
-            streak: entry.streak,
-        })
+        self.entries.lock().get(&key(task, forge, repo)).copied()
     }
-}
-
-/// One pair's history, read out of the ledger: when its latest turn
-/// started, how many of its turns completed and skipped, and how many of
-/// the latest skipped in a row.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct History {
-    pub drawn: u64,
-    pub completed: u32,
-    pub skipped: u32,
-    pub streak: u32,
 }
 
 /// One task's entry for one repository. None of the three parts can contain a
@@ -123,12 +107,12 @@ mod tests {
         for outcome in [Outcome::Failed, Outcome::Timeout, Outcome::Canceled] {
             ledger.record("docs", ForgeKind::Github, "me/repo", drawn, outcome);
         }
-        let entry = ledger.entries.lock()["github:me/repo:docs"].clone();
+        let entry = ledger.entries.lock()["github:me/repo:docs"];
         assert_eq!(
             entry,
-            Entry {
+            History {
                 drawn,
-                ..Entry::default()
+                ..History::default()
             }
         );
     }
@@ -185,10 +169,10 @@ mod tests {
         ledger.record("docs", ForgeKind::Github, "me/repo", NOW, Outcome::Skipped);
         drop(ledger);
         let reloaded = Ledger::load(path);
-        let entry = reloaded.entries.lock().get("github:me/repo:docs").cloned();
+        let entry = reloaded.entries.lock().get("github:me/repo:docs").copied();
         assert_eq!(
             entry,
-            Some(Entry {
+            Some(History {
                 drawn: NOW,
                 completed: 1,
                 skipped: 1,
@@ -210,7 +194,7 @@ mod tests {
         )
         .unwrap();
         let ledger = Ledger::load(path);
-        let entry = ledger.entries.lock()["github:me/repo:bump"].clone();
+        let entry = ledger.entries.lock()["github:me/repo:bump"];
         assert_eq!((entry.completed, entry.skipped, entry.streak), (2, 9, 0));
     }
 
