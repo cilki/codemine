@@ -133,10 +133,6 @@
       }
     }
 
-    .mono {
-      font-family: "Courier New", monospace;
-    }
-
     .muted {
       color: #9aa0a6;
     }
@@ -1449,6 +1445,27 @@
 
   <script>
     const $ = id => document.getElementById(id);
+
+    // An element with these properties and children.
+    function make(tag, props, ...children) {
+      const el = Object.assign(document.createElement(tag), props);
+      el.append(...children);
+      return el;
+    }
+
+    // One request to the runner, `body` sent as JSON. Resolves to the answer,
+    // and throws the runner's own reason when it refuses.
+    async function api(method, path, body) {
+      const response = await fetch(path, body === undefined ? {method} : {
+        method,
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body),
+      });
+      const answer = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(answer.error || "the runner answered " + response.status);
+      return answer;
+    }
+
     let state = null;
     // The finished turns, pushed as an event of their own because the list is
     // almost the whole of a status's bytes and moves only when a turn ends,
@@ -1730,9 +1747,7 @@
           cancelButton("cancel this turn", a.id === canceling, () => {
             canceling = a.id;
             render();
-            fetch("/api/cancel", {method: "POST"}).then(response => {
-              if (!response.ok) throw response;
-            }).catch(() => {canceling = null; render();});
+            api("POST", "/api/cancel").catch(() => {canceling = null; render();});
           }));
         rows.unshift(row);
       }
@@ -1742,8 +1757,7 @@
       const waiting = [...(state.requested || []), ...(state.notified || [])];
       rows.unshift(...waiting.map(queuedRow).reverse());
       if (rows.length) $("turns").replaceChildren(...rows);
-      else $("turns").replaceChildren(Object.assign(document.createElement("span"),
-        {className: "muted", textContent: "No turns yet."}));
+      else $("turns").replaceChildren(make("span", {className: "muted"}, "No turns yet."));
     }
 
     // A turn that is waiting for the runner: one asked for by name — from the
@@ -1756,9 +1770,7 @@
       if (entry.focus) {
         origin = "asked by @" + entry.focus.author;
         if (/^https?:\/\//.test(entry.focus.url)) {
-          origin = Object.assign(document.createElement("a"), {
-            href: entry.focus.url, target: "_blank", rel: "noopener", textContent: origin,
-          });
+          origin = make("a", {href: entry.focus.url, target: "_blank", rel: "noopener"}, origin);
         }
       }
       const row = turnRow(entry.task, entry.repo, entry.forge, "queued", origin, "");
@@ -1776,11 +1788,8 @@
       row.querySelector(".turn-end").append(cancelButton(label, unqueueing.has(key), () => {
         unqueueing.add(key);
         render();
-        fetch("/api/unqueue", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: key,
-        }).catch(() => {}).then(() => {unqueueing.delete(key); render();});
+        api("POST", "/api/unqueue", entry).catch(() => {})
+          .then(() => {unqueueing.delete(key); render();});
       }));
       return row;
     }
@@ -1788,10 +1797,8 @@
     // The × on a turn's own row: the running turn's cancel, or a queued
     // turn's. `dead` is a request already out for it.
     function cancelButton(label, dead, cancel) {
-      const button = Object.assign(document.createElement("button"), {
-        type: "button", className: "turn-cancel", textContent: "×",
-        title: label, disabled: dead,
-      });
+      const button = make("button",
+        {type: "button", className: "turn-cancel", title: label, disabled: dead}, "×");
       button.setAttribute("aria-label", label);
       button.onclick = event => {
         // The row's own click would switch the log to the live tail.
@@ -1809,16 +1816,15 @@
       const key = [turn.forge, d.repo, d.kind, d.number].join(":");
       const status = deliveryView.states[key] || "open";
       const where = d.repo === turn.repo ? "" : d.repo;
-      const link = Object.assign(document.createElement("a"), {
+      const kind = d.kind === "pr" ? "PR " : "issue ";
+      return make("a", {
         className: "delivery " + status,
         href: d.url,
         target: "_blank",
         rel: "noopener",
-        textContent: (d.kind === "pr" ? "PR " : "issue ") + where + "#" + d.number,
-        title: (d.kind === "pr" ? "PR" : "issue") + " " + status,
-      });
-      link.onclick = event => event.stopPropagation();
-      return link;
+        title: kind + status,
+        onclick: event => event.stopPropagation(),
+      }, kind + where + "#" + d.number);
     }
 
     // A hue per task type, spaced around the wheel so the tasks the sweep
@@ -1834,9 +1840,7 @@
     function badge(slug, tag = "span") {
       if (!taskHues.has(slug)) taskHues.set(slug, taskHues.size);
       const rank = taskHues.get(slug);
-      const el = document.createElement(tag);
-      el.className = "task";
-      el.textContent = slug;
+      const el = make(tag, {className: "task"}, slug);
       el.style.setProperty("--task-hue", TASK_HUES[rank % TASK_HUES.length]);
       el.style.setProperty("--task-light",
         70 - 18 * Math.floor(rank / TASK_HUES.length) + "%");
@@ -1864,29 +1868,17 @@
     // One row of the turns list. `when` is text or a node; a row with no task
     // is a queued notification, which gets a pill of no hue in its place.
     function turnRow(task, repo, forge, outcome, when, cost) {
-      const row = document.createElement("div");
-      row.className = "turn";
-      const top = document.createElement("div");
-      top.className = "turn-top";
-      const title = document.createElement("span");
-      title.append(
-        task ? badge(task) : Object.assign(document.createElement("span"),
-          {className: "task any", textContent: "activity"}),
-        " on " + repo);
-      // The outcome's side of the row, where the running turn's cancel joins it.
-      const end = document.createElement("span");
-      end.className = "turn-end";
-      end.append(Object.assign(document.createElement("span"),
-        {className: "outcome " + outcome, textContent: outcome}));
-      top.append(title, end);
-      const meta = document.createElement("div");
-      meta.className = "turn-meta";
-      const stamp = document.createElement("span");
-      stamp.append(forgeIcon(forge), when);
-      meta.append(stamp,
-        Object.assign(document.createElement("span"), {textContent: cost}));
-      row.append(top, meta);
-      return row;
+      return make("div", {className: "turn"},
+        make("div", {className: "turn-top"},
+          make("span", {},
+            task ? badge(task) : make("span", {className: "task any"}, "activity"),
+            " on " + repo),
+          // The outcome's side of the row, where a cancel button joins it.
+          make("span", {className: "turn-end"},
+            make("span", {className: "outcome " + outcome}, outcome))),
+        make("div", {className: "turn-meta"},
+          make("span", {}, forgeIcon(forge), when),
+          make("span", {}, cost)));
     }
 
     // ---- Log rendering ----
@@ -1957,14 +1949,13 @@
           nodes.push(document.createTextNode(chunk));
           return;
         }
-        const span = document.createElement("span");
+        const span = make("span", {}, chunk);
         if (style.fg) span.style.color = style.fg;
         if (style.bg) span.style.backgroundColor = style.bg;
         if (style.bold) span.style.fontWeight = "bold";
         if (style.dim) span.style.opacity = "0.6";
         if (style.italic) span.style.fontStyle = "italic";
         if (style.underline) span.style.textDecoration = "underline";
-        span.textContent = chunk;
         nodes.push(span);
       };
       for (const match of text.matchAll(ANSI_RE)) {
@@ -2044,15 +2035,9 @@
       $("host-panel").hidden = false;
       $("host-name").textContent = h.hostname || "–";
       if (h.hostname) document.title = "codemine - " + h.hostname;
-      $("host").replaceChildren(...items.map(([label, value]) => {
-        const item = document.createElement("div");
-        item.append(
-          Object.assign(document.createElement("div"),
-            {className: "stat-label", textContent: label}),
-          Object.assign(document.createElement("div"),
-            {className: "host-value", textContent: value}));
-        return item;
-      }));
+      $("host").replaceChildren(...items.map(([label, value]) => make("div", {},
+        make("div", {className: "stat-label"}, label),
+        make("div", {className: "host-value"}, value))));
     }
 
     // The server pushes status on every change, and the log and host details
@@ -2128,13 +2113,12 @@
     // kept as an extra choice rather than silently rewritten to something
     // else.
     function renderProviders(selected) {
-      const choices = options.providers.map(p => ({value: p.id, textContent: p.id}));
+      const choices = options.providers.map(p => make("option", {value: p.id}, p.id));
       if (selected && !options.providers.some(p => p.id === selected))
-        choices.push({value: selected, textContent: `${selected} (not offered)`});
+        choices.push(make("option", {value: selected}, `${selected} (not offered)`));
       if (!selected)
-        choices.unshift({value: "", textContent: "pick one", disabled: true});
-      $("s-provider").replaceChildren(...choices.map(choice =>
-        Object.assign(document.createElement("option"), choice)));
+        choices.unshift(make("option", {value: "", disabled: true}, "pick one"));
+      $("s-provider").replaceChildren(...choices);
       $("s-provider").value = selected;
       renderProviderModels();
     }
@@ -2234,8 +2218,7 @@
     function renderForgeKind(kind) {
       const select = $("f-kind");
       if (!select.options.length)
-        select.replaceChildren(...FORGES.map(name =>
-          Object.assign(document.createElement("option"), {value: name, textContent: name})));
+        select.replaceChildren(...FORGES.map(name => make("option", {value: name}, name)));
       select.value = kind;
       const icon = $("f-icon");
       icon.setAttribute("fill", FORGE_ICONS[kind].color);
@@ -2286,15 +2269,7 @@
       note.className = "muted";
       note.textContent = "";
       try {
-        const response = await fetch("/api/run", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({task, repo}),
-        });
-        if (!response.ok) {
-          const refusal = await response.json().catch(() => ({}));
-          throw new Error(refusal.error || "the runner answered " + response.status);
-        }
+        await api("POST", "/api/run", {task, repo});
         note.textContent = "queued " + task + " on " + repo;
       } catch (err) {
         note.className = "err-text";
@@ -2313,12 +2288,11 @@
     function queueSelect(name, repo) {
       const offered = repo?.enabled
         ? options.tasks.map(task => task.slug).filter(slug => repo.tasks.has(slug)) : [];
-      const select = document.createElement("select");
-      select.className = "queue";
-      select.setAttribute("aria-label", "queue a turn on " + name);
       const label = new Option("", "", true, true);
       label.hidden = label.disabled = true;
-      select.append(label, ...offered.map(slug => new Option(slug, slug)));
+      const select = make("select", {className: "queue"},
+        label, ...offered.map(slug => new Option(slug, slug)));
+      select.setAttribute("aria-label", "queue a turn on " + name);
       select.disabled = !offered.length;
       select.title = offered.length
         ? "Queue one of this repository's tasks as the next turn. It waits for the running turn and the rate limit, not the schedule, and runs even where the task has skipped before."
@@ -2329,9 +2303,7 @@
         select.value = "";
         if (task) queueTurn(task, name);
       };
-      const button = document.createElement("span");
-      button.className = "queue-button";
-      button.append(select);
+      const button = make("span", {className: "queue-button"}, select);
       button.insertAdjacentHTML("beforeend", QUEUE_ICON);
       return button;
     }
@@ -2344,10 +2316,8 @@
     function renderRepos(names) {
       const box = $("repos");
       if (!names.length) {
-        box.replaceChildren(Object.assign(document.createElement("span"), {
-          className: "muted",
-          textContent: loadedRepos ? "No repositories." : "Not loaded.",
-        }));
+        box.replaceChildren(make("span", {className: "muted"},
+          loadedRepos ? "No repositories." : "Not loaded."));
         $("repos-search").hidden = true;
         return;
       }
@@ -2357,23 +2327,21 @@
       // own, so each control here says so itself.
       const toggled = () => {renderRepos(names); scheduleSave(0);};
 
-      const table = document.createElement("table");
+      const table = make("table");
       const head = table.createTHead().insertRow();
-      head.append(document.createElement("th"));
+      head.append(make("th"));
       for (const [slug, description] of columns) {
         const on = names.filter(name => repos.get(name)?.tasks.has(slug)).length;
         const state = on === 0 ? "off" : on === names.length ? "on" : "partial";
-        const th = document.createElement("th");
         // The column header selects all, or deselects all once it is all on.
-        th.append(taskToggle(slug, description, state, () => {
+        head.append(make("th", {}, taskToggle(slug, description, state, () => {
           const all = state === "on";
           for (const name of names) {
             const repo = repoState(name);
             all ? repo.tasks.delete(slug) : repo.tasks.add(slug);
           }
           toggled();
-        }));
-        head.append(th);
+        })));
       }
 
       const body = table.createTBody();
@@ -2382,11 +2350,7 @@
         const row = body.insertRow();
         row.className = repo?.enabled ? "" : "off";
         row.dataset.repo = name;
-        const label = document.createElement("label");
-        label.className = "check";
-        const check = document.createElement("input");
-        check.type = "checkbox";
-        check.checked = repo?.enabled ?? false;
+        const check = make("input", {type: "checkbox", checked: repo?.enabled ?? false});
         check.onchange = () => {
           // A repository ticked for the first time is swept for everything,
           // as it was under the old global task pool; one ticked again keeps
@@ -2397,11 +2361,8 @@
           if (fresh) state.tasks = new Set(options.tasks.map(t => t.slug));
           toggled();
         };
-        label.append(check, name);
-        const cell = document.createElement("div");
-        cell.className = "repo-cell";
-        cell.append(queueSelect(name, repo), label);
-        row.insertCell().append(cell);
+        row.insertCell().append(make("div", {className: "repo-cell"},
+          queueSelect(name, repo), make("label", {className: "check"}, check, name)));
         // The instructions tooltip lives on the column header only; repeating
         // it on every cell would just get in the way of the pointer.
         for (const [slug] of columns) {
@@ -2434,9 +2395,7 @@
       note.textContent = "loading…";
       note.title = "";
       try {
-        const res = await fetch("/api/repos");
-        const body = await res.json();
-        if (!res.ok) throw new Error(body.error || res.status);
+        const body = await api("GET", "/api/repos");
         // The dropdown may have moved on while the old forge was answering;
         // its listing is not the new forge's.
         if (body.forge !== asked || $("f-kind").value !== asked) return;
@@ -2513,9 +2472,9 @@
     }
 
     async function loadSettings() {
-      const res = await fetch("/api/options");
-      if (res.ok) {
-        options = await res.json();
+      const offered = await api("GET", "/api/options").catch(() => null);
+      if (offered) {
+        options = offered;
         // Re-hand the hues in pool order: a turn rendered before this landed
         // took whatever came first, and the colors are easier to learn when a
         // task's hue is the same on every page load. Slugs the pool no longer
@@ -2524,8 +2483,7 @@
         for (const task of options.tasks) taskHues.set(task.slug, taskHues.size);
         if (state) render();
       }
-      const settings = await fetch("/api/settings");
-      if (settings.ok) renderSettings(await settings.json());
+      renderSettings(await api("GET", "/api/settings"));
     }
 
     function settingsBody() {
@@ -2600,13 +2558,7 @@
       saving = true;
       saveStatus("saving", "saving…");
       try {
-        const res = await fetch("/api/settings", {
-          method: "PUT",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify(settingsBody()),
-        });
-        const returned = await res.json();
-        if (!res.ok) throw new Error(returned.error || res.status);
+        const returned = await api("PUT", "/api/settings", settingsBody());
         // The token is write-only: once stored, drop what was typed and say so.
         const token = $("f-token");
         if (token.value) {
@@ -2641,6 +2593,15 @@
 
     let proxyHealth = null;
 
+    // Paint the health dot `id`; what the probe of `service` found is its
+    // tooltip.
+    function paintHealth(id, service, cls, text) {
+      const dot = $(id);
+      dot.className = "health " + cls;
+      dot.title = text;
+      dot.setAttribute("aria-label", service + " " + text);
+    }
+
     function renderProxy(h) {
       proxyHealth = h;
       let text, cls;
@@ -2670,10 +2631,7 @@
         ].filter(Boolean).join(" · ");
         cls = "ok";
       }
-      const dot = $("proxy-health");
-      dot.className = "health " + cls;
-      dot.title = text;
-      dot.setAttribute("aria-label", "proxy " + text);
+      paintHealth("proxy-health", "proxy", cls, text);
       $("proxy-note").textContent = h && state?.oauth_gated_until
         ? "turns held until " + new Date(state.oauth_gated_until * 1000).toLocaleString() : "";
       renderUsage(h);
@@ -2691,8 +2649,7 @@
       const windows = [["5h", h.usage?.five_hour], ["7d", h.usage?.seven_day]]
         .filter(([, usage]) => usage);
       if (!windows.length) {
-        box.replaceChildren(Object.assign(document.createElement("span"),
-          {className: "muted", textContent: "usage limits unavailable"}));
+        box.replaceChildren(make("span", {className: "muted"}, "usage limits unavailable"));
         return;
       }
       box.replaceChildren(...windows.map(([label, usage]) => usageBar(label, usage)));
@@ -2701,34 +2658,25 @@
     function usageBar(label, usage) {
       const used = Math.max(0, Math.min(100, usage.utilization));
       const resets = usage.resets_at ? new Date(usage.resets_at) : null;
-      const row = document.createElement("div");
-      row.className = "usage";
-      const meter = document.createElement("div");
-      meter.className = "meter";
+      const fill = make("div",
+        {className: "meter-fill" + (used >= 90 ? " err" : used >= 70 ? " warn" : "")});
+      fill.style.width = used + "%";
+      const meter = make("div", {className: "meter"}, fill);
       meter.setAttribute("role", "progressbar");
       meter.setAttribute("aria-label", label + " usage limit");
       meter.setAttribute("aria-valuemin", 0);
       meter.setAttribute("aria-valuemax", 100);
       meter.setAttribute("aria-valuenow", Math.round(used));
-      const fill = document.createElement("div");
-      fill.className = "meter-fill" + (used >= 90 ? " err" : used >= 70 ? " warn" : "");
-      fill.style.width = used + "%";
-      meter.append(fill);
-      row.append(
-        Object.assign(document.createElement("span"),
-          {className: "usage-label", textContent: label}),
+      const known = resets && !isNaN(resets);
+      const title = Math.round(used) + "% of the " + (label === "5h" ? "5-hour" : "7-day")
+        + " usage limit used" + (known ? "; resets " + resets.toLocaleString() : "");
+      return make("div", {className: "usage", title},
+        make("span", {className: "usage-label"}, label),
         meter,
-        Object.assign(document.createElement("span"), {
-          className: "usage-figure",
-          textContent: Math.round(used) + "%" + (resets && !isNaN(resets)
-            ? " · resets " + resets.toLocaleString([],
-              {weekday: "short", hour: "2-digit", minute: "2-digit"})
-            : ""),
-        }));
-      row.title = Math.round(used) + "% of the " + (label === "5h" ? "5-hour" : "7-day")
-        + " usage limit used" + (resets && !isNaN(resets)
-          ? "; resets " + resets.toLocaleString() : "");
-      return row;
+        make("span", {className: "usage-figure"}, Math.round(used) + "%" + (known
+          ? " · resets " + resets.toLocaleString([],
+            {weekday: "short", hour: "2-digit", minute: "2-digit"})
+          : "")));
     }
 
     // The forge's reachability, as the dot beside its URL: the server asks the
@@ -2747,11 +2695,7 @@
     function renderForgeHealth(h) {
       h = h ?? {state: "checking"};
       const [cls, describe] = FORGE_REACH[h.state] ?? FORGE_REACH.checking;
-      const text = describe(h);
-      const dot = $("f-health");
-      dot.className = "health " + cls;
-      dot.title = text;
-      dot.setAttribute("aria-label", "forge " + text);
+      paintHealth("f-health", "forge", cls, describe(h));
     }
 
     // The search box narrows the list client-side.
@@ -2769,11 +2713,8 @@
       note.className = "muted";
       note.textContent = "";
       try {
-        const response = await fetch("/api/notes", {method: "DELETE"});
-        const answer = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(answer.error || "the runner answered " + response.status);
-        note.textContent = "cleared " + answer.cleared
-          + (answer.cleared === 1 ? " notes file" : " notes files");
+        const {cleared} = await api("DELETE", "/api/notes");
+        note.textContent = "cleared " + cleared + (cleared === 1 ? " notes file" : " notes files");
       } catch (err) {
         note.className = "err-text";
         note.textContent = "could not clear the notes: " + (err.message || err);
@@ -2813,11 +2754,8 @@
     // The new state comes right back over the event stream, which repaints the
     // button; nothing to do here beyond sending the toggle.
     $("pause").title = PAUSE_TIP;
-    $("pause").onclick = () => fetch("/api/paused", {
-      method: "PUT",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({paused: !state?.paused}),
-    }).catch(() => { });
+    $("pause").onclick = () =>
+      api("PUT", "/api/paused", {paused: !state?.paused}).catch(() => { });
     loadSettings();
 
     setInterval(() => {if (state) renderClock();}, 1000);
@@ -2835,8 +2773,7 @@
     setInterval(() => {
       if (!working() || document.hidden || dimmed.matches) return;
       if (glow.childElementCount >= LIT_CAP) return;
-      const cell = document.createElement("div");
-      cell.className = "glow-cell";
+      const cell = make("div", {className: "glow-cell"});
       // Offset by one so the fill starts after the line that opens the square.
       cell.style.left = Math.floor(Math.random() * glow.offsetWidth / GRID) * GRID + 1 + "px";
       cell.style.top = Math.floor(Math.random() * glow.offsetHeight / GRID) * GRID + 1 + "px";
