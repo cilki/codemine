@@ -28,6 +28,7 @@ use anyhow::Result;
 use reqwest::Method;
 use tracing::{info, warn};
 
+use crate::chooser::Chosen;
 use crate::config::{Forge, ForgeKind};
 use crate::precheck::{forge_call, forge_json};
 use crate::settings::SharedSettings;
@@ -37,9 +38,10 @@ use crate::settings::SharedSettings;
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Work queued for the next pass: repositories with fresh forge activity,
-/// which wake the chooser, and the (task, repository) pairs the user asked
-/// to run now. The watcher and the web UI push, the turn runner pops, and the
-/// between-turn sleep checks `is_empty` so either ends it early. Each entry
+/// which wake the chooser, the (task, repository) pairs the user asked to run
+/// now, and the turns the chooser picked. The watcher and the web UI push,
+/// the turn runner pops, and the between-turn sleep checks `is_empty` so
+/// either of the first two ends it early. Each entry
 /// names its forge: the settings can switch forge between the push and the
 /// pop, and a repository queued under the old one must not be drawn on the
 /// new one just because the name is the same.
@@ -51,6 +53,22 @@ pub struct Pending {
 struct Queues {
     activity: VecDeque<(ForgeKind, String)>,
     requested: VecDeque<Request>,
+    picked: Picked,
+    /// When the user last took a pair off the chooser's queue, by forge,
+    /// task and repository: the chooser is told, so it doesn't queue the
+    /// pair straight back.
+    removed: BTreeMap<(ForgeKind, String, String), u64>,
+}
+
+/// The turns the chooser queued, in the order they run.
+#[derive(Default)]
+struct Picked {
+    /// The forge they were picked on: under another one they are nobody's.
+    kind: ForgeKind,
+    /// Whether they were picked off hours, for someone waiting, and so run
+    /// outside the schedule's window too.
+    off_hours: bool,
+    turns: VecDeque<Chosen>,
 }
 
 /// A turn the user asked for by name: this task on this repository, next.
@@ -101,7 +119,7 @@ impl Pending {
     }
 
     /// The repositories with fresh activity still waiting, oldest first, for
-    /// the page and for `turn::put_back`.
+    /// the page.
     pub fn activity(&self) -> Vec<(ForgeKind, String)> {
         self.lock().activity.iter().cloned().collect()
     }
@@ -160,6 +178,86 @@ impl Pending {
         waiting.is_some_and(|at| queue.remove(at).is_some())
     }
 
+    /// Replace the chooser's queue with `turns`, the answer to an ask made at
+    /// `asked`. A pair the user took off the queue since then stays off.
+    pub fn set_picked(&self, kind: ForgeKind, off_hours: bool, turns: Vec<Chosen>, asked: u64) {
+        let queues = &mut *self.lock();
+        let removed = &queues.removed;
+        let kept = turns.into_iter().filter(|turn| {
+            let pair = (kind, turn.task.clone(), turn.repo.clone());
+            removed.get(&pair).is_none_or(|at| *at < asked)
+        });
+        queues.picked = Picked {
+            kind,
+            off_hours,
+            turns: kept.collect(),
+        };
+    }
+
+    pub fn pop_picked(&self, kind: ForgeKind) -> Option<Chosen> {
+        let picked = &mut self.lock().picked;
+        match picked.kind == kind {
+            true => picked.turns.pop_front(),
+            false => None,
+        }
+    }
+
+    /// Hand back a pick that was popped but not run, to the front of the
+    /// chooser's queue.
+    pub fn return_picked(&self, chosen: Chosen) {
+        self.lock().picked.turns.push_front(chosen);
+    }
+
+    /// The turns the chooser queued on the forge, next first.
+    pub fn picked(&self, kind: ForgeKind) -> Vec<Chosen> {
+        let picked = &self.lock().picked;
+        match picked.kind == kind {
+            true => picked.turns.iter().cloned().collect(),
+            false => Vec::new(),
+        }
+    }
+
+    /// The chooser's queue with the forge it was made on, for the page.
+    pub fn all_picked(&self) -> (ForgeKind, Vec<Chosen>) {
+        let picked = &self.lock().picked;
+        (picked.kind, picked.turns.iter().cloned().collect())
+    }
+
+    /// Whether the chooser's queue holds turns it picked off hours, which
+    /// the schedule's window doesn't hold back.
+    pub fn picked_off_hours(&self, kind: ForgeKind) -> bool {
+        let picked = &self.lock().picked;
+        picked.kind == kind && picked.off_hours && !picked.turns.is_empty()
+    }
+
+    /// Take a pair off the chooser's queue, as the page's cancel asks, and
+    /// remember that the user did. Whether it was still waiting.
+    pub fn cancel_picked(&self, kind: ForgeKind, repo: &str, task: &str, now: u64) -> bool {
+        let queues = &mut *self.lock();
+        if queues.picked.kind != kind {
+            return false;
+        }
+        let turns = &mut queues.picked.turns;
+        let waiting = turns
+            .iter()
+            .position(|turn| turn.repo == repo && turn.task == task);
+        let Some(at) = waiting else {
+            return false;
+        };
+        turns.remove(at);
+        let pair = (kind, task.to_owned(), repo.to_owned());
+        queues.removed.insert(pair, now);
+        true
+    }
+
+    /// When the user last took the pair off the chooser's queue.
+    pub fn removed(&self, kind: ForgeKind, repo: &str, task: &str) -> Option<u64> {
+        let pair = (kind, task.to_owned(), repo.to_owned());
+        self.lock().removed.get(&pair).copied()
+    }
+
+    /// Whether nothing waits that should cut a sleep short. The chooser's
+    /// queue doesn't: its turns keep the ordinary gap between them.
     pub fn is_empty(&self) -> bool {
         let queues = self.lock();
         queues.activity.is_empty() && queues.requested.is_empty()
@@ -793,6 +891,42 @@ mod tests {
 
         // An error payload instead of an array is no threads.
         assert!(threads(ForgeKind::Github, &json!({"message": "bad credentials"})).is_empty());
+    }
+
+    /// The chooser's queue belongs to the forge it was made on, cuts no
+    /// sleep short, and forgets nothing the user took off it: not even when
+    /// the answer that would put it back was already being made.
+    #[test]
+    fn a_pick_the_user_took_off_the_queue_stays_off() {
+        let chosen = |task: &str| Chosen {
+            task: task.into(),
+            repo: "me/a".into(),
+            lesser: false,
+            threads: Vec::new(),
+            why: String::new(),
+        };
+        let (kind, other) = (ForgeKind::Github, ForgeKind::Gitea);
+        let turns = || vec![chosen("docs"), chosen("bump")];
+        let pending = Pending::new();
+        pending.set_picked(kind, true, turns(), 100);
+        assert!(pending.is_empty());
+        assert!(pending.picked_off_hours(kind));
+        assert!(!pending.picked_off_hours(other));
+        assert_eq!(pending.pop_picked(other), None);
+        assert!(!pending.cancel_picked(other, "me/a", "docs", 150));
+
+        assert!(pending.cancel_picked(kind, "me/a", "docs", 150));
+        assert!(!pending.cancel_picked(kind, "me/a", "docs", 151));
+        assert_eq!(pending.picked(kind), [chosen("bump")]);
+        assert_eq!(pending.removed(kind, "me/a", "docs"), Some(150));
+        assert_eq!(pending.removed(kind, "me/a", "bump"), None);
+
+        // Asked before the removal, then after it.
+        pending.set_picked(kind, false, turns(), 140);
+        assert_eq!(pending.picked(kind), [chosen("bump")]);
+        pending.set_picked(kind, false, turns(), 200);
+        assert_eq!(pending.picked(kind), turns());
+        assert!(!pending.picked_off_hours(kind));
     }
 
     /// Only a thread still unread at the stamp the turn saw is the turn's to
