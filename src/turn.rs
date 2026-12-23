@@ -8,7 +8,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use tracing::{info, warn};
 use wait_timeout::ChildExt;
 
@@ -28,12 +28,13 @@ use crate::workspace;
 /// the schedule's window gates the ones the chooser picks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Draw {
-    /// Inside the window: the chooser picks from the whole pool, asked
-    /// afresh when forge activity woke it and otherwise answering from what
-    /// it said during the last turn.
+    /// Inside the window: the next turn off the chooser's queue, with the
+    /// chooser asked for a new queue when that is empty or forge activity
+    /// woke it.
     Any,
     /// Outside it: the chooser is asked only when forge activity wakes it,
-    /// and told that only someone waiting justifies a turn.
+    /// and told that only someone waiting justifies a turn. What it queues
+    /// then runs off hours too.
     OffHours,
     /// The turns asked for by name and nothing else, as `--once --task`
     /// runs.
@@ -242,12 +243,12 @@ impl Turn<'_> {
 /// `draw` is what the pass may pick from — see `Draw`. `marks` is what each
 /// pair has already passed on, which the chooser is shown, and `weights`
 /// each pair's history; `ledger` is where what the turn delivered is kept.
-/// `plan` is what the chooser said that this pass and the next act on.
+/// `quiet_until` is until when the chooser's answer of "nothing" stands.
 /// `in_use` is where the turn marks its directories as not to be cleared.
 ///
-/// A turn asked for by name runs first. Otherwise the chooser picks the
-/// pair — see `chooser` — and is asked again while the turn runs, for the
-/// next one. Without an answer from it the pass takes no turn.
+/// A turn asked for by name runs first. Otherwise the next one on the
+/// chooser's queue does — see `chooser` — and without one the pass takes no
+/// turn.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     cfg: &Config,
@@ -259,7 +260,7 @@ pub fn run(
     weights: &Ledger,
     in_use: &crate::disk::InUse,
     draw: Draw,
-    plan: &mut chooser::Plan,
+    quiet_until: &mut u64,
 ) -> Result<Report> {
     let forge = &cfg.forge;
     let pool = pool(forge)?;
@@ -276,28 +277,28 @@ pub fn run(
     let woken = !pending.activity().is_empty();
     let consulted = match (&requested, draw) {
         (Some(_), _) | (None, Draw::Named) => None,
-        // Off hours only forge activity is worth asking about, and an
-        // answer stored from inside the window is not an answer to it.
-        (None, Draw::OffHours) if !woken => None,
-        (None, Draw::Any | Draw::OffHours) => Some(chooser::consult(
-            plan,
-            woken,
-            now,
-            |chosen| resolve(forge, &pool, chosen).is_some(),
-            || {
-                let probe = probe::Probe::new(marks, forge);
-                let situation = situation(
-                    cfg,
-                    &pool,
-                    &probe,
-                    weights,
-                    None,
-                    draw == Draw::OffHours,
-                    now,
-                );
-                ask_chooser(cfg, opencode, status, situation)
-            },
-        )),
+        // Off hours only forge activity is worth asking about, and only
+        // what was queued for it runs: a queue made inside the window waits
+        // for the window.
+        (None, Draw::OffHours) if !woken && !pending.picked_off_hours(forge.kind) => None,
+        (None, Draw::Any | Draw::OffHours) => {
+            let off_hours = draw == Draw::OffHours;
+            Some(chooser::consult(
+                pending,
+                forge.kind,
+                off_hours,
+                quiet_until,
+                woken,
+                now,
+                |chosen| resolve(forge, &pool, chosen).is_some(),
+                |queued| {
+                    let probe = probe::Probe::new(marks, forge);
+                    let situation =
+                        situation(cfg, &pool, &probe, weights, pending, queued, off_hours, now);
+                    ask_chooser(cfg, opencode, status, situation)
+                },
+            ))
+        }
     };
     if consulted.is_some() {
         // The activity that woke the chooser has had its answer, whatever
@@ -320,9 +321,7 @@ pub fn run(
     // with one.
     if status.lock().paused {
         match chosen {
-            // The chooser's pick came off no queue, and is kept for the
-            // pass after the pause, as the request queue keeps its own.
-            Some(chosen) => plan.next = Some(chosen),
+            Some(chosen) => pending.return_picked(chosen),
             None => {
                 if let Some((request, _)) = requested {
                     pending.return_request(request);
@@ -433,37 +432,7 @@ pub fn run(
         warn!("{err:#}");
     }
     let mut child = spawn_agent(cfg, opencode, &model, &turn, indexed, &log)?;
-    // The chooser is asked for the next turn while this one runs, so its
-    // answer is waiting when this one ends. Off hours there is no next
-    // automatic turn to pick.
-    let ahead = plan.ahead && draw == Draw::Any;
-    let (supervised, next) = std::thread::scope(|scope| {
-        let next = ahead.then(|| {
-            scope.spawn(|| {
-                // A probe of its own: one holds its readings for one thread.
-                let probe = probe::Probe::new(marks, forge);
-                let now = epoch_now();
-                let running = Some((task, repo));
-                ask_chooser(
-                    cfg,
-                    opencode,
-                    status,
-                    situation(cfg, &pool, &probe, weights, running, false, now),
-                )
-            })
-        });
-        let supervised = supervise(cfg, status, &turn, &mut child);
-        let next = next.map(|asking| {
-            asking
-                .join()
-                .unwrap_or_else(|_| Err(anyhow!("the chooser's thread panicked")))
-        });
-        (supervised, next)
-    });
-    let (exit, canceled, spent) = supervised?;
-    if let Some(next) = next {
-        chooser::keep(plan, next, (task, repo), epoch_now());
-    }
+    let (exit, canceled, spent) = supervise(cfg, status, &turn, &mut child)?;
     let elapsed = turn.elapsed();
     // The clones in it were the turn's alone, and whatever it meant to keep
     // of them it pushed: left behind they are a build tree per turn.
@@ -571,14 +540,17 @@ fn resolve<'a>(
 /// Everything the chooser is shown about the pool, read now: what the forge
 /// shows on each repository and when a person was last active there, and
 /// every enabled pair with what it passed on, its history in the ledger,
-/// and the head of its notes. `running` is the turn under way, if any, and
-/// `off_hours` whether the schedule's window is closed.
+/// when the user last took it off the chooser's queue, and the head of its
+/// notes. `queued` is what is left of that queue, and `off_hours` whether
+/// the schedule's window is closed.
+#[allow(clippy::too_many_arguments)]
 fn situation<'a>(
     cfg: &'a Config,
     pool: &'a [String],
     probe: &probe::Probe,
     weights: &Ledger,
-    running: Option<(&'a str, &'a str)>,
+    pending: &crate::events::Pending,
+    queued: Vec<chooser::Chosen>,
     off_hours: bool,
     now: u64,
 ) -> chooser::Situation<'a> {
@@ -594,6 +566,7 @@ fn situation<'a>(
                 repo,
                 passed: probe.passed(task, repo, &items),
                 history: weights.history(task, forge.kind, repo),
+                removed: pending.removed(forge.kind, repo, task),
                 notes: chooser::notes_head(&workspace::notes_path(
                     &cfg.workspace,
                     forge.kind.name(),
@@ -611,7 +584,7 @@ fn situation<'a>(
     chooser::Situation {
         places,
         facts,
-        running,
+        queued,
         off_hours,
         models: &cfg.models,
         now,

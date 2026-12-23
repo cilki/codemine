@@ -89,8 +89,10 @@ token counts approximate.
   for by name just leaves the queue. One a forge notification queued also has
   that repository's unread PR and issue threads marked read, since the chooser
   would be shown them again at the next pass; a pending review request is not
-  withdrawn by that, and the chooser still sees it. `POST /api/unqueue`
-  takes the row as `/api/status` lists it under `requested` or `notified`.
+  withdrawn by that, and the chooser still sees it. One the chooser picked
+  leaves its queue, and the chooser is told the user took it off (kept in
+  memory only). `POST /api/unqueue` takes the row as `/api/status` lists it
+  under `requested`, `notified` or `picked`.
 - `codemine --once --task docs --repo owner/name` runs exactly that turn and
   exits.
 
@@ -173,10 +175,11 @@ started in `chooser/cwd` with an opencode data directory of its own
 turn's). Its prompt has each task's description, then each enabled repository
 with what the forge shows there (`probe`), then every enabled (task,
 repository) pair with its ledger history (`ledger.json`), what it passed on,
-and the head of its notes. It answers with one JSON line naming a pair,
+and the head of its notes. It answers with one JSON line listing up to four
+turns in the order to run them (`chooser::QUEUE_MAX`), each naming a pair,
 `greater` or `lesser` for the turn's model, and the notification threads the
-turn answers; or `null` for nothing. Review requests get no special case; the
-prompt tells it to rank waiting people first.
+turn answers; or an empty list for nothing. Review requests get no special
+case; the prompt tells it to rank waiting people first.
 
 - Per repository it is shown the unread notification threads about PRs and
   issues (with their number and title), the PRs the bot is a pending
@@ -199,17 +202,22 @@ prompt tells it to rank waiting people first.
 - After a completed or skipped turn the runner marks read the threads the
   chooser named, as they stood when the turn began; the turn's prompt lists
   them. A thread that moved while the turn ran is left unread.
-- It is asked while each turn runs, for the turn after it, so the answer is
-  waiting when the turn ends. Forge activity queued after it answered wakes
-  it: the next pass asks again instead of using the stored pick.
+- Those turns are its queue, which the page lists below the turns asked for by
+  name. It is asked again once the queue is empty, and only between turns, so
+  it knows how each one before went. Forge activity wakes it early: at the
+  next pass it is shown what is still queued, and its answer replaces that.
+  The queue is kept in memory only.
+- A queued pair that no longer runs (switched off since, say) is passed over.
 - While its model runs, the page's turns list is topped by a `choosing` row
-  with the time it has taken, and between turns the runner tile says so too.
-  `/api/status` has the epoch it started at as `choosing`, else `null`.
+  with the time it has taken, and the runner tile says so too. `/api/status`
+  has the epoch it started at as `choosing`, else `null`.
 - An answer of nothing stands for 30 minutes, cut short by forge activity.
-- No usable answer (an error, 3 minutes without one, a line that isn't JSON, a
-  pair that doesn't run) takes no turn; the next pass asks again, backing off
-  like a pass with nothing to do.
-- Off hours it is asked only when forge activity wakes it.
+- No usable answer (an error, 3 minutes without one, a line that isn't JSON, no
+  pair that runs) takes no turn and drops what was queued; the next pass asks
+  again, backing off like a pass with nothing to do.
+- Off hours it is asked only when forge activity wakes it. The turns it queues
+  then run off hours too; the ones it queued inside the window don't, and are
+  picked afresh when the window opens if it was asked meanwhile.
 - What it last printed is in `chooser/answer.log` and `chooser/stderr.log`.
 
 ### Custom tasks

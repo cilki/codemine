@@ -324,8 +324,8 @@ pub struct Status {
     /// it is cleared. Not persisted, so a restart always starts running.
     pub paused: bool,
     /// Since when (epoch seconds) the chooser's model has been running; None
-    /// while it isn't. Apart from `activity`, because the chooser runs
-    /// alongside a turn as well as between two.
+    /// while it isn't. Apart from `activity`, which keeps saying what the
+    /// runner did before it asked.
     pub choosing: Option<u64>,
     /// The rate limit's window, which the main loop records completions in
     /// and the web UI sets the limit of; serialized as what the page shows,

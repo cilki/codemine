@@ -293,7 +293,8 @@ async fn send(tx: &Events, name: &str, data: &str) -> Option<()> {
 /// list what is coming next: `requested` is the pairs asked for by name, from
 /// the page or a forge comment, and `notified` the repositories the watcher
 /// saw a notification land on, whose task is settled only when the turn
-/// starts.
+/// starts. The chooser's own queue is a member of `/api/status` and the
+/// stream alike, `picked`, each with the reason it gave.
 fn status_json(status: &Shared, pending: &Pending) -> String {
     let json = serde_json::to_string(&*status.lock()).unwrap_or_else(|_| "{}".into());
     let requested = serde_json::to_string(&pending.requests()).unwrap_or_else(|_| "[]".into());
@@ -303,11 +304,18 @@ fn status_json(status: &Shared, pending: &Pending) -> String {
         .map(|(kind, repo)| json!({ "forge": kind, "repo": repo }))
         .collect();
     let notified = serde_json::Value::from(notified).to_string();
-    with_member(
-        &with_member(&json, "notified", &notified),
-        "requested",
-        &requested,
-    )
+    let (kind, turns) = pending.all_picked();
+    let picked: Vec<_> = turns
+        .into_iter()
+        .map(|turn| {
+            json!({ "forge": kind, "repo": turn.repo, "task": turn.task, "picked": true,
+                    "why": turn.why })
+        })
+        .collect();
+    let picked = serde_json::Value::from(picked).to_string();
+    let json = with_member(&json, "picked", &picked);
+    let json = with_member(&json, "notified", &notified);
+    with_member(&json, "requested", &requested)
 }
 
 /// The finished turns as JSON, serialized apart from the status they live in.
@@ -671,8 +679,8 @@ async fn api_post_run(State(state): State<AppState>, Json(incoming): Json<RunNow
 }
 
 /// One of the page's queued rows, as the status listed it: a pair asked for
-/// by name (with the comment that asked, if one did), or with no task a
-/// repository a forge notification landed on.
+/// by name (with the comment that asked, if one did), a pair the chooser
+/// `picked`, or with no task a repository a forge notification landed on.
 #[derive(serde::Deserialize)]
 struct Queued {
     forge: ForgeKind,
@@ -681,10 +689,13 @@ struct Queued {
     task: Option<String>,
     #[serde(default)]
     focus: Option<Focus>,
+    #[serde(default)]
+    picked: bool,
 }
 
 /// Take a waiting turn off the queue: the cancel on a queued row. A pair
-/// asked for by name is simply dropped. A repository queued by a forge
+/// asked for by name is simply dropped, and so is one the chooser picked,
+/// which is told of it the next time it is asked. A repository queued by a forge
 /// notification is only a wake-up call for the chooser, which would be shown
 /// the same unread threads at the next pass, so those are marked read as well —
 /// that is what keeps the turn from happening. A turn the runner has already
@@ -695,14 +706,17 @@ async fn api_post_unqueue(State(state): State<AppState>, Json(incoming): Json<Qu
         repo,
         task,
         focus,
+        picked,
     } = incoming;
     let gone = || error(StatusCode::NOT_FOUND, "that turn is not waiting any more");
     let read = match task {
         Some(task) => {
-            if !state
-                .pending
-                .cancel_request(kind, &repo, &task, focus.as_ref())
-            {
+            let pending = &state.pending;
+            let waiting = match picked {
+                true => pending.cancel_picked(kind, &repo, &task, epoch_now()),
+                false => pending.cancel_request(kind, &repo, &task, focus.as_ref()),
+            };
+            if !waiting {
                 return gone();
             }
             tracing::info!("{task} on {repo} taken off the queue from the web UI");
@@ -1359,6 +1373,32 @@ mod tests {
         pending.push(ForgeKind::Gitea, "me/repo".into());
         let value = body_json(&request(addr, "GET", "/api/status", ""));
         let (requested, notified) = (value["requested"][0].clone(), value["notified"][0].clone());
+
+        // The chooser's pick of the same pair is a row of its own.
+        pending.set_picked(
+            ForgeKind::Gitea,
+            false,
+            vec![crate::chooser::Chosen {
+                task: "docs".into(),
+                repo: "me/repo".into(),
+                lesser: false,
+                threads: Vec::new(),
+                why: "due".into(),
+            }],
+            0,
+        );
+        let value = body_json(&request(addr, "GET", "/api/status", ""));
+        let picked = value["picked"][0].clone();
+        assert_eq!(
+            picked,
+            json!({ "forge": "gitea", "repo": "me/repo", "task": "docs", "picked": true,
+                    "why": "due" })
+        );
+        let response = unqueue(picked.clone());
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(pending.picked(ForgeKind::Gitea).is_empty());
+        assert_eq!(pending.requests().len(), 1);
+        assert!(unqueue(picked).starts_with("HTTP/1.1 404"));
 
         // Another pair, or the same one on another forge, is nobody's row.
         let other = json!({ "forge": "gitea", "repo": "me/repo", "task": "bump" });

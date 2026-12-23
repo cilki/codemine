@@ -173,12 +173,8 @@ fn main() -> Result<()> {
     // How many draws in a row have found nothing, which is what lengthens the
     // gap before the next one — see `idle_gap`.
     let mut idle_draws: u32 = 0;
-    // What the chooser said that later passes act on: the pick it made
-    // while the last turn ran, and how long an answer of "nothing" stands.
-    let mut plan = chooser::Plan {
-        ahead: !cli.once,
-        ..chooser::Plan::default()
-    };
+    // Until when (epoch seconds) the chooser's answer of "nothing" stands.
+    let mut quiet_until: u64 = 0;
     loop {
         // Ahead of the settings: no edit on the page fixes an opencode that
         // can't say its version, and every turn would start it with flags
@@ -266,6 +262,8 @@ fn main() -> Result<()> {
                 info!("forge activity off hours; asking the chooser about it");
                 Draw::OffHours
             }
+            // What the chooser queued for someone waiting runs to its end.
+            Some(_) if pending.picked_off_hours(cfg.forge.kind) => Draw::OffHours,
             Some(closed) => {
                 let until = status::epoch_now() + closed;
                 Status::update(&status, |s| s.activity = Activity::OffHours { until });
@@ -303,7 +301,16 @@ fn main() -> Result<()> {
         // ones not asked about within the hour; nothing at all most passes.
         ledger.settle(&cfg.forge, status::epoch_now());
         match turn::run(
-            &cfg, &opencode, &status, &pending, &marks, &ledger, &weights, &in_use, draw, &mut plan,
+            &cfg,
+            &opencode,
+            &status,
+            &pending,
+            &marks,
+            &ledger,
+            &weights,
+            &in_use,
+            draw,
+            &mut quiet_until,
         ) {
             Ok(Report::Idle(_)) if named => {
                 bail!("--once: the named turn could not run; the log above says why");

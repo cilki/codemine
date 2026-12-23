@@ -1773,10 +1773,12 @@
       }
       // What is waiting for a turn sits above it all, the next to run nearest
       // the running one: the list reads newest first, and these are newer
-      // still. Pairs asked for by name are taken ahead of forge notifications.
-      const waiting = [...(state.requested || []), ...(state.notified || [])];
+      // still. Pairs asked for by name are taken ahead of forge notifications,
+      // and those have the chooser rethink its own queue before it goes on.
+      const waiting = [...(state.requested || []), ...(state.notified || []),
+        ...(state.picked || [])];
       rows.unshift(...waiting.map(queuedRow).reverse());
-      // What the chooser picks runs after all of those, so it goes on top.
+      // The chooser is asked for turns to come after those, so it goes on top.
       if (state.choosing) rows.unshift(choosingRow());
       if (rows.length) $("turns").replaceChildren(...rows);
       else $("turns").replaceChildren(make("span", {className: "muted"}, "No turns yet."));
@@ -1796,11 +1798,12 @@
 
     // A turn that is waiting for the runner: one asked for by name — from the
     // tasks dialog, or by a forge comment, which then says who asked and links
-    // to where — or a repository a forge notification landed on, whose task is
-    // only settled when its turn starts.
+    // to where — one the chooser picked, with its reason as the tooltip, or a
+    // repository a forge notification landed on, whose task is only settled
+    // when its turn starts.
     function queuedRow(entry) {
       let origin = "forge notification";
-      if (entry.task) origin = "requested";
+      if (entry.task) origin = entry.picked ? "picked by the chooser" : "requested";
       if (entry.focus) {
         origin = "asked by @" + entry.focus.author;
         if (/^https?:\/\//.test(entry.focus.url)) {
@@ -1809,7 +1812,7 @@
       }
       const row = turnRow(entry.task, entry.repo, entry.forge, "queued", origin, "");
       row.className = "turn queued";
-      row.title = entry.focus?.text
+      row.title = entry.focus?.text || entry.why
         || (entry.task ? "" : "whichever turn the chooser finds the notification needs, if any");
       // The row is cancelled by what the status listed it as. One asked for
       // by name just leaves the queue; a notification's threads are marked

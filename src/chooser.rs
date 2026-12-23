@@ -4,17 +4,18 @@
 //! owed an answer, when the default branch last moved, when a person was
 //! last active there — and every enabled (task, repository) pair with how
 //! its turns have gone, how long since the last one, what its last empty
-//! turn already looked at, and what its notes say. It answers with one pair,
-//! the model the turn should run on and the notification threads the turn
-//! answers, or with nothing at all.
+//! turn already looked at, and what its notes say. It answers with the next
+//! few turns in order — for each a pair, the model it should run on and the
+//! notification threads it answers — or with none at all.
 //!
-//! The chooser is asked while a turn runs, for the turn after it, so its
-//! answer is waiting when the turn ends. Forge activity that lands after it
-//! answered makes that answer stale, and the next pass asks again before it
-//! starts anything. Off hours it is asked only when forge activity wakes
-//! it. A chooser that fails — no answer in time, an answer that isn't one
-//! line of JSON, a pair that isn't on the list — idles the pass, and the
-//! next pass asks again.
+//! Those turns are the queue the runner works through (see
+//! `events::Pending`), and the chooser is asked again once it is empty: only
+//! between turns, so it always knows how the last one went. Forge activity
+//! has it asked at the next pass whatever is still queued; it is shown the
+//! queue, and its answer replaces it. Off hours it is asked only when forge
+//! activity wakes it. A chooser that fails — no answer in time, an answer
+//! that isn't one line of JSON, no pair that is on the list — idles the
+//! pass, and the next pass asks again.
 //!
 //! The run has no tools: every permission is denied, it starts in an empty
 //! directory, and its opencode data lives apart from the turns' so its
@@ -30,6 +31,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use wait_timeout::ChildExt;
 
+use crate::config::ForgeKind;
+use crate::events::Pending;
 use crate::ledger::History;
 use crate::models::Models;
 use crate::probe::State;
@@ -52,6 +55,10 @@ const NOTES_SHOWN: usize = 400;
 /// many more.
 const ITEMS_SHOWN: usize = 8;
 
+/// The most turns one answer queues. Turns run for minutes to hours, so a
+/// longer queue would mostly hold picks made on a picture long out of date.
+pub const QUEUE_MAX: usize = 4;
+
 /// One repository of the pool, as the forge shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Place<'a> {
@@ -70,6 +77,8 @@ pub struct Fact<'a> {
     /// up empty, was shown too.
     pub passed: Vec<String>,
     pub history: Option<History>,
+    /// When the user last took the pair off the chooser's queue.
+    pub removed: Option<u64>,
     /// The head of the task's notes on the repository.
     pub notes: String,
 }
@@ -78,9 +87,9 @@ pub struct Fact<'a> {
 pub struct Situation<'a> {
     pub places: Vec<Place<'a>>,
     pub facts: Vec<Fact<'a>>,
-    /// The turn running while the chooser is asked, whose successor it is
-    /// picking.
-    pub running: Option<(&'a str, &'a str)>,
+    /// What is left of the queue its last answer made, which this answer
+    /// replaces.
+    pub queued: Vec<Chosen>,
     /// Whether the schedule's window is closed, so only someone waiting
     /// justifies a turn.
     pub off_hours: bool,
@@ -88,9 +97,9 @@ pub struct Situation<'a> {
     pub now: u64,
 }
 
-/// What the chooser picked: a pair, the model tier the turn runs on, the
+/// One turn the chooser picked: a pair, the model tier the turn runs on, the
 /// notification threads the turn answers, and the reason it gave, which
-/// goes in the log.
+/// goes in the log and on the page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chosen {
     pub task: String,
@@ -102,23 +111,12 @@ pub struct Chosen {
     pub why: String,
 }
 
-/// The chooser's answer: a turn, or nothing worth one (with its reason).
+/// The chooser's answer: the next turns in order, or none worth one (with
+/// its reason).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
-    Turn(Chosen),
+    Turns(Vec<Chosen>),
     Nothing(String),
-}
-
-/// What the chooser has said that a later pass still acts on.
-#[derive(Default)]
-pub struct Plan {
-    /// The pick made while the last turn ran, for the turn after it.
-    pub next: Option<Chosen>,
-    /// Until when (epoch seconds) an answer of "nothing" stands.
-    pub quiet_until: u64,
-    /// Whether to ask while a turn runs. Off under `--once`, which takes no
-    /// next turn to ask for.
-    pub ahead: bool,
 }
 
 /// What a pass made of the chooser.
@@ -130,24 +128,29 @@ pub enum Consulted {
     Failed,
 }
 
-/// Take the pick the chooser left for this pass, or ask it now. The stored
-/// pick is used while it is `valid` and nothing has happened on the forge
-/// since (`woken`); an answer of "nothing" stands likewise until
-/// `quiet_until`. Otherwise `ask` is called, and an answer of "nothing"
-/// starts a new quiet stretch.
+/// Take the next turn off the chooser's queue, or ask it for a new one. The
+/// queue is used while nothing has happened on the forge since (`woken`),
+/// passing over entries that are no longer `valid`; an answer of "nothing"
+/// stands likewise until `quiet_until`. Otherwise `ask` is called with what
+/// is still queued, and its answer replaces the queue. A failed ask empties
+/// it: what is left was picked without the activity that woke the chooser,
+/// and the next pass has to ask again rather than run it.
+#[allow(clippy::too_many_arguments)]
 pub fn consult(
-    plan: &mut Plan,
+    pending: &Pending,
+    kind: ForgeKind,
+    off_hours: bool,
+    quiet_until: &mut u64,
     woken: bool,
     now: u64,
     valid: impl Fn(&Chosen) -> bool,
-    ask: impl FnOnce() -> Result<Answer>,
+    ask: impl FnOnce(Vec<Chosen>) -> Result<Answer>,
 ) -> Consulted {
-    let stored = plan.next.take();
     if !woken {
-        if let Some(chosen) = stored {
+        while let Some(chosen) = pending.pop_picked(kind) {
             if valid(&chosen) {
                 tracing::info!(
-                    "chooser: {} on {}, as picked during the last turn: {}",
+                    "chooser: {} on {}, from its queue: {}",
                     chosen.task,
                     chosen.repo,
                     chosen.why
@@ -155,73 +158,53 @@ pub fn consult(
                 return Consulted::Turn(chosen);
             }
             tracing::info!(
-                "chooser: {} on {} no longer runs; asking again",
+                "chooser: {} on {} no longer runs; passing over it",
                 chosen.task,
                 chosen.repo
             );
-        } else if now < plan.quiet_until {
+        }
+        if now < *quiet_until {
             return Consulted::Nothing;
         }
     }
-    match ask() {
-        Ok(Answer::Turn(chosen)) if valid(&chosen) => {
-            tracing::info!(
-                "chooser: {} on {}: {}",
-                chosen.task,
-                chosen.repo,
-                chosen.why
-            );
-            plan.quiet_until = 0;
-            Consulted::Turn(chosen)
-        }
-        Ok(Answer::Turn(chosen)) => {
-            tracing::warn!(
-                "chooser: picked {} on {}, which doesn't run; asking again next pass",
-                chosen.task,
-                chosen.repo
-            );
-            Consulted::Failed
-        }
+    // A queue made inside the window is no part of an ask outside it, where
+    // repeating its turns would run them off hours; the chooser is asked for
+    // a new one when the window opens.
+    let left = match off_hours && !pending.picked_off_hours(kind) {
+        true => Vec::new(),
+        false => pending.picked(kind),
+    };
+    let answer = ask(left);
+    let turns = match answer {
+        Ok(Answer::Turns(turns)) => turns,
         Ok(Answer::Nothing(why)) => {
             tracing::info!("chooser: nothing worth a turn: {why}");
-            plan.quiet_until = now.saturating_add(QUIET_SECS);
-            Consulted::Nothing
+            pending.set_picked(kind, off_hours, Vec::new(), now);
+            *quiet_until = now.saturating_add(QUIET_SECS);
+            return Consulted::Nothing;
         }
         Err(err) => {
             tracing::warn!("chooser: {err:#}; asking again next pass");
-            Consulted::Failed
+            pending.set_picked(kind, off_hours, Vec::new(), now);
+            return Consulted::Failed;
         }
+    };
+    for (at, chosen) in turns.iter().enumerate() {
+        tracing::info!(
+            "chooser: {}. {} on {}: {}",
+            at + 1,
+            chosen.task,
+            chosen.repo,
+            chosen.why
+        );
     }
-}
-
-/// Note the answer the chooser gave while a turn ran, for the next pass.
-/// A pick of the very pair that ran (`ran`) is dropped: it was made before
-/// that turn's outcome was known, so the next pass asks again.
-pub fn keep(plan: &mut Plan, answer: Result<Answer>, ran: (&str, &str), now: u64) {
-    plan.next = None;
-    match answer {
-        Ok(Answer::Turn(chosen)) if (chosen.task.as_str(), chosen.repo.as_str()) == ran => {
-            tracing::info!(
-                "chooser: picked {} on {} again before its turn ended; the next pass asks again",
-                chosen.task,
-                chosen.repo
-            );
-        }
-        Ok(Answer::Turn(chosen)) => {
-            tracing::info!(
-                "chooser: next is {} on {}: {}",
-                chosen.task,
-                chosen.repo,
-                chosen.why
-            );
-            plan.quiet_until = 0;
-            plan.next = Some(chosen);
-        }
-        Ok(Answer::Nothing(why)) => {
-            tracing::info!("chooser: nothing worth a turn next: {why}");
-            plan.quiet_until = now.saturating_add(QUIET_SECS);
-        }
-        Err(err) => tracing::warn!("chooser: {err:#}; the next pass asks again"),
+    *quiet_until = 0;
+    pending.set_picked(kind, off_hours, turns, now);
+    match pending.pop_picked(kind) {
+        Some(chosen) => Consulted::Turn(chosen),
+        // Every pick was taken off the queue on the page while the chooser
+        // was making it.
+        None => Consulted::Failed,
     }
 }
 
@@ -268,7 +251,7 @@ pub fn prompt(situation: &Situation) -> String {
     let Situation {
         places,
         facts,
-        running,
+        queued,
         off_hours,
         models,
         now,
@@ -276,15 +259,23 @@ pub fn prompt(situation: &Situation) -> String {
     let ago = |at: u64| format!("{} ago", span(now.saturating_sub(at)));
     let mut out = String::new();
     out.push_str(
-        "You pick the next turn for codemine, a runner that keeps an AI agent working on a \
+        "You pick the next turns for codemine, a runner that keeps an AI agent working on a \
          set of repositories on a code forge. A turn is one task on one repository, run as \
          one agent session; it ends having changed something on the forge (completed) or \
          having found nothing worth doing (skipped). Every skipped turn costs a full \
-         session, so pick the pair most likely to do useful work.\n\n",
+         session, so pick the pairs most likely to do useful work.\n\n",
     );
     let _ = writeln!(
         out,
-        "The turn runs on one of two models: `greater` ({}) for anything that has to get code \
+        "Your answer is a queue of up to {QUEUE_MAX} turns, run one after another in the order \
+         you give. You are asked again when it is empty, or sooner if something happens on the \
+         forge. Turns take from minutes to hours, so queue only what will still be worth \
+         running after the ones before it, and never pad the queue: one good turn is a full \
+         answer.\n"
+    );
+    let _ = writeln!(
+        out,
+        "Each turn runs on one of two models: `greater` ({}) for anything that has to get code \
          or judgement right, `lesser` ({}) for mechanical work that only has to get done \
          (a clean rebase, a dependency bump with no code changes, a quick answer).\n",
         models.greater, models.lesser
@@ -314,12 +305,16 @@ pub fn prompt(situation: &Situation) -> String {
              answer with nothing.\n\n",
         );
     }
-    if let Some((task, repo)) = running {
-        let _ = writeln!(
-            out,
-            "A turn of {task} on {repo} is running now and will handle what that task covers \
-             there; you are picking the turn after it.\n"
+    if !queued.is_empty() {
+        out.push_str(
+            "Still queued from your last answer, in order. Something has happened on the forge \
+             since, and your answer replaces this queue: repeat what should stay, in the order \
+             it should now run, and leave out what should not.\n",
         );
+        for chosen in queued {
+            let _ = writeln!(out, "- {} on {}: {}", chosen.task, chosen.repo, chosen.why);
+        }
+        out.push('\n');
     }
 
     out.push_str("Tasks:\n\n");
@@ -413,6 +408,14 @@ pub fn prompt(situation: &Situation) -> String {
                 let _ = write!(out, " and {} more", fact.passed.len() - shown.len());
             }
         }
+        if let Some(at) = fact.removed {
+            let _ = write!(
+                out,
+                "; the user took it off your queue {}, so leave it out unless something new \
+                 there calls for it",
+                ago(at)
+            );
+        }
         if !fact.notes.is_empty() {
             let _ = write!(out, "; notes: {}", fact.notes);
         }
@@ -422,22 +425,22 @@ pub fn prompt(situation: &Situation) -> String {
     out.push_str(
         "\nYou have no tools; answer from the above alone. End your answer with exactly one \
          line of JSON and nothing after it, either\n\
-         {\"task\": \"<task>\", \"repo\": \"<owner/name>\", \"model\": \"greater\" or \
-         \"lesser\", \"threads\": [\"<thread id>\", ...], \"why\": \"<one sentence>\"}\n\
-         naming one of the candidates and the repository's unread notification threads the \
-         turn answers (an empty list for none; the runner marks them read once the turn \
-         ends), or\n\
-         {\"task\": null, \"why\": \"<one sentence>\"}\n\
+         {\"turns\": [{\"task\": \"<task>\", \"repo\": \"<owner/name>\", \"model\": \
+         \"greater\" or \"lesser\", \"threads\": [\"<thread id>\", ...], \"why\": \"<one \
+         sentence>\"}, ...]}\n\
+         with the turns in the order they should run, each naming a different candidate and the \
+         repository's unread notification threads that turn answers (an empty list for none; \
+         the runner marks them read once the turn ends), or\n\
+         {\"turns\": [], \"why\": \"<one sentence>\"}\n\
          when none of them is worth a session.\n",
     );
     out
 }
 
 /// Read the chooser's answer out of its output: the last line that is a
-/// JSON object with a `task` member. A pick has to name one of `facts`;
-/// the threads it names are kept only where `places` lists them unread on
-/// the picked repository, since a made-up id would mark nothing read and
-/// one from another repository isn't the turn's to answer.
+/// JSON object with a `turns` list. An entry that names no candidate, or a
+/// pair already in the list, is dropped, and so is everything past
+/// `QUEUE_MAX`; an answer with entries and not one usable is an error.
 pub fn parse(output: &str, places: &[Place], facts: &[Fact]) -> Result<Answer> {
     let answer = output
         .lines()
@@ -446,23 +449,51 @@ pub fn parse(output: &str, places: &[Place], facts: &[Fact]) -> Result<Answer> {
             let line = line.trim().trim_matches('`').trim();
             serde_json::from_str::<serde_json::Value>(line).ok()
         })
-        .find(|value| value.get("task").is_some())
+        .find(|value| value["turns"].is_array())
         .context("the chooser gave no answer line")?;
-    let why = answer["why"]
+    let entries = answer["turns"].as_array().map_or(&[][..], Vec::as_slice);
+    if entries.is_empty() {
+        return Ok(Answer::Nothing(why(&answer)));
+    }
+    let mut turns: Vec<Chosen> = Vec::new();
+    for entry in entries {
+        match pick(entry, places, facts) {
+            Ok(chosen) => {
+                let listed = |turn: &Chosen| turn.task == chosen.task && turn.repo == chosen.repo;
+                if !turns.iter().any(listed) {
+                    turns.push(chosen);
+                }
+            }
+            Err(err) => tracing::warn!("chooser: {err:#}; dropping that turn"),
+        }
+    }
+    if turns.is_empty() {
+        bail!("the chooser named no turn that runs");
+    }
+    turns.truncate(QUEUE_MAX);
+    Ok(Answer::Turns(turns))
+}
+
+/// The reason an answer, or one turn of it, gives.
+fn why(value: &serde_json::Value) -> String {
+    value["why"]
         .as_str()
         .unwrap_or("no reason given")
-        .to_owned();
-    let task = match &answer["task"] {
-        serde_json::Value::Null => return Ok(Answer::Nothing(why)),
-        serde_json::Value::String(task) => task,
-        other => bail!("the chooser named {other} as the task"),
-    };
-    let repo = answer["repo"].as_str().unwrap_or_default();
+        .to_owned()
+}
+
+/// One turn of the answer. It has to name one of `facts`; the threads it
+/// names are kept only where `places` lists them unread on the picked
+/// repository, since a made-up id would mark nothing read and one from
+/// another repository isn't the turn's to answer.
+fn pick(entry: &serde_json::Value, places: &[Place], facts: &[Fact]) -> Result<Chosen> {
+    let task = entry["task"].as_str().unwrap_or_default();
+    let repo = entry["repo"].as_str().unwrap_or_default();
     if !facts
         .iter()
         .any(|fact| fact.task == task && fact.repo == repo)
     {
-        bail!("the chooser picked {task} on {repo}, which is not a candidate");
+        bail!("it picked {task:?} on {repo:?}, which is not a candidate");
     }
     let unread: Vec<&str> = places
         .iter()
@@ -470,7 +501,7 @@ pub fn parse(output: &str, places: &[Place], facts: &[Fact]) -> Result<Answer> {
         .flat_map(|place| &place.state.threads)
         .map(|thread| thread.id.as_str())
         .collect();
-    let threads = answer["threads"]
+    let threads = entry["threads"]
         .as_array()
         .into_iter()
         .flatten()
@@ -481,13 +512,13 @@ pub fn parse(output: &str, places: &[Place], facts: &[Fact]) -> Result<Answer> {
         })
         .filter(|id| unread.contains(&id.as_str()))
         .collect();
-    Ok(Answer::Turn(Chosen {
-        task: task.clone(),
+    Ok(Chosen {
+        task: task.to_owned(),
         repo: repo.to_owned(),
-        lesser: answer["model"].as_str() == Some("lesser"),
+        lesser: entry["model"].as_str() == Some("lesser"),
         threads,
-        why,
-    }))
+        why: why(entry),
+    })
 }
 
 /// Where the chooser runs: an empty working directory and an opencode data
@@ -570,6 +601,7 @@ mod tests {
             repo,
             passed: Vec::new(),
             history: None,
+            removed: None,
             notes: String::new(),
         }
     }
@@ -616,31 +648,40 @@ mod tests {
         ]
     }
 
+    /// The turns an answer line comes to, which has to be a list of them.
+    fn turns(output: &str, facts: &[Fact]) -> Vec<Chosen> {
+        match parse(output, &places(), facts).unwrap() {
+            Answer::Turns(turns) => turns,
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
-    fn a_pick_is_read_off_the_last_answer_line() {
+    fn the_queue_is_read_off_the_last_answer_line_in_order() {
         let facts = [fact("docs", "me/one"), fact("respond", "me/two")];
         let output = "Thinking it over.\n\
-                      {\"task\": \"docs\", \"repo\": \"me/one\", \"model\": \"greater\", \"why\": \"draft\"}\n\
+                      {\"turns\": [{\"task\": \"docs\", \"repo\": \"me/one\", \"why\": \"draft\"}]}\n\
                       ```json\n\
-                      {\"task\": \"respond\", \"repo\": \"me/two\", \"model\": \"lesser\", \"threads\": [\"55\"], \"why\": \"comment\"}\n\
+                      {\"turns\": [{\"task\": \"respond\", \"repo\": \"me/two\", \"model\": \"lesser\", \"threads\": [\"55\"], \"why\": \"comment\"}, {\"task\": \"docs\", \"repo\": \"me/one\"}]}\n\
                       ```\n";
         assert_eq!(
-            parse(output, &places(), &facts).unwrap(),
-            Answer::Turn(Chosen {
-                task: "respond".into(),
-                repo: "me/two".into(),
-                lesser: true,
-                threads: vec!["55".into()],
-                why: "comment".into(),
-            })
+            turns(output, &facts),
+            [
+                Chosen {
+                    task: "respond".into(),
+                    repo: "me/two".into(),
+                    lesser: true,
+                    threads: vec!["55".into()],
+                    why: "comment".into(),
+                },
+                // Anything but `lesser` runs on the greater model, and no
+                // threads named is none.
+                Chosen {
+                    why: "no reason given".into(),
+                    ..chosen("docs", "me/one")
+                },
+            ]
         );
-        // Anything but `lesser` runs on the greater model, and no threads
-        // named is none.
-        let output = r#"{"task": "docs", "repo": "me/one", "why": "x"}"#;
-        assert!(matches!(
-            parse(output, &places(), &facts).unwrap(),
-            Answer::Turn(Chosen { lesser: false, ref threads, .. }) if threads.is_empty()
-        ));
     }
 
     /// Only threads the picked repository has unread are the turn's: one
@@ -649,38 +690,54 @@ mod tests {
     #[test]
     fn a_pick_keeps_only_its_repositorys_threads() {
         let facts = [fact("respond", "me/one"), fact("respond", "me/two")];
-        let output = r#"{"task": "respond", "repo": "me/two", "threads": [56, "55", "99", null]}"#;
-        let Answer::Turn(chosen) = parse(output, &places(), &facts).unwrap() else {
-            panic!("no pick");
-        };
-        assert_eq!(chosen.threads, ["56", "55"]);
-        let output = r#"{"task": "respond", "repo": "me/one", "threads": ["55"]}"#;
-        let Answer::Turn(chosen) = parse(output, &places(), &facts).unwrap() else {
-            panic!("no pick");
-        };
-        assert!(chosen.threads.is_empty());
+        let output = r#"{"turns": [
+            {"task": "respond", "repo": "me/two", "threads": [56, "55", "99", null]},
+            {"task": "respond", "repo": "me/one", "threads": ["55"]}]}"#
+            .replace('\n', "");
+        let turns = turns(&output, &facts);
+        assert_eq!(turns[0].threads, ["56", "55"]);
+        assert!(turns[1].threads.is_empty());
     }
 
     #[test]
     fn nothing_is_an_answer() {
-        let output = r#"{"task": null, "why": "all caught up"}"#;
+        let output = r#"{"turns": [], "why": "all caught up"}"#;
         assert_eq!(
             parse(output, &places(), &[fact("docs", "me/one")]).unwrap(),
             Answer::Nothing("all caught up".into())
         );
     }
 
-    /// A pick off the list, or no answer line at all, is a failed ask, not
-    /// a turn.
+    /// A turn off the list, or listed twice, costs the answer that turn
+    /// and not the others; an answer with none left, or no answer line at
+    /// all, is a failed ask.
     #[test]
-    fn an_answer_that_names_no_candidate_is_an_error() {
-        let facts = [fact("docs", "me/one")];
+    fn unusable_turns_are_dropped_from_the_answer() {
+        let facts = [fact("docs", "me/one"), fact("bump", "me/two")];
+        let output = r#"{"turns": [{"task": "docs", "repo": "me/two"}, {"task": "docs", "repo": "me/one"}, 3, {"task": "docs", "repo": "me/one"}, {"task": "bump", "repo": "me/two"}]}"#;
+        let pairs: Vec<String> = turns(output, &facts)
+            .into_iter()
+            .map(|turn| format!("{} {}", turn.task, turn.repo))
+            .collect();
+        assert_eq!(pairs, ["docs me/one", "bump me/two"]);
+
         let parse = |output| parse(output, &places(), &facts);
-        assert!(parse(r#"{"task": "docs", "repo": "me/two"}"#).is_err());
-        assert!(parse(r#"{"task": "bump", "repo": "me/one"}"#).is_err());
-        assert!(parse(r#"{"task": 3}"#).is_err());
+        assert!(parse(r#"{"turns": [{"task": "docs", "repo": "me/two"}]}"#).is_err());
+        assert!(parse(r#"{"turns": 3}"#).is_err());
         assert!(parse("I'd go with docs on me/one.").is_err());
         assert!(parse("").is_err());
+    }
+
+    #[test]
+    fn a_queue_is_cut_to_its_most() {
+        let repos: Vec<String> = (0..QUEUE_MAX + 2).map(|n| format!("me/{n}")).collect();
+        let facts: Vec<Fact> = repos.iter().map(|repo| fact("docs", repo)).collect();
+        let entries: Vec<_> = repos
+            .iter()
+            .map(|repo| serde_json::json!({ "task": "docs", "repo": repo }))
+            .collect();
+        let output = serde_json::json!({ "turns": entries }).to_string();
+        assert_eq!(turns(&output, &facts).len(), QUEUE_MAX);
     }
 
     #[test]
@@ -707,6 +764,7 @@ mod tests {
                     skipped: 3,
                     streak: 2,
                 }),
+                removed: Some(now - 600),
                 notes: "looked at README".into(),
                 ..fact("review", "me/one")
             },
@@ -715,7 +773,7 @@ mod tests {
         let situation = Situation {
             places,
             facts,
-            running: Some(("docs", "me/two")),
+            queued: vec![chosen("docs", "me/two")],
             off_hours: false,
             models: &models,
             now,
@@ -724,7 +782,8 @@ mod tests {
         for expected in [
             "anthropic/big",
             "anthropic/small",
-            "A turn of docs on me/two is running now",
+            "your answer replaces this queue: repeat what should stay, in the order it should now \
+             run, and leave out what should not.\n- docs on me/two: because\n",
             "## review\n- Review the open PRs",
             "## bump\n- This task is due about once a week",
             "- me/one: a person was last active 2m ago; the default branch last moved 2d ago\n",
@@ -736,7 +795,8 @@ mod tests {
             "  - unread notification threads: thread 55 on PR #3 \"Port it\", thread 56 on \
              issue #4\n",
             "- review on me/one: last turn 3h ago; 1 completed, 3 skipped (the latest 2 in a row \
-             skipped); passed on: review:4@abc; notes: looked at README",
+             skipped); passed on: review:4@abc; the user took it off your queue 10m ago, so leave \
+             it out unless something new there calls for it; notes: looked at README",
             "- bump on me/two: never run\n",
         ] {
             assert!(prompt.contains(expected), "{expected:?} not in:\n{prompt}");
@@ -745,12 +805,12 @@ mod tests {
 
         let off_hours = Situation {
             off_hours: true,
-            running: None,
+            queued: Vec::new(),
             ..situation
         };
         let prompt = super::prompt(&off_hours);
         assert!(prompt.contains("The schedule's window is closed"));
-        assert!(!prompt.contains("is running now"));
+        assert!(!prompt.contains("Still queued"));
     }
 
     #[test]
@@ -766,118 +826,145 @@ mod tests {
         assert!(head.ends_with('…'));
     }
 
-    /// A pick left by the last turn is taken without asking again, unless
-    /// the forge moved since or the pair no longer runs.
+    const KIND: ForgeKind = ForgeKind::Github;
+
+    /// The queue is worked through in order without asking again, passing
+    /// over what no longer runs, and the chooser is asked once it is empty.
     #[test]
-    fn a_stored_pick_is_used_until_the_forge_moves() {
+    fn the_queue_is_worked_through_before_the_chooser_is_asked_again() {
+        let pending = Pending::new();
         let asked = std::cell::Cell::new(0);
-        let ask = || {
-            asked.set(asked.get() + 1);
-            Ok(Answer::Turn(chosen("review", "me/one")))
+        let mut quiet_until = 0;
+        let mut next = || {
+            let valid = |turn: &Chosen| turn.task != "bump";
+            consult(
+                &pending,
+                KIND,
+                false,
+                &mut quiet_until,
+                false,
+                0,
+                valid,
+                |left| {
+                    assert!(left.is_empty());
+                    asked.set(asked.get() + 1);
+                    Ok(Answer::Turns(vec![
+                        chosen("docs", "me/one"),
+                        chosen("bump", "me/one"),
+                        chosen("review", "me/two"),
+                    ]))
+                },
+            )
         };
-        let mut plan = Plan {
-            next: Some(chosen("docs", "me/two")),
-            ..Plan::default()
-        };
-        assert_eq!(
-            consult(&mut plan, false, 0, |_| true, ask),
-            Consulted::Turn(chosen("docs", "me/two"))
-        );
-        assert_eq!(asked.get(), 0);
-        assert_eq!(plan.next, None);
-
-        plan.next = Some(chosen("docs", "me/two"));
-        assert_eq!(
-            consult(&mut plan, true, 0, |_| true, ask),
-            Consulted::Turn(chosen("review", "me/one"))
-        );
+        assert_eq!(next(), Consulted::Turn(chosen("docs", "me/one")));
+        assert_eq!(next(), Consulted::Turn(chosen("review", "me/two")));
         assert_eq!(asked.get(), 1);
-
-        plan.next = Some(chosen("docs", "me/two"));
-        let runs = |c: &Chosen| c.task != "docs";
-        assert_eq!(
-            consult(&mut plan, false, 0, runs, ask),
-            Consulted::Turn(chosen("review", "me/one"))
-        );
+        assert_eq!(next(), Consulted::Turn(chosen("docs", "me/one")));
         assert_eq!(asked.get(), 2);
+    }
+
+    /// Forge activity has the chooser asked over what is still queued, and
+    /// its answer is the queue from then on; when that ask fails nothing of
+    /// the old queue runs, and the next pass asks again.
+    #[test]
+    fn forge_activity_has_the_queue_replaced() {
+        let pending = Pending::new();
+        let old = vec![chosen("docs", "me/one"), chosen("bump", "me/one")];
+        let mut quiet_until = 0;
+        pending.set_picked(KIND, false, old.clone(), 0);
+        let first = consult(
+            &pending,
+            KIND,
+            false,
+            &mut quiet_until,
+            true,
+            0,
+            |_| true,
+            |left| {
+                assert_eq!(left, old);
+                Ok(Answer::Turns(vec![
+                    chosen("respond", "me/two"),
+                    chosen("docs", "me/one"),
+                ]))
+            },
+        );
+        assert_eq!(first, Consulted::Turn(chosen("respond", "me/two")));
+        assert_eq!(pending.picked(KIND), [chosen("docs", "me/one")]);
+
+        let failed = consult(
+            &pending,
+            KIND,
+            false,
+            &mut quiet_until,
+            true,
+            0,
+            |_| true,
+            |_| bail!("timed out"),
+        );
+        assert_eq!(failed, Consulted::Failed);
+        assert!(pending.picked(KIND).is_empty());
+        assert_eq!(quiet_until, 0);
+    }
+
+    /// Off hours the chooser isn't shown what it queued inside the window,
+    /// or it could have those turns run outside it; what it queued off hours
+    /// it is.
+    #[test]
+    fn an_off_hours_ask_leaves_the_windows_queue_out() {
+        let pending = Pending::new();
+        let mut quiet_until = 0;
+        let mut pass = |expected: Vec<Chosen>| {
+            let ask = |left| {
+                assert_eq!(left, expected);
+                Ok(Answer::Turns(vec![
+                    chosen("respond", "me/two"),
+                    chosen("review", "me/one"),
+                ]))
+            };
+            consult(
+                &pending,
+                KIND,
+                true,
+                &mut quiet_until,
+                true,
+                0,
+                |_| true,
+                ask,
+            )
+        };
+        pending.set_picked(KIND, false, vec![chosen("docs", "me/one")], 0);
+        let first = Consulted::Turn(chosen("respond", "me/two"));
+        assert_eq!(pass(Vec::new()), first);
+        assert_eq!(pass(vec![chosen("review", "me/one")]), first);
     }
 
     /// "Nothing" stands for a while, and forge activity cuts it short.
     #[test]
     fn nothing_stands_until_the_quiet_runs_out_or_the_forge_moves() {
+        let pending = Pending::new();
         let asked = std::cell::Cell::new(0);
-        let ask = || {
-            asked.set(asked.get() + 1);
-            Ok(Answer::Nothing("caught up".into()))
+        let mut quiet_until = 0;
+        let mut pass = |woken, now| {
+            let nothing = consult(
+                &pending,
+                KIND,
+                false,
+                &mut quiet_until,
+                woken,
+                now,
+                |_| true,
+                |_| {
+                    asked.set(asked.get() + 1);
+                    Ok(Answer::Nothing("caught up".into()))
+                },
+            );
+            assert_eq!(nothing, Consulted::Nothing);
+            asked.get()
         };
-        let mut plan = Plan::default();
-        assert_eq!(
-            consult(&mut plan, false, 100, |_| true, ask),
-            Consulted::Nothing
-        );
-        assert_eq!(plan.quiet_until, 100 + QUIET_SECS);
-        assert_eq!(
-            consult(&mut plan, false, 200, |_| true, ask),
-            Consulted::Nothing
-        );
-        assert_eq!(asked.get(), 1);
-        assert_eq!(
-            consult(&mut plan, true, 200, |_| true, ask),
-            Consulted::Nothing
-        );
-        assert_eq!(asked.get(), 2);
-        let later = 200 + QUIET_SECS;
-        assert_eq!(
-            consult(&mut plan, false, later, |_| true, ask),
-            Consulted::Nothing
-        );
-        assert_eq!(asked.get(), 3);
-    }
-
-    /// A chooser that errs, or picks a pair that doesn't run, fails the
-    /// pass, and starts no quiet stretch: the next pass asks again.
-    #[test]
-    fn a_failed_ask_fails_the_pass() {
-        let mut plan = Plan::default();
-        let failed = consult(&mut plan, false, 0, |_| true, || bail!("timed out"));
-        assert_eq!(failed, Consulted::Failed);
-        let off = consult(
-            &mut plan,
-            false,
-            0,
-            |_| false,
-            || Ok(Answer::Turn(chosen("docs", "me/one"))),
-        );
-        assert_eq!(off, Consulted::Failed);
-        assert_eq!(plan.quiet_until, 0);
-    }
-
-    #[test]
-    fn an_answer_given_during_a_turn_is_kept_for_the_next_pass() {
-        let mut plan = Plan::default();
-        let ran = ("review", "me/one");
-        keep(
-            &mut plan,
-            Ok(Answer::Turn(chosen("docs", "me/one"))),
-            ran,
-            0,
-        );
-        assert_eq!(plan.next, Some(chosen("docs", "me/one")));
-        keep(&mut plan, Ok(Answer::Nothing("none".into())), ran, 50);
-        assert_eq!(plan.next, None);
-        assert_eq!(plan.quiet_until, 50 + QUIET_SECS);
-        plan.next = Some(chosen("docs", "me/one"));
-        keep(&mut plan, Err(anyhow::anyhow!("no answer")), ran, 60);
-        assert_eq!(plan.next, None);
-        // The pair that just ran is not picked off a reading taken before
-        // its turn ended.
-        keep(
-            &mut plan,
-            Ok(Answer::Turn(chosen("review", "me/one"))),
-            ran,
-            70,
-        );
-        assert_eq!(plan.next, None);
+        assert_eq!(pass(false, 100), 1);
+        assert_eq!(pass(false, 200), 1);
+        assert_eq!(pass(true, 200), 2);
+        assert_eq!(pass(false, 200 + QUIET_SECS), 3);
     }
 
     /// The run is handed the model and the prompt, and what it prints is
