@@ -293,7 +293,7 @@ pub fn run(
                     draw == Draw::OffHours,
                     now,
                 );
-                ask_chooser(cfg, opencode, situation)
+                ask_chooser(cfg, opencode, status, situation)
             },
         )),
     };
@@ -442,6 +442,7 @@ pub fn run(
                 ask_chooser(
                     cfg,
                     opencode,
+                    status,
                     situation(cfg, &pool, &probe, weights, running, false, now),
                 )
             })
@@ -612,20 +613,24 @@ fn situation<'a>(
     }
 }
 
-/// Ask the chooser about `situation`, on the lesser model.
+/// Ask the chooser about `situation`, on the lesser model, with `status`
+/// showing that it runs.
 fn ask_chooser(
     cfg: &Config,
     opencode: &crate::opencode::Version,
+    status: &Shared,
     situation: chooser::Situation,
 ) -> Result<chooser::Answer> {
-    let output = chooser::ask(
-        "opencode",
-        opencode,
-        &cfg.models.lesser,
-        &chooser::prompt(&situation),
-        &chooser::home(&cfg.workspace),
-        chooser::TIMEOUT,
-    )?;
+    let output = Status::while_choosing(status, || {
+        chooser::ask(
+            "opencode",
+            opencode,
+            &cfg.models.lesser,
+            &chooser::prompt(&situation),
+            &chooser::home(&cfg.workspace),
+            chooser::TIMEOUT,
+        )
+    })?;
     chooser::parse(&output, &situation.places, &situation.facts)
 }
 

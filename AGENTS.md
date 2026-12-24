@@ -192,6 +192,9 @@ prompt tells it to rank waiting people first.
 - It is asked while each turn runs, for the turn after it, so the answer is
   waiting when the turn ends. Forge activity queued after it answered wakes
   it: the next pass asks again instead of using the stored pick.
+- While its model runs, the page's turns list is topped by a `choosing` row
+  with the time it has taken, and between turns the runner tile says so too.
+  `/api/status` has the epoch it started at as `choosing`, else `null`.
 - An answer of nothing stands for 30 minutes, cut short by forge activity.
 - No usable answer (an error, 3 minutes without one, a line that isn't JSON, a
   pair that doesn't run) takes no turn; the next pass asks again, backing off

@@ -323,6 +323,10 @@ pub struct Status {
     /// starts after it — drawn, queued, or asked for from the forge — until
     /// it is cleared. Not persisted, so a restart always starts running.
     pub paused: bool,
+    /// Since when (epoch seconds) the chooser's model has been running; None
+    /// while it isn't. Apart from `activity`, because the chooser runs
+    /// alongside a turn as well as between two.
+    pub choosing: Option<u64>,
     /// The rate limit's window, which the main loop records completions in
     /// and the web UI sets the limit of; serialized as what the page shows,
     /// or null when no limit is configured and turns run back to back.
@@ -396,6 +400,14 @@ impl Status {
         let value = f(&mut shared.lock());
         shared.changes.send_modify(|revision| *revision += 1);
         value
+    }
+
+    /// Run `ask`, showing the chooser as running for as long as it takes.
+    pub fn while_choosing<T>(shared: &Shared, ask: impl FnOnce() -> T) -> T {
+        Status::update(shared, |s| s.choosing = Some(epoch_now()));
+        let answer = ask();
+        Status::update(shared, |s| s.choosing = None);
+        answer
     }
 
     /// Add a finished turn to the list and the totals, and a completed one
@@ -573,6 +585,26 @@ mod tests {
                 output: 40,
             }
         );
+    }
+
+    /// The page is told when the chooser starts and when it stops, whether or
+    /// not it answered, and the lock isn't held while it runs.
+    #[test]
+    fn the_chooser_shows_only_while_it_runs() {
+        let shared = Shared::new();
+        let mut changes = shared.subscribe();
+        let choosing = || serde_json::to_value(&*shared.lock()).unwrap()["choosing"].clone();
+        assert!(choosing().is_null());
+
+        let answer: Result<(), &str> = Status::while_choosing(&shared, || {
+            assert!(changes.has_changed().unwrap());
+            changes.mark_unchanged();
+            assert!(choosing().is_u64());
+            Err("no answer")
+        });
+        assert_eq!(answer, Err("no answer"));
+        assert!(changes.has_changed().unwrap());
+        assert!(choosing().is_null());
     }
 
     /// The history is bounded, and the log files behind it with it: every

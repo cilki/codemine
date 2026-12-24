@@ -189,7 +189,8 @@
     }
 
     /* The runner tile's label is the state, so the value can be the clock. */
-    #stat-state.running {
+    #stat-state.running,
+    #stat-state.choosing {
       color: #61afef;
     }
 
@@ -288,13 +289,16 @@
       gap: 8px;
     }
 
-    /* A queued turn has no log to show, so it doesn't invite a click. */
-    .turn.queued {
+    /* Neither a queued turn nor the chooser has a log to show, so they don't
+     invite a click. */
+    .turn.queued,
+    .turn.choosing {
       cursor: default;
       border-style: dashed;
     }
 
-    .turn.queued:hover {
+    .turn.queued:hover,
+    .turn.choosing:hover {
       border-color: rgb(62, 68, 70);
     }
 
@@ -354,6 +358,11 @@
       vertical-align: -0.12em;
       margin-right: 6px;
       background: no-repeat center / contain url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 14'%3E%3Cpolygon points='0,5 4,1 5,5' fill='%239fd4ff'/%3E%3Cpolygon points='4,1 12,1 11,5 5,5' fill='%23d6eeff'/%3E%3Cpolygon points='12,1 16,5 11,5' fill='%237cc0f5'/%3E%3Cpolygon points='0,5 5,5 8,14' fill='%2361afef'/%3E%3Cpolygon points='5,5 11,5 8,14' fill='%238ccaf7'/%3E%3Cpolygon points='11,5 16,5 8,14' fill='%233d8fd6'/%3E%3C/svg%3E");
+      animation: pulse 1.5s infinite;
+    }
+
+    .outcome.choosing {
+      color: #61afef;
       animation: pulse 1.5s infinite;
     }
 
@@ -1583,6 +1592,7 @@
       idle: "idle", usage_limit: "usage limit", rate_limited: "rate limit",
       off_hours: "off hours", unconfigured: "unconfigured",
       incomplete_install: "incomplete install", paused: "paused",
+      choosing: "choosing",
     };
 
     // The states whose name doesn't say the whole of it, as the runner tile's
@@ -1593,6 +1603,7 @@
     const STATE_NOTES = {
       idle: "the chooser found nothing worth a turn on any enabled repository",
       sleeping: "pausing between turns",
+      choosing: "the chooser is picking the next turn",
       off_hours: "outside the schedule's daily window; automatic turns wait, forge activity still has the chooser asked",
       rate_limited: "the rate limit's window is full; waiting for its oldest completed task to age out",
       usage_limit: "the model's usage window is exhausted",
@@ -1610,7 +1621,10 @@
       // (the runner takes a moment to say so itself) but not a running turn,
       // nor a blocker, which resuming alone wouldn't clear.
       const holds = !["running", "unconfigured", "incomplete_install"].includes(a.state);
-      const shown = state.paused && holds ? "paused" : a.state;
+      // Between turns the chooser is what the runner is busy with; while one
+      // runs, only its row in the turns list shows it.
+      const shown = !holds ? a.state
+        : state.paused ? "paused" : state.choosing ? "choosing" : a.state;
       const value = $("stat-state");
       $("stat-state-label").textContent = STATES[shown] || shown;
       value.className = "stat-value " + shown;
@@ -1625,9 +1639,11 @@
       // negative time: "-5m" means five minutes until the runner goes again.
       value.textContent = shown === "running"
         ? fmtCoarse(serverNow() - a.started)
-        : shown !== "paused" && a.until
-          ? (shown === "rate_limited" ? "-" : "") + fmtCoarse(a.until - serverNow())
-          : "–";
+        : shown === "choosing"
+          ? fmtCoarse(serverNow() - state.choosing)
+          : shown !== "paused" && a.until
+            ? (shown === "rate_limited" ? "-" : "") + fmtCoarse(a.until - serverNow())
+            : "–";
     }
 
     // The rate limit's tile: completed tasks inside the window out of how
@@ -1673,6 +1689,10 @@
         // that is there never blinks out.
         elapsed.textContent = fmtDuration(serverNow() - a.started)
           + (a.tokens ? " · " + fmtTokens(tokenTotal(a.tokens)) + " tokens" : "");
+      }
+      const choosing = $("choosing-elapsed");
+      if (choosing && state.choosing) {
+        choosing.textContent = fmtDuration(serverNow() - state.choosing);
       }
     }
 
@@ -1756,8 +1776,22 @@
       // still. Pairs asked for by name are taken ahead of forge notifications.
       const waiting = [...(state.requested || []), ...(state.notified || [])];
       rows.unshift(...waiting.map(queuedRow).reverse());
+      // What the chooser picks runs after all of those, so it goes on top.
+      if (state.choosing) rows.unshift(choosingRow());
       if (rows.length) $("turns").replaceChildren(...rows);
       else $("turns").replaceChildren(make("span", {className: "muted"}, "No turns yet."));
+    }
+
+    // The chooser at work: a turn to come that has no task or repository yet.
+    // Its elapsed time ticks from renderClock.
+    function choosingRow() {
+      return make("div", {className: "turn choosing", title: STATE_NOTES.choosing},
+        make("div", {className: "turn-top"},
+          make("span", {}, "Next turn"),
+          make("span", {className: "outcome choosing"}, "choosing")),
+        make("div", {className: "turn-meta"},
+          make("span", {}, "chooser model running"),
+          make("span", {id: "choosing-elapsed"}, fmtDuration(serverNow() - state.choosing))));
     }
 
     // A turn that is waiting for the runner: one asked for by name — from the
