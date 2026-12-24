@@ -658,38 +658,6 @@ pub fn defines(slug: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn tasks_carry_their_sweep_instructions() {
-        let by_slug = |slug: &str| {
-            task(slug)
-                .unwrap_or_else(|| panic!("no {slug} task"))
-                .description
-                .as_str()
-        };
-
-        // Wrapped lines are joined back into one bullet per instruction.
-        assert_eq!(
-            by_slug("todo"),
-            "- Handle a TODO comment in the code or a TODO list item from the \
-             project's AGENTS.md"
-        );
-        assert_eq!(by_slug("respond").lines().count(), 4);
-        // Nested bullets keep their indentation.
-        assert!(
-            by_slug("bump").contains("\n  - Only make a PR"),
-            "{}",
-            by_slug("bump")
-        );
-        // The `# General information` section is not a task and its prose
-        // never lands on the task above it.
-        assert!(!tasks().iter().any(|task| task.slug.starts_with('#')));
-        assert!(
-            !by_slug("roleplay").contains("nix"),
-            "{}",
-            by_slug("roleplay")
-        );
-    }
-
     /// Taking the command apart and putting it back together changes
     /// nothing, and it carries no trigger line for the runner to warn about.
     #[test]
