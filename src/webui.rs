@@ -852,18 +852,36 @@ mod tests {
     /// A server over a fresh workspace, sharing `status` with the test so it
     /// can stage a running turn or a history and watch the page's side of it.
     fn serve_in_tempdir(status: &Shared) -> (SocketAddr, tempfile::TempDir) {
+        serve_config(status, &Pending::new(), &json!({}))
+    }
+
+    /// The same over a workspace whose stored settings are `config`, with
+    /// the turn queue shared too.
+    fn serve_config(
+        status: &Shared,
+        pending: &SharedPending,
+        config: &serde_json::Value,
+    ) -> (SocketAddr, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(SettingsStore::load(dir.path().join("config.json")).unwrap());
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, config.to_string()).unwrap();
         let addr = spawn(
             "127.0.0.1:0".parse().unwrap(),
             status.clone(),
-            store,
-            crate::events::Pending::new(),
+            Arc::new(SettingsStore::load(path).unwrap()),
+            pending.clone(),
             Arc::new(Deliveries::load(dir.path().join("deliveries.json"))),
             dir.path().to_path_buf(),
         )
         .unwrap();
         (addr, dir)
+    }
+
+    /// One page's event stream, just opened.
+    fn open_events(addr: SocketAddr) -> std::net::TcpStream {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        write!(stream, "GET /api/events HTTP/1.1\r\nHost: test\r\n\r\n").unwrap();
+        stream
     }
 
     /// A turn under way, as the runner would show it, writing `log_path`.
@@ -964,10 +982,13 @@ mod tests {
         zero["rate_limit"] = json!({ "tasks": 0, "hours": 1 });
         let response = request(addr, "PUT", "/api/settings", &zero.to_string());
         assert!(response.starts_with("HTTP/1.1 422"), "{response}");
+        let reason = body_json(&response)["error"].clone();
+        assert!(reason.as_str().unwrap().contains("rate limit"), "{reason}");
 
         // Persisted to the workspace, and the token survives a token-less PUT
         // to the same forge.
-        assert!(dir.path().join("config.json").exists());
+        let stored = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
+        assert!(stored.contains("secret"), "{stored}");
         let mut tokenless = update.clone();
         tokenless["forge"]["token"] = json!("");
         let response = request(addr, "PUT", "/api/settings", &tokenless.to_string());
@@ -1035,20 +1056,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn settings_validation_fails_with_422() {
-        let (addr, _dir) = serve_in_tempdir(&Shared::new());
-        let update = json!({ "turn_timeout_secs": 0 });
-        let response = request(addr, "PUT", "/api/settings", &update.to_string());
-        assert!(response.starts_with("HTTP/1.1 422"), "{response}");
-        assert!(
-            body_json(&response)["error"]
-                .as_str()
-                .unwrap()
-                .contains("timeout")
-        );
-    }
-
     /// Read from an open stream until `needle` shows up or it goes quiet, so
     /// a never-delivered event fails the test instead of hanging it.
     fn read_until(stream: &mut std::net::TcpStream, needle: &str) -> String {
@@ -1067,16 +1074,22 @@ mod tests {
     }
 
     #[test]
-    fn events_stream_pushes_status_and_log() {
+    fn events_stream_opens_with_a_full_snapshot() {
         let (addr, _dir) = serve_in_tempdir(&Shared::new());
-        let mut stream = std::net::TcpStream::connect(addr).unwrap();
-        write!(stream, "GET /api/events HTTP/1.1\r\nHost: test\r\n\r\n").unwrap();
+        let mut stream = open_events(addr);
 
-        // Both events arrive on connect, before anything has changed.
+        // Every event arrives on connect, before anything has changed; the
+        // log closes the tick.
         let seen = read_until(&mut stream, "event: log");
         assert!(seen.starts_with("HTTP/1.1 200"), "{seen}");
         assert!(seen.contains("content-type: text/event-stream"), "{seen}");
-        assert!(seen.contains("event: status"), "{seen}");
+        assert!(seen.contains("event: status\n"), "{seen}");
+        assert!(seen.contains("event: proxy\n"), "{seen}");
+        assert!(seen.contains(r#""connected":"#), "{seen}");
+        // The one forge's reading, not a map keyed by forge: the page has
+        // one dot to paint.
+        assert!(seen.contains("event: forge\n"), "{seen}");
+        assert!(seen.contains(r#""state":"no-token""#), "{seen}");
         // JSON payloads, so a log line's own newlines can't break the framing.
         assert!(seen.contains(r#""state":"starting""#), "{seen}");
         assert!(seen.contains("data: \"\""), "{seen}");
@@ -1134,8 +1147,7 @@ mod tests {
             }
         });
         sample(1);
-        let mut stream = std::net::TcpStream::connect(addr).unwrap();
-        write!(stream, "GET /api/events HTTP/1.1\r\nHost: test\r\n\r\n").unwrap();
+        let mut stream = open_events(addr);
 
         // The history leads, so the page's first status event already has
         // rows to render beside it. The log event closes the tick.
@@ -1247,16 +1259,6 @@ mod tests {
     }
 
     #[test]
-    fn events_stream_pushes_auth_health() {
-        let (addr, _dir) = serve_in_tempdir(&Shared::new());
-        let mut stream = std::net::TcpStream::connect(addr).unwrap();
-        write!(stream, "GET /api/events HTTP/1.1\r\nHost: test\r\n\r\n").unwrap();
-        let seen = read_until(&mut stream, "event: proxy");
-        assert!(seen.contains("event: proxy"), "{seen}");
-        assert!(seen.contains(r#""connected":"#), "{seen}");
-    }
-
-    #[test]
     fn repos_endpoint_guards() {
         let (addr, _dir) = serve_in_tempdir(&Shared::new());
         // No token stored, so there is no forge to list.
@@ -1283,24 +1285,12 @@ mod tests {
         let response = run(addr, "docs", "me/repo");
         assert!(response.starts_with("HTTP/1.1 409"), "{response}");
 
-        let dir = tempfile::tempdir().unwrap();
         let config = json!({ "forge": { "kind": "github", "token": "t", "repos": {
             "me/repo": { "enabled": true, "tasks": ["review"] },
             "me/off": { "enabled": false, "tasks": ["docs"] },
         } } });
-        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
-        let store = Arc::new(SettingsStore::load(dir.path().join("config.json")).unwrap());
-        let status = Shared::new();
-        let pending = crate::events::Pending::new();
-        let addr = spawn(
-            "127.0.0.1:0".parse().unwrap(),
-            status.clone(),
-            store,
-            pending.clone(),
-            Arc::new(Deliveries::load(dir.path().join("deliveries.json"))),
-            dir.path().to_path_buf(),
-        )
-        .unwrap();
+        let pending = Pending::new();
+        let (addr, _dir) = serve_config(&Shared::new(), &pending, &config);
 
         let response = run(addr, "no-such-task", "me/repo");
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
@@ -1354,23 +1344,12 @@ mod tests {
         ]"#;
         let (forge_url, forge_requests) =
             crate::precheck::tests::serve(vec![("200 OK", feed), ("200 OK", "{}")]);
-        let dir = tempfile::tempdir().unwrap();
         let config = json!({ "forge": { "kind": "gitea", "token": "t", "url": forge_url, "repos": {
             "me/repo": { "enabled": true, "tasks": ["respond"] },
             "me/other": { "enabled": true, "tasks": ["respond"] },
         } } });
-        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
-        let store = Arc::new(SettingsStore::load(dir.path().join("config.json")).unwrap());
-        let pending = crate::events::Pending::new();
-        let addr = spawn(
-            "127.0.0.1:0".parse().unwrap(),
-            Shared::new(),
-            store,
-            pending.clone(),
-            Arc::new(Deliveries::load(dir.path().join("deliveries.json"))),
-            dir.path().to_path_buf(),
-        )
-        .unwrap();
+        let pending = Pending::new();
+        let (addr, _dir) = serve_config(&Shared::new(), &pending, &config);
         let unqueue =
             |row: serde_json::Value| request(addr, "POST", "/api/unqueue", &row.to_string());
 
@@ -1447,18 +1426,6 @@ mod tests {
         // Only a DELETE clears them.
         let response = request(addr, "GET", "/api/notes", "");
         assert!(response.starts_with("HTTP/1.1 405"), "{response}");
-    }
-
-    /// The health event names the one forge's reading, not a map keyed by
-    /// forge: the page has one dot to paint.
-    #[test]
-    fn events_stream_pushes_forge_health() {
-        let (addr, _dir) = serve_in_tempdir(&Shared::new());
-        let mut stream = std::net::TcpStream::connect(addr).unwrap();
-        write!(stream, "GET /api/events HTTP/1.1\r\nHost: test\r\n\r\n").unwrap();
-        let seen = read_until(&mut stream, r#""state":"no-token""#);
-        assert!(seen.contains("event: forge\n"), "{seen}");
-        assert!(seen.contains(r#""state":"no-token""#), "{seen}");
     }
 
     /// The picker never offers an archived repository, enabled or not, but

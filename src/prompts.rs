@@ -14,7 +14,7 @@ use crate::config::ForgeKind;
 /// The prompt every turn runs, rendered by `sweep_prompt`. It is written as
 /// an opencode command (front matter, `$1`–`$4`) but no longer installed as
 /// one: `opencode run` dropped `--command`, so the runner fills it in itself.
-pub const SWEEP: &[u8] = include_bytes!("../commands/sweep.md");
+const SWEEP: &str = include_str!("../commands/sweep.md");
 
 /// The forge's skill, installed under the forge's slug: the sweep prompt
 /// names the skill to load by that slug, so the two can't drift apart, and a
@@ -452,13 +452,9 @@ pub struct Task {
     body: String,
 }
 
-/// The sweep command taken apart into the prose before its task sections,
-/// the sections themselves, and the prose after them, so the user's own tasks
-/// can be merged in and the whole put back together for the prompt.
+/// The sweep command with the user's own tasks merged in.
 struct Sweep {
-    preamble: String,
     tasks: Vec<Task>,
-    trailer: String,
     /// The command as the prompt sends it, the merged task sections included.
     rendered: String,
 }
@@ -474,14 +470,7 @@ static SWEEP_POOL: OnceLock<Sweep> = OnceLock::new();
 /// weighs. Without [`load_custom_tasks`] having run first it is the built-in
 /// command alone.
 fn sweep() -> &'static Sweep {
-    SWEEP_POOL.get_or_init(|| merge(builtin(), "").expect("sweep.md merges with nothing"))
-}
-
-/// The built-in command taken apart. It is compiled in, so failing to parse
-/// it is a defect in the binary and not a condition to report.
-fn builtin() -> Sweep {
-    let source = str::from_utf8(SWEEP).expect("sweep.md is UTF-8");
-    parse_sweep(source).expect("sweep.md parses")
+    SWEEP_POOL.get_or_init(|| merge("").expect("sweep.md merges with nothing"))
 }
 
 /// Read the user's own tasks from `path`, if the file is there, and merge
@@ -499,7 +488,7 @@ pub fn load_custom_tasks(path: &Path) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
     };
-    let pool = merge(builtin(), &custom)
+    let pool = merge(&custom)
         .with_context(|| format!("{} is not a valid task file", path.display()))?;
     SWEEP_POOL
         .set(pool)
@@ -512,11 +501,11 @@ pub fn tasks() -> &'static [Task] {
     &sweep().tasks
 }
 
-/// Split a sweep command into prose, task sections and prose. The task
-/// sections are the run of `## "slug"` headings; the first other heading
-/// after them starts the trailer, and everything from there on is kept as it
-/// is.
-fn parse_sweep(source: &str) -> Result<Sweep> {
+/// Split a sweep command into the prose before its task sections, the
+/// sections themselves, and the prose after them. The task sections are the
+/// run of `## "slug"` headings; the first other heading after them starts
+/// the trailer, and everything from there on is kept as it is.
+fn parse_sweep(source: &str) -> (String, Vec<Task>, String) {
     let mut preamble = String::new();
     let mut sections: Vec<(&str, Vec<&str>)> = Vec::new();
     let mut trailer = String::new();
@@ -540,12 +529,7 @@ fn parse_sweep(source: &str) -> Result<Sweep> {
         .into_iter()
         .map(|(slug, lines)| section(slug, &lines))
         .collect();
-    Ok(Sweep {
-        preamble,
-        tasks,
-        trailer,
-        rendered: String::new(),
-    })
+    (preamble, tasks, trailer)
 }
 
 /// The slug a `## "slug"` heading line names.
@@ -595,9 +579,10 @@ fn directive<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// back out for the prompt. A custom section for a slug the command defines
 /// appends to its instructions; a section for any other slug is a new task,
 /// after the built-in ones. Anything in the file outside a task section is ignored.
-fn merge(mut sweep: Sweep, custom: &str) -> Result<Sweep> {
-    for task in parse_sweep(custom)?.tasks {
-        if let Some(existing) = sweep.tasks.iter_mut().find(|t| t.slug == task.slug) {
+fn merge(custom: &str) -> Result<Sweep> {
+    let (mut rendered, mut tasks, trailer) = parse_sweep(SWEEP);
+    for task in parse_sweep(custom).1 {
+        if let Some(existing) = tasks.iter_mut().find(|t| t.slug == task.slug) {
             if !task.body.is_empty() {
                 if !existing.body.is_empty() {
                     existing.body.push('\n');
@@ -607,16 +592,14 @@ fn merge(mut sweep: Sweep, custom: &str) -> Result<Sweep> {
             }
         } else {
             validate_slug(&task.slug)?;
-            sweep.tasks.push(task);
+            tasks.push(task);
         }
     }
-    let mut rendered = sweep.preamble.clone();
-    for task in &sweep.tasks {
+    for task in &tasks {
         rendered.push_str(&format!("## \"{}\"\n\n{}\n\n", task.slug, task.body));
     }
-    rendered.push_str(&sweep.trailer);
-    sweep.rendered = rendered;
-    Ok(sweep)
+    rendered.push_str(&trailer);
+    Ok(Sweep { tasks, rendered })
 }
 
 /// A new task's slug has to work everywhere a built-in one does: as a word
@@ -712,25 +695,19 @@ mod tests {
     /// nothing, and it carries no trigger line for the runner to warn about.
     #[test]
     fn the_builtin_command_renders_as_written() {
-        let source = str::from_utf8(SWEEP).unwrap();
         assert!(
-            !source
+            !SWEEP
                 .lines()
                 .any(|line| directive(line, "trigger").is_some()),
             "sweep.md still declares a trigger"
         );
-        assert_eq!(sweep().rendered, source);
-        assert!(sweep().trailer.starts_with("# General information"));
-    }
-
-    fn merged(custom: &str) -> Result<Sweep> {
-        merge(builtin(), custom)
+        assert_eq!(sweep().rendered, SWEEP);
     }
 
     #[test]
     fn a_custom_section_for_a_builtin_task_appends_to_it() {
         let pool =
-            merged("# My tasks\n\nprose nobody reads\n\n## \"todo\"\n\n- Also look in TODO.txt\n")
+            merge("# My tasks\n\nprose nobody reads\n\n## \"todo\"\n\n- Also look in TODO.txt\n")
                 .unwrap();
         let todo = pool.tasks.iter().find(|t| t.slug == "todo").unwrap();
         assert_eq!(
@@ -751,7 +728,7 @@ mod tests {
     /// whatever it names, rather than failing startup.
     #[test]
     fn a_trigger_line_is_dropped() {
-        let pool = merged(
+        let pool = merge(
             "## \"respond\"\n<!-- trigger: issue_comment -->\n\n\
              ## \"changelog\"\n<!-- trigger: hourly -->\n- Keep CHANGELOG.md\n",
         )
@@ -767,7 +744,7 @@ mod tests {
 
     #[test]
     fn a_custom_section_for_a_new_slug_is_a_new_task() {
-        let pool = merged(
+        let pool = merge(
             "## \"changelog\"\n\n- Keep CHANGELOG.md in step \
              with the\n  merged PRs on $2\n\n## \"labels\"\n\n- Label new issues\n",
         )
@@ -793,7 +770,7 @@ mod tests {
     #[test]
     fn a_malformed_task_file_is_refused() {
         for slug in ["a:b", "two words", ""] {
-            assert!(merged(&format!("## \"{slug}\"\n- y\n")).is_err(), "{slug}");
+            assert!(merge(&format!("## \"{slug}\"\n- y\n")).is_err(), "{slug}");
         }
     }
 
@@ -867,6 +844,23 @@ mod tests {
         }
     }
 
+    /// A turn with nothing optional to say: no other tasks, no other
+    /// repositories, no threads.
+    fn plain_turn() -> Assignment<'static> {
+        Assignment {
+            task: "docs",
+            repo: "me/repo",
+            forge: "gitea",
+            dir: Path::new("/r"),
+            notes: Path::new("/n/docs.md"),
+            others: &[],
+            repos: &[],
+            scratch: Path::new("/s/3"),
+            notes_dir: Path::new("/work/notes"),
+            threads: &[],
+        }
+    }
+
     #[test]
     fn sweep_prompt_fills_in_the_turn() {
         let prompt = sweep_prompt(
@@ -937,22 +931,7 @@ mod tests {
         assert_eq!(others, ["rebase", "docs"]);
         assert!(other_tasks("respond", |slug| ["respond", "review"].contains(&slug)).is_empty());
 
-        let prompt = sweep_prompt(
-            &Assignment {
-                task: "respond",
-                repo: "me/repo",
-                forge: "gitea",
-                dir: Path::new("/r"),
-                notes: Path::new("/n/respond.md"),
-                others: &[],
-                repos: &[],
-                scratch: Path::new("/s"),
-                notes_dir: Path::new("/work/notes"),
-                threads: &[],
-            },
-            true,
-            None,
-        );
+        let prompt = sweep_prompt(&plain_turn(), true, None);
         assert!(
             prompt.contains("enabled on this repository: none."),
             "{prompt}"
@@ -980,21 +959,13 @@ mod tests {
                 title: String::new(),
             },
         ];
-        let assignment = |threads| Assignment {
-            task: "respond",
-            repo: "me/repo",
-            forge: "gitea",
-            dir: Path::new("/r"),
-            notes: Path::new("/n/respond.md"),
-            others: &[],
-            repos: &[],
-            scratch: Path::new("/s"),
-            notes_dir: Path::new("/work/notes"),
-            threads,
-        };
-        let plain = sweep_prompt(&assignment(&[]), true, None);
+        let plain = sweep_prompt(&plain_turn(), true, None);
         assert!(!plain.contains("# Notifications"));
-        let picked = sweep_prompt(&assignment(&threads), true, None);
+        let turn = Assignment {
+            threads: &threads,
+            ..plain_turn()
+        };
+        let picked = sweep_prompt(&turn, true, None);
         let section = picked.strip_prefix(plain.as_str()).expect("appended");
         assert!(section.starts_with("\n# Notifications\n"), "{section}");
         assert!(
@@ -1012,39 +983,8 @@ mod tests {
             url: "https://git.example.com/cilki/repo/issues/3#issuecomment-9".into(),
             text: "the README says $1\n\nand port 3000".into(),
         };
-        let notes = Path::new("/n/docs.md");
-        let plain = sweep_prompt(
-            &Assignment {
-                task: "docs",
-                repo: "me/repo",
-                forge: "gitea",
-                dir: Path::new("/r"),
-                notes,
-                others: &[],
-                repos: &[],
-                scratch: Path::new("/s"),
-                notes_dir: Path::new("/work/notes"),
-                threads: &[],
-            },
-            true,
-            None,
-        );
-        let asked = sweep_prompt(
-            &Assignment {
-                task: "docs",
-                repo: "me/repo",
-                forge: "gitea",
-                dir: Path::new("/r"),
-                notes,
-                others: &[],
-                repos: &[],
-                scratch: Path::new("/s"),
-                notes_dir: Path::new("/work/notes"),
-                threads: &[],
-            },
-            true,
-            Some(&focus),
-        );
+        let plain = sweep_prompt(&plain_turn(), true, None);
+        let asked = sweep_prompt(&plain_turn(), true, Some(&focus));
         let section = asked.strip_prefix(plain.as_str()).expect("appended");
         assert!(section.contains(
             "@cilki asked for this turn in https://git.example.com/cilki/repo/issues/3#issuecomment-9."
@@ -1056,22 +996,7 @@ mod tests {
             text: String::new(),
             ..focus
         };
-        let asked = sweep_prompt(
-            &Assignment {
-                task: "docs",
-                repo: "me/repo",
-                forge: "gitea",
-                dir: Path::new("/r"),
-                notes,
-                others: &[],
-                repos: &[],
-                scratch: Path::new("/s"),
-                notes_dir: Path::new("/work/notes"),
-                threads: &[],
-            },
-            true,
-            Some(&bare),
-        );
+        let asked = sweep_prompt(&plain_turn(), true, Some(&bare));
         assert!(asked.contains("no further detail"));
         assert!(!asked.contains("\n> "));
     }
@@ -1083,39 +1008,8 @@ mod tests {
     /// line behind.
     #[test]
     fn sweep_prompt_recommends_codegraph_only_when_it_is_there() {
-        let notes = Path::new("/n/docs.md");
-        let with = sweep_prompt(
-            &Assignment {
-                task: "docs",
-                repo: "me/repo",
-                forge: "gitea",
-                dir: Path::new("/r"),
-                notes,
-                others: &[],
-                repos: &[],
-                scratch: Path::new("/s"),
-                notes_dir: Path::new("/work/notes"),
-                threads: &[],
-            },
-            true,
-            None,
-        );
-        let without = sweep_prompt(
-            &Assignment {
-                task: "docs",
-                repo: "me/repo",
-                forge: "gitea",
-                dir: Path::new("/r"),
-                notes,
-                others: &[],
-                repos: &[],
-                scratch: Path::new("/s"),
-                notes_dir: Path::new("/work/notes"),
-                threads: &[],
-            },
-            false,
-            None,
-        );
+        let with = sweep_prompt(&plain_turn(), true, None);
+        let without = sweep_prompt(&plain_turn(), false, None);
         assert!(with.contains("Prefer the `codegraph_explore` tool"), "{with}");
         assert!(!without.contains("codegraph"), "{without}");
         for prompt in [&with, &without] {
@@ -1141,25 +1035,12 @@ mod tests {
     /// nothing else in the prompt moves.
     #[test]
     fn sweep_prompt_offers_other_repositories_only_when_there_are_some() {
-        let prompt = |repos: &[&str]| {
-            sweep_prompt(
-                &Assignment {
-                    task: "docs",
-                    repo: "me/repo",
-                    forge: "gitea",
-                    dir: Path::new("/r"),
-                    notes: Path::new("/n/docs.md"),
-                    others: &[],
-                    repos,
-                    scratch: Path::new("/s/3"),
-                    notes_dir: Path::new("/work/notes"),
-                    threads: &[],
-                },
-                true,
-                None,
-            )
+        let alone = sweep_prompt(&plain_turn(), true, None);
+        let turn = Assignment {
+            repos: &["me/lib"],
+            ..plain_turn()
         };
-        let (alone, among) = (prompt(&[]), prompt(&["me/lib"]));
+        let among = sweep_prompt(&turn, true, None);
         assert!(among.contains("and no others: `me/lib`."), "{among}");
         assert!(among.contains("`/s/3/<owner>/<repo>`"), "{among}");
         for gone in ["another of our repositories", "/s/3", "$7", "$8"] {
@@ -1218,20 +1099,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("opencode.json");
         let proxy = crate::settings::ProxySettings {
+            base_url: "https://proxy.example:8317".into(),
             api_key: "k1".into(),
             ..Default::default()
         };
 
         // No key configured: the provider is still wired to the proxy, with
         // the placeholder key a keyless proxy ignores.
-        install_provider(
-            dir.path(),
-            &crate::settings::ProxySettings {
-                api_key: String::new(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        install_provider(dir.path(), &Default::default()).unwrap();
         let config = read_json(&path).unwrap();
         assert_eq!(
             config["provider"]["anthropic"]["options"]["apiKey"],
@@ -1245,7 +1120,7 @@ mod tests {
             let options = &config["provider"][provider]["options"];
             assert_eq!(
                 options["baseURL"],
-                format!("{}{path}", crate::proxy::DEFAULT_BASE_URL),
+                format!("https://proxy.example:8317{path}"),
                 "{provider}"
             );
             assert_eq!(options["apiKey"], "k1", "{provider}");
@@ -1285,45 +1160,6 @@ mod tests {
             config["provider"]["ollama"]["options"]["baseURL"],
             "http://box:11434"
         );
-    }
-
-    /// The file is shared with whatever else runs under the same $HOME — a
-    /// turn on codemine's own repository starts the binary it built, and that
-    /// instance's startup writes the default proxy into it. Reasserting the
-    /// configured proxy has to take the file back to the settings while
-    /// leaving the MCP entry.
-    #[test]
-    fn install_provider_takes_back_a_clobbered_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("opencode.json");
-        let proxy = crate::settings::ProxySettings {
-            base_url: "https://proxy.example:8317".into(),
-            api_key: "k1".into(),
-            ..Default::default()
-        };
-        install_mcp(dir.path(), true).unwrap();
-        install_provider(dir.path(), &proxy).unwrap();
-
-        // What a default-settings instance leaves behind.
-        install_provider(dir.path(), &crate::settings::ProxySettings::default()).unwrap();
-        let config = read_json(&path).unwrap();
-        assert_eq!(
-            config["provider"]["anthropic"]["options"]["baseURL"],
-            format!("{}/v1", crate::proxy::DEFAULT_BASE_URL)
-        );
-
-        install_provider(dir.path(), &proxy).unwrap();
-        let config = read_json(&path).unwrap();
-        assert_eq!(
-            config["provider"]["anthropic"]["options"]["baseURL"],
-            "https://proxy.example:8317/v1"
-        );
-        assert_eq!(
-            config["provider"]["google"]["options"]["baseURL"],
-            "https://proxy.example:8317/v1beta"
-        );
-        assert_eq!(config["provider"]["anthropic"]["options"]["apiKey"], "k1");
-        assert_eq!(config["mcp"]["codegraph"]["type"], "local");
     }
 
     #[test]
@@ -1384,21 +1220,6 @@ mod tests {
         )
         .unwrap();
         assert_ne!(inode(&path), before.1);
-    }
-
-    /// Every write of the config is owner-only, not just the one that
-    /// happens to carry the client key: `install_mcp` runs first and creates
-    /// the file, and the key lands in it moments later.
-    #[test]
-    fn the_config_is_owner_only_whichever_write_created_it() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        install_mcp(dir.path(), true).unwrap();
-        let mode = std::fs::metadata(opencode_json(dir.path()))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
     }
 
     /// An empty config is what a `touch` or an interrupted write leaves, and

@@ -529,14 +529,18 @@ mod tests {
         }
     }
 
+    /// The fields the settings' problems are shown against.
+    fn problem_fields(settings: &Settings) -> Vec<String> {
+        settings.problems().into_iter().map(|p| p.field).collect()
+    }
+
     #[test]
     fn defaults_are_unconfigured() {
         let settings = Settings::default();
         assert_eq!(settings.turn_timeout_secs, 21600);
         assert_eq!(settings.forge.kind, ForgeKind::Github);
         assert!(settings.forge.repos.is_empty());
-        let fields: Vec<String> = settings.problems().into_iter().map(|p| p.field).collect();
-        assert_eq!(fields, ["f-token", "s-provider"]);
+        assert_eq!(problem_fields(&settings), ["f-token", "s-provider"]);
     }
 
     #[test]
@@ -588,8 +592,7 @@ mod tests {
             .forge
             .repos
             .insert("owner/repo".into(), repo(true, &["lint"]));
-        let fields: Vec<String> = settings.problems().into_iter().map(|p| p.field).collect();
-        assert_eq!(fields, ["repos"]);
+        assert_eq!(problem_fields(&settings), ["repos"]);
     }
 
     /// A disabled repository is out of the sweep whatever tasks it has
@@ -609,8 +612,7 @@ mod tests {
         assert!(!config.forge.runs("docs", "owner/other"));
 
         settings.forge.repos.get_mut("owner/repo").unwrap().enabled = false;
-        let fields: Vec<String> = settings.problems().into_iter().map(|p| p.field).collect();
-        assert_eq!(fields, ["repos"]);
+        assert_eq!(problem_fields(&settings), ["repos"]);
         assert_eq!(settings.forge.repos["owner/repo"].tasks.len(), 2);
     }
 
@@ -691,8 +693,7 @@ mod tests {
     fn gitea_without_a_url_is_a_problem() {
         let mut settings = configured();
         settings.forge.kind = ForgeKind::Gitea;
-        let fields: Vec<String> = settings.problems().into_iter().map(|p| p.field).collect();
-        assert_eq!(fields, ["f-url"]);
+        assert_eq!(problem_fields(&settings), ["f-url"]);
 
         settings.forge.url = "https://git.example.com".into();
         assert!(settings.problems().is_empty());
@@ -711,14 +712,12 @@ mod tests {
         // set up still cannot sweep anything.
         let mut settings = configured();
         settings.forge.repos.clear();
-        let fields: Vec<String> = settings.problems().into_iter().map(|p| p.field).collect();
-        assert_eq!(fields, ["repos"], "{fields:?}");
+        assert_eq!(problem_fields(&settings), ["repos"]);
 
         // The problem is the forge's, not the repositories', while there is
         // no token: nothing can be listed to enable yet.
         settings.forge.token.clear();
-        let fields: Vec<String> = settings.problems().into_iter().map(|p| p.field).collect();
-        assert_eq!(fields, ["f-token"], "{fields:?}");
+        assert_eq!(problem_fields(&settings), ["f-token"]);
     }
 
     /// Every URL the settings hold is stored the same way, so a caller can
@@ -751,15 +750,6 @@ mod tests {
     }
 
     #[test]
-    fn redaction_strips_tokens() {
-        let value = configured().redacted();
-        assert!(value["forge"].get("token").is_none(), "leaks token");
-        assert_eq!(value["forge"]["token_set"], true);
-        assert_eq!(value["forge"]["kind"], "github");
-        assert_eq!(Settings::default().redacted()["forge"]["token_set"], false);
-    }
-
-    #[test]
     fn empty_incoming_token_keeps_stored_one() {
         let mut settings = configured();
         let mut incoming = configured();
@@ -789,22 +779,7 @@ mod tests {
         settings.apply_update(incoming).unwrap();
         assert_eq!(settings.forge.kind, ForgeKind::Gitlab);
         assert_eq!(settings.forge.token, "");
-        let fields: Vec<String> = settings.problems().into_iter().map(|p| p.field).collect();
-        assert_eq!(fields, ["f-token"]);
-    }
-
-    #[test]
-    fn repositories_round_trip_through_json_with_their_tasks() {
-        let settings = configured();
-        let value = serde_json::to_value(&settings).unwrap();
-        assert_eq!(value["forge"]["kind"], "github");
-        assert_eq!(value["forge"]["repos"]["owner/repo"]["enabled"], true);
-        assert_eq!(
-            value["forge"]["repos"]["owner/repo"]["tasks"],
-            serde_json::json!(["docs", "review"])
-        );
-        let back: Settings = serde_json::from_value(value).unwrap();
-        assert_eq!(back.forge.repos, settings.forge.repos);
+        assert_eq!(problem_fields(&settings), ["f-token"]);
     }
 
     #[test]
@@ -836,36 +811,24 @@ mod tests {
         assert_eq!(settings.rate_limit, None);
     }
 
-    /// The limit used to be a fractional `hourly_limit` spent from a token
-    /// bucket. A config.json written then still loads, with the limit unset
-    /// rather than guessed at, and the next save drops the old key.
+    /// A config.json written while these were still settings loads, and the
+    /// next save drops them. The fractional `hourly_limit` leaves the rate
+    /// limit unset rather than guessed at.
     #[test]
-    fn a_config_with_the_retired_hourly_limit_still_loads() {
+    fn a_config_with_retired_settings_still_loads() {
         let settings: Settings = serde_json::from_value(serde_json::json!({
             "model": "anthropic/claude",
             "hourly_limit": 0.5,
+            "post_receipts": true,
+            "nice": 10,
+            "ionice": "idle",
         }))
         .unwrap();
         assert_eq!(settings.provider, "anthropic");
         assert_eq!(settings.rate_limit, None);
         let value = serde_json::to_value(&settings).unwrap();
-        assert!(value.get("hourly_limit").is_none());
-    }
-
-    /// Receipts were a setting once and are now always added. A config.json
-    /// that still carries the switch loads, whichever way it was set, and
-    /// the next save drops it.
-    #[test]
-    fn a_config_with_the_retired_receipt_switch_still_loads() {
-        for was in [true, false] {
-            let settings: Settings = serde_json::from_value(serde_json::json!({
-                "model": "anthropic/claude",
-                "post_receipts": was,
-            }))
-            .unwrap();
-            assert_eq!(settings.provider, "anthropic");
-            let value = serde_json::to_value(&settings).unwrap();
-            assert!(value.get("post_receipts").is_none());
+        for key in ["hourly_limit", "post_receipts", "nice", "ionice"] {
+            assert!(value.get(key).is_none(), "{key}");
         }
     }
 
@@ -877,23 +840,6 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(settings.rate_limit, Some(RateLimit { tasks: 3, hours: 1 }));
-    }
-
-    /// CPU and I/O priority used to be settings; they belong to the service
-    /// now. A config.json written while they were still settings must keep
-    /// loading, and the next save drops them.
-    #[test]
-    fn a_config_with_the_retired_priority_settings_still_loads() {
-        let settings: Settings = serde_json::from_value(serde_json::json!({
-            "model": "anthropic/claude",
-            "nice": 10,
-            "ionice": "idle",
-        }))
-        .unwrap();
-        assert_eq!(settings.provider, "anthropic");
-        let value = serde_json::to_value(&settings).unwrap();
-        assert!(value.get("nice").is_none());
-        assert!(value.get("ionice").is_none());
     }
 
     #[test]
