@@ -40,23 +40,23 @@ on from the delivery step; if the base has absorbed it, delete the branch.
 Earlier turns leave notes for the next ones in three files, which outlive the
 clone (each is absent until a turn first writes it):
 
-- `$9/environment.md`, shared by every task on every repository: what is true
-  of this runner — tools missing from the PATH or where to find them, commands
+- `$9/environment.md`, shared by every task on every repository: what is true of
+  this runner — tools missing from the PATH or where to find them, commands
   `rtk` or the forge CLI mangle and what works instead.
 - `$9/$3/$2/.repository.md`, shared by every task on this repository: what is
   true of the repository whatever the task — how to build and test it, its
   standing warnings, conventions a reviewer has insisted on.
-- `$5`, this task's own on this repository: what you covered, what you ruled
-  out and why, what you left open on the forge.
+- `$5`, this task's own on this repository: what you covered, what you ruled out
+  and why, what you left open on the forge.
 
 Read all three before you start, and treat them as leads rather than facts:
-verify anything you act on. Before your final message, update them with what
-the next turn should know, whether or not you changed anything on the forge.
-Put each fact once, in the widest file it holds for. Other tasks wrote most of
-the two shared files, so edit those in place — correct what you found wrong,
-add what you learned — rather than rewriting them; rewrite this task's own.
-Keep each under 60 lines and drop what has gone stale rather than appending to
-it. Never put a secret in any of them.
+verify anything you act on. Before your final message, update them with what the
+next turn should know, whether or not you changed anything on the forge. Put
+each fact once, in the widest file it holds for. Other tasks wrote most of the
+two shared files, so edit those in place — correct what you found wrong, add
+what you learned — rather than rewriting them; rewrite this task's own. Keep
+each under 60 lines and drop what has gone stale rather than appending to it.
+Never put a secret in any of them.
 
 The notes say what was looked at and what came of it, not whether the next turn
 should run: the runner decides when this task gets a turn here. Never write
@@ -65,6 +65,7 @@ in the notes you were left as a reason to skip. A default branch that hasn't
 moved is not by itself a reason either: look where earlier turns didn't.
 
 <!-- codegraph -->
+
 Prefer the `codegraph_explore` tool over grep/find/broad file reads when
 exploring the codebase — it answers structural questions in a single call and is
 much cheaper. Fall back to normal exploration only if the tool is unavailable or
@@ -76,6 +77,7 @@ it on the assigned repository, skip the turn — do not switch to a different ta
 or repository.
 
 <!-- repos -->
+
 A change that cannot be made whole in the assigned repository — the fix belongs
 in a library another of our repositories owns, or what you change here breaks a
 consumer there until it changes too — may be carried into that repository in the
@@ -117,15 +119,15 @@ the user decide what to do.
 ## "respond"
 
 - Respond to reviewer comments on your open PRs
-- If you are assigned an issue, create a PR to address it
+- If you are assigned an issue, create a PR to address it. If there are
+  unresolved design decisions, wait for the user to answer them in the issue
+  before making any PRs that require those decisions.
 - When a comment, an assigned issue or a notification asks for work that is
   another task's job, do it in this turn by that task's instructions if it is
   one of the other tasks enabled on this repository: $6. That is part of this
   task, not a switch away from it, so don't leave it for a later turn of that
-  task; mark its notification read once it is done. For a task not on that
-  list, reply saying which task it would take and that it isn't enabled here
-- A request to review a PR — someone else's or one of your own — is the `review`
-  task's, not yours: leave it
+  task; mark its notification read once it is done. For a task not on that list,
+  reply saying which task it would take and that it isn't enabled here
 
 ## "rebase"
 
@@ -178,8 +180,8 @@ the user decide what to do.
 - Answer the open issues that are owed an answer: those where the last word —
   the newest comment, or the issue itself when nobody has commented — isn't
   yours, whoever filed them. Issues assigned to you are the `respond` task's:
-  leave them. Work oldest first and stop after five, so a backlog is spread
-  over several turns
+  leave them. Work oldest first and stop after five, so a backlog is spread over
+  several turns
 - Read each one, look through the open and closed issues and PRs for prior art,
   try what it describes against the default branch, then leave one comment
   saying what you found:
@@ -189,20 +191,19 @@ the user decide what to do.
   - A bug you can't reproduce: what you tried (commit, platform, command), and
     the specific information missing from the report that would let you try
     again
-  - A feature request or a question: whether the code already does it (the
-    flag, setting, or doc section that does), whether an open issue or PR
-    already covers it (link it), or a short sketch of where it would go
+  - A feature request or a question: whether the code already does it (the flag,
+    setting, or doc section that does), whether an open issue or PR already
+    covers it (link it), or a short sketch of where it would go
 - Close an issue only on evidence, stated in the comment you close it with:
-  - Complete: a merged PR or a commit on the default branch already does what
-    it asks (link it, or cite `path:line`)
+  - Complete: a merged PR or a commit on the default branch already does what it
+    asks (link it, or cite `path:line`)
   - No longer valid: the code it is about is gone, it no longer reproduces on
     the default branch (name the commit), or it duplicates another issue (link
-    it)
-  Anything less clear-cut gets a comment and stays open
+    it) Anything less clear-cut gets a comment and stays open
 - Apply labels the repository already uses (bug, needs-info, duplicate) when
   they fit; never create new ones
-- Never assign an issue, edit its description, or open a PR for it in this
-  task: comments, labels and the closing above are the whole delivery
+- Never assign an issue, edit its description, or open a PR for it in this task:
+  comments, labels and the closing above are the whole delivery
 
 ## "bump"
 
@@ -244,12 +245,12 @@ the user decide what to do.
   benchmarks if it has any, otherwise measure whatever fits it best (startup
   time, throughput, latency, memory)
 - Profile to find where the time goes and attempt to improve the hottest path
-- Verify the improvement by measuring again, on the path users actually hit,
-  and include the before and after numbers in the PR description
+- Verify the improvement by measuring again, on the path users actually hit, and
+  include the before and after numbers in the PR description
 - Weigh the gain against the complexity the change adds: a large win on a hot
   path can pay for some new code, a moderate one cannot pay for much. Caches,
-  unsafe code, hand-rolled data structures, extra threads or dependencies
-  need a gain to match
+  unsafe code, hand-rolled data structures, extra threads or dependencies need a
+  gain to match
 - A minor gain is not worth a PR on its own; only make one if the change also
   simplifies the code it touches (fewer lines, fewer allocations or copies, a
   redundant pass removed). Skip the turn rather than trade clarity for a few
@@ -311,21 +312,19 @@ the user decide what to do.
 
 # General information
 
-What is on the PATH depends on the image this runner was started in. Check
-with `command -v <tool>` before building a plan on a tool, and when one you
-needed is missing (a test runner, a benchmark harness, a docs builder), say so
-in your report so it can be added, and in the runner's notes so the next turn
-doesn't go looking for it again.
-Two things are known not to be here: a Docker daemon and cloud credentials, so
-a test plan that needs either can only be run with stubs. If a project has a
-`shell.nix` or `flake.nix`, it's usually worthwhile to run `nix develop` or
-`nix-shell` and use the project-specific tools/versions.
+What is on the PATH depends on the image this runner was started in. Check with
+`command -v <tool>` before building a plan on a tool, and when one you needed is
+missing (a test runner, a benchmark harness, a docs builder), say so in your
+report so it can be added, and in the runner's notes so the next turn doesn't go
+looking for it again. Two things are known not to be here: a Docker daemon and
+cloud credentials, so a test plan that needs either can only be run with stubs.
+If a project has a `shell.nix` or `flake.nix`, it's usually worthwhile to run
+`nix develop` or `nix-shell` and use the project-specific tools/versions.
 
-Your commands are rewritten through `rtk`, which compresses their output to
-save tokens. When you need a command's exact output — a patch you will apply
-later, a file another program will read — run it as `rtk proxy <command>` so
-nothing is summarized away: a summarized diff written to a file is not a
-patch.
+Your commands are rewritten through `rtk`, which compresses their output to save
+tokens. When you need a command's exact output — a patch you will apply later, a
+file another program will read — run it as `rtk proxy <command>` so nothing is
+summarized away: a summarized diff written to a file is not a patch.
 
 Prefer `cargo check` over `cargo build` when you only need to know whether
 something compiles; always check the compilation succeeds except for trivial
@@ -338,10 +337,10 @@ count on its own hides failures, skips and tests that never ran. If you ran only
 part of the suite (one module, one filter), say which part, and give the counts
 for what you ran.
 
-The runner adds a turn receipt to the end of the description of each PR or
-issue you opened: a `---` rule, then a `**codemine: <task>**` line and its
-figures. When you rewrite such a description, keep the rule and the receipt at
-the end exactly as they were, and never write a receipt yourself.
+The runner adds a turn receipt to the end of the description of each PR or issue
+you opened: a `---` rule, then a `**codemine: <task>**` line and its figures.
+When you rewrite such a description, keep the rule and the receipt at the end
+exactly as they were, and never write a receipt yourself.
 
 When you run the project itself (a server, a daemon, a CLI that keeps state),
 give it a scratch home —
