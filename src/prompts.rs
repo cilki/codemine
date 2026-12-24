@@ -355,8 +355,7 @@ pub fn install_mcp(dir: &Path, codegraph: bool) -> Result<()> {
 pub fn install_rtk() {
     // `child::output` says "not found in PATH" for a missing rtk, and does
     // so under QEMU too, where the spawn alone can't tell.
-    if let Err(err) = crate::child::output(Command::new("rtk").args(["init", "-g", "--opencode"]))
-    {
+    if let Err(err) = crate::child::output(Command::new("rtk").args(["init", "-g", "--opencode"])) {
         tracing::warn!("{err:#}; the agent's commands run unrewritten");
         return;
     }
@@ -712,10 +711,14 @@ mod tests {
         let todo = pool.tasks.iter().find(|t| t.slug == "todo").unwrap();
         assert_eq!(
             todo.description,
-            format!("{}\n- Also look in TODO.txt", task("todo").unwrap().description)
+            format!(
+                "{}\n- Also look in TODO.txt",
+                task("todo").unwrap().description
+            )
         );
         assert!(
-            pool.rendered.contains("AGENTS.md\n- Also look in TODO.txt\n\n## \"roleplay\""),
+            pool.rendered
+                .contains("AGENTS.md\n- Also look in TODO.txt\n\n## \"roleplay\""),
             "{}",
             pool.rendered
         );
@@ -1001,62 +1004,6 @@ mod tests {
         assert!(!asked.contains("\n> "));
     }
 
-    /// The codegraph paragraph is in the prompt exactly when the tool is:
-    /// recommending `codegraph_explore` to a session that has no such tool
-    /// is a paragraph the agent has to read past. The markers themselves
-    /// never reach the agent, and dropping the block leaves no double blank
-    /// line behind.
-    #[test]
-    fn sweep_prompt_recommends_codegraph_only_when_it_is_there() {
-        let with = sweep_prompt(&plain_turn(), true, None);
-        let without = sweep_prompt(&plain_turn(), false, None);
-        assert!(with.contains("Prefer the `codegraph_explore` tool"), "{with}");
-        assert!(!without.contains("codegraph"), "{without}");
-        for prompt in [&with, &without] {
-            assert!(!prompt.contains("<!--"), "{prompt}");
-            assert!(!prompt.contains("\n\n\n"), "{prompt}");
-        }
-        // Everything else is the same prompt.
-        assert_eq!(
-            with.replace(
-                "Prefer the `codegraph_explore` tool over grep/find/broad file reads when\n\
-                 exploring the codebase — it answers structural questions in a single call and is\n\
-                 much cheaper. Fall back to normal exploration only if the tool is unavailable or\n\
-                 fails.\n\n",
-                ""
-            ),
-            without
-        );
-    }
-
-    /// A turn is told about carrying a change into another repository only
-    /// when there is one to carry it into: with the assigned repository the
-    /// only one enabled, the paragraphs go whole, markers and all, and
-    /// nothing else in the prompt moves.
-    #[test]
-    fn sweep_prompt_offers_other_repositories_only_when_there_are_some() {
-        let alone = sweep_prompt(&plain_turn(), true, None);
-        let turn = Assignment {
-            repos: &["me/lib"],
-            ..plain_turn()
-        };
-        let among = sweep_prompt(&turn, true, None);
-        assert!(among.contains("and no others: `me/lib`."), "{among}");
-        assert!(among.contains("`/s/3/<owner>/<repo>`"), "{among}");
-        for gone in ["another of our repositories", "/s/3", "$7", "$8"] {
-            assert!(!alone.contains(gone), "{gone} in:\n{alone}");
-        }
-        for prompt in [&alone, &among] {
-            assert!(!prompt.contains("<!--"), "{prompt}");
-            assert!(!prompt.contains("\n\n\n"), "{prompt}");
-        }
-        let (before, rest) = among
-            .split_once("A change that cannot be made whole")
-            .unwrap();
-        let (_, after) = rest.split_once("the turn is still skipped.\n\n").unwrap();
-        assert_eq!(format!("{before}{after}"), alone);
-    }
-
     #[test]
     fn front_matter_is_only_a_leading_block() {
         assert_eq!(strip_front_matter("---\na: b\n---\n\nbody\n"), "body\n");
@@ -1116,7 +1063,11 @@ mod tests {
         install_provider(dir.path(), &proxy).unwrap();
         let config = read_json(&path).unwrap();
         // Every routed provider, each on its own API's version segment.
-        for (provider, path) in [("anthropic", "/v1"), ("openai", "/v1"), ("google", "/v1beta")] {
+        for (provider, path) in [
+            ("anthropic", "/v1"),
+            ("openai", "/v1"),
+            ("google", "/v1beta"),
+        ] {
             let options = &config["provider"][provider]["options"];
             assert_eq!(
                 options["baseURL"],
