@@ -6,33 +6,113 @@
 //! way — a build dying with "No space left on device", a log or a store that
 //! can't be written — rather than the runner saying once what is wrong.
 //!
-//! So before each turn the main loop asks [`guard`]: below [`MIN_FREE_GIB`],
-//! it reclaims what the runner's own clones hold, cheapest to rebuild
-//! first, and holds turns with a [`Problem`] if that isn't enough. Nothing
-//! runs in the clones meanwhile: turns are serial, and the guard runs between
-//! them.
+//! So [`check`] keeps [`MIN_FREE_GIB`] free: below it, everything no running
+//! turn is using goes. A thread of its own asks every [`POLL`], since it is
+//! during a turn that a build fills the disk, and the main loop asks before
+//! each turn, holding turns with a [`Problem`] if clearing wasn't enough. A
+//! turn keeps its own directories out of it with a [`Lease`].
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use tracing::{debug, info, warn};
 
 use crate::config::{Forge, ForgeKind};
-use crate::settings::Problem;
+use crate::settings::{Problem, SharedSettings};
 
 const GIB: u64 = 1 << 30;
 
 /// The free space, in GiB, the runner keeps on the workspace's filesystem.
 /// Fixed rather than a setting: below it, clearing build caches is always
 /// the right call, and above it nothing is touched.
-pub const MIN_FREE_GIB: u64 = 5;
+const MIN_FREE_GIB: u64 = 5;
+
+/// How often the monitor reads the free space. A build writes gigabytes in a
+/// minute or two, and a reading is one system call.
+const POLL: Duration = Duration::from_secs(15);
+
+/// How long the monitor waits after a pass that ended still short: the idle
+/// caches are gone by then, and another pass would only log so again.
+const SHORT_POLL: Duration = Duration::from_secs(300);
+
+/// The directories running turns are working in, which nothing is cleared
+/// from. Locked for the whole of a [`check`], so a turn that starts during
+/// one waits for it instead of having its clone cleared under it.
+#[derive(Clone, Default)]
+pub struct InUse(Arc<Mutex<Vec<PathBuf>>>);
+
+impl InUse {
+    /// Keep `dirs` from being cleared until the lease is dropped.
+    pub fn lease(&self, dirs: Vec<PathBuf>) -> Lease {
+        crate::sync::lock(&self.0).extend(dirs.iter().cloned());
+        Lease {
+            in_use: self.clone(),
+            dirs,
+        }
+    }
+}
+
+/// A running turn's hold on its directories — see [`InUse::lease`].
+pub struct Lease {
+    in_use: InUse,
+    dirs: Vec<PathBuf>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        crate::sync::lock(&self.in_use.0).retain(|dir| !self.dirs.contains(dir));
+    }
+}
+
+/// Start the monitor thread. It reads the settings fresh every time, so a
+/// repository just disabled has its clone counted as dead.
+pub fn spawn(workspace: PathBuf, store: SharedSettings, in_use: InUse) -> Result<()> {
+    std::thread::Builder::new()
+        .name("disk".into())
+        .spawn(move || {
+            loop {
+                let short = store
+                    .snapshot()
+                    .0
+                    .runtime_forge()
+                    .and_then(|forge| check(&workspace, &forge, &in_use));
+                std::thread::sleep(match short {
+                    Some(problem) => {
+                        warn!("{}", problem.message);
+                        SHORT_POLL
+                    }
+                    None => POLL,
+                });
+            }
+        })?;
+    Ok(())
+}
+
+/// Clear what no running turn is using if the workspace's filesystem is
+/// below the floor, or say why turns can't run if that wasn't enough.
+pub fn check(workspace: &Path, forge: &Forge, in_use: &InUse) -> Option<Problem> {
+    let in_use = crate::sync::lock(&in_use.0);
+    guard(
+        MIN_FREE_GIB,
+        || {
+            plan(
+                clones(workspace, forge),
+                subdirs(&workspace.join(crate::workspace::SCRATCH)),
+                &in_use,
+            )
+        },
+        || free_bytes(workspace),
+        |step| reclaim(workspace, step),
+    )
+}
 
 /// Bytes an unprivileged writer may still use on the filesystem holding
 /// `path` — the root reserve left out, since the runner can't use it either.
 /// None when the filesystem can't be asked, which the guard doesn't treat
 /// as full.
-pub fn free_bytes(path: &Path) -> Option<u64> {
+fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -48,18 +128,16 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 
 /// A repository clone found under `<workspace>/<forge>/<owner>/<repo>`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Clone {
-    pub dir: PathBuf,
+struct Clone {
+    dir: PathBuf,
     /// Whether a turn may still be drawn on it: its forge is the configured
     /// one and its repository is enabled there.
-    pub enabled: bool,
-    /// When a turn last prepared it, as near as the filesystem says.
-    pub used: SystemTime,
+    enabled: bool,
 }
 
-/// One way of getting space back, in the order [`plan`] lists them.
+/// One way of getting space back.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Step {
+enum Step {
     /// A whole directory nothing will be drawn on again: a clone of a
     /// repository no longer enabled, or a turn's leftover scratch clones.
     Remove(PathBuf),
@@ -68,29 +146,26 @@ pub enum Step {
     CleanIgnored(PathBuf),
 }
 
-/// What to reclaim, in order of how cheap it is to get back: the leftover
-/// `scratch` directory and the clones no turn will be drawn on, which cost
-/// nothing; then the build caches of the rest, least recently used first,
-/// which cost a rebuild the next time a turn lands there.
-pub fn plan(mut clones: Vec<Clone>, scratch: Option<PathBuf>) -> Vec<Step> {
-    clones.sort_by_key(|clone| clone.used);
-    let (enabled, disabled): (Vec<_>, Vec<_>) = clones.into_iter().partition(|c| c.enabled);
+/// What to reclaim: leftover `scratch` directories and the clones no turn
+/// will be drawn on whole, and the build caches of the rest. Whatever is
+/// `in_use` by a running turn is left out.
+fn plan(clones: Vec<Clone>, scratch: Vec<PathBuf>, in_use: &[PathBuf]) -> Vec<Step> {
+    let clones = clones.into_iter().map(|clone| match clone.enabled {
+        true => Step::CleanIgnored(clone.dir),
+        false => Step::Remove(clone.dir),
+    });
     scratch
         .into_iter()
-        .chain(disabled.into_iter().map(|clone| clone.dir))
         .map(Step::Remove)
-        .chain(
-            enabled
-                .into_iter()
-                .map(|clone| Step::CleanIgnored(clone.dir)),
-        )
+        .chain(clones)
+        .filter(|(Step::Remove(dir) | Step::CleanIgnored(dir))| !in_use.contains(dir))
         .collect()
 }
 
 /// Every clone in the workspace, whichever forge it was made for: a clone
 /// left from a forge the runner has since been pointed away from is as dead
 /// as one of a disabled repository.
-pub fn clones(workspace: &Path, forge: &Forge) -> Vec<Clone> {
+fn clones(workspace: &Path, forge: &Forge) -> Vec<Clone> {
     let mut found = Vec::new();
     for kind in ForgeKind::ALL {
         for owner in subdirs(&workspace.join(kind.name())) {
@@ -103,14 +178,7 @@ pub fn clones(workspace: &Path, forge: &Forge) -> Vec<Clone> {
                 };
                 let enabled =
                     kind == forge.kind && forge.repos.contains_key(&format!("{owner}/{repo}"));
-                // The index is rewritten by every checkout and reset, so it
-                // dates the last turn that prepared the clone; the directory
-                // stands in for a clone that has none.
-                let used = [dir.join(".git/index"), dir.clone()]
-                    .iter()
-                    .find_map(|path| path.metadata().and_then(|m| m.modified()).ok())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                found.push(Clone { dir, enabled, used });
+                found.push(Clone { dir, enabled });
             }
         }
     }
@@ -130,14 +198,15 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Keep at least `min_free_gib` GiB free on the workspace's filesystem
-/// ([`MIN_FREE_GIB`] outside tests), or say why turns can't run. `free` reads
-/// the free space and `run` carries out a step, both injected so the decision
-/// can be tested without a full disk. Free space is re-read after every step,
-/// and reclaiming stops as soon as it is back above the floor. An unreadable
-/// reading lets turns run: the guard is there to explain a full disk, not to
-/// hold turns on a guess.
-pub fn guard(
+/// Below `min_free_gib` GiB free on the workspace's filesystem
+/// ([`MIN_FREE_GIB`] outside tests), take every step, and say why turns can't
+/// run if it is still short. All of them rather than just enough to get back
+/// above the floor: stopping there leaves the disk one build away from full.
+/// `free` reads the free space and `run` carries out a step, both injected so
+/// the decision can be tested without a full disk. An unreadable reading lets
+/// turns run: the guard is there to explain a full disk, not to hold turns on
+/// a guess.
+fn guard(
     min_free_gib: u64,
     steps: impl FnOnce() -> Vec<Step>,
     mut free: impl FnMut() -> Option<u64>,
@@ -168,24 +237,25 @@ pub fn guard(
             debug!("{what} {}, freeing nothing", dir.display());
         }
         available = now;
-        if available >= floor {
-            return None;
-        }
+    }
+    if available >= floor {
+        return None;
     }
     // No settings field fixes this, so the blocker is tied to none.
     Some(Problem::new(
         "",
         format!(
             "the workspace has {} free, below the {min_free_gib} GiB floor, even with \
-             every clone's build caches cleared; free up space on its disk (tool caches \
-             such as ~/.cargo or the nix store are not the runner's to clear)",
+             every idle clone's build caches cleared; free up space on its disk (tool \
+             caches such as ~/.cargo or the nix store, and what turns left in /tmp and \
+             /var/tmp, are not cleared by the runner)",
             gib(available)
         ),
     ))
 }
 
 /// Carry out one step against the real workspace.
-pub fn reclaim(workspace: &Path, step: &Step) -> Result<()> {
+fn reclaim(workspace: &Path, step: &Step) -> Result<()> {
     match step {
         Step::Remove(dir) => std::fs::remove_dir_all(dir)
             .map_err(|err| anyhow::anyhow!("failed to remove {}: {err}", dir.display())),
@@ -201,42 +271,51 @@ fn gib(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::time::Duration;
 
     use super::*;
 
-    fn clone(name: &str, enabled: bool, used: u64) -> Clone {
-        Clone {
-            dir: PathBuf::from(name),
-            enabled,
-            used: SystemTime::UNIX_EPOCH + Duration::from_secs(used),
-        }
-    }
-
-    /// Dead clones go before any build cache, and caches go least recently
-    /// used first, so the clone the runner is busiest in keeps its cache
-    /// longest.
+    /// A running turn's clone and scratch directory are left alone, and are
+    /// up for clearing again once its lease is gone.
     #[test]
-    fn the_plan_goes_from_free_to_rebuild_least_recent_first() {
-        let steps = plan(
-            vec![
-                clone("busy", true, 300),
-                clone("gone-new", false, 400),
-                clone("idle", true, 100),
-                clone("gone-old", false, 50),
-            ],
-            Some(PathBuf::from("scratch")),
-        );
+    fn the_plan_leaves_out_what_a_running_turn_uses() {
+        let planned = |in_use: &InUse| {
+            let clone = |name: &str, enabled| Clone {
+                dir: name.into(),
+                enabled,
+            };
+            plan(
+                vec![
+                    clone("busy", true),
+                    clone("idle", true),
+                    clone("disabled", false),
+                    clone("busy-disabled", false),
+                ],
+                vec!["scratch/1".into(), "scratch/2".into()],
+                &crate::sync::lock(&in_use.0),
+            )
+        };
+        let in_use = InUse::default();
+        let lease = in_use.lease(vec!["busy".into(), "scratch/2".into()]);
+        let other = in_use.lease(vec!["busy-disabled".into()]);
+        let idle = [
+            Step::Remove("scratch/1".into()),
+            Step::CleanIgnored("idle".into()),
+            Step::Remove("disabled".into()),
+        ];
+        assert_eq!(planned(&in_use), idle);
+        drop(lease);
         assert_eq!(
-            steps,
+            planned(&in_use),
             [
-                Step::Remove("scratch".into()),
-                Step::Remove("gone-old".into()),
-                Step::Remove("gone-new".into()),
-                Step::CleanIgnored("idle".into()),
+                Step::Remove("scratch/1".into()),
+                Step::Remove("scratch/2".into()),
                 Step::CleanIgnored("busy".into()),
+                Step::CleanIgnored("idle".into()),
+                Step::Remove("disabled".into()),
             ]
         );
+        drop(other);
+        assert_eq!(planned(&in_use).len(), 6);
     }
 
     fn steps() -> Vec<Step> {
@@ -271,13 +350,13 @@ mod tests {
         assert!(taken.is_empty());
     }
 
-    /// Reclaiming stops at the first step that gets back above the floor,
-    /// so the caches it doesn't need to clear are kept.
+    /// Every step is taken even once the floor is cleared, so the disk isn't
+    /// left just above it.
     #[test]
-    fn reclaiming_stops_once_above_the_floor() {
-        let (problem, taken) = simulate(5, 3, 1);
+    fn reclaiming_takes_every_step() {
+        let (problem, taken) = simulate(5, 4, 1);
         assert!(problem.is_none());
-        assert_eq!(taken, steps()[..2]);
+        assert_eq!(taken, steps());
     }
 
     /// With every step taken and still short, turns are held, with a

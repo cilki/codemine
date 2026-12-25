@@ -243,6 +243,7 @@ impl Turn<'_> {
 /// pair has already passed on, which the chooser is shown, and `weights`
 /// each pair's history; `ledger` is where what the turn delivered is kept.
 /// `plan` is what the chooser said that this pass and the next act on.
+/// `in_use` is where the turn marks its directories as not to be cleared.
 ///
 /// A turn asked for by name runs first. Otherwise the chooser picks the
 /// pair — see `chooser` — and is asked again while the turn runs, for the
@@ -256,6 +257,7 @@ pub fn run(
     marks: &probe::Marks,
     ledger: &Deliveries,
     weights: &Ledger,
+    in_use: &crate::disk::InUse,
     draw: Draw,
     plan: &mut chooser::Plan,
 ) -> Result<Report> {
@@ -375,6 +377,9 @@ pub fn run(
     );
     Status::update(status, |s| s.activity = turn.activity());
 
+    // Before the clone is touched, and until the turn is over: the disk
+    // monitor clears whatever isn't leased.
+    let _lease = in_use.lease(vec![turn.dir.clone(), turn.scratch.clone()]);
     // A failed preparation (deleted repository, network blip, ...) fails the
     // turn, not the runner.
     let prepared = workspace::prepare(&cfg.workspace, forge, repo, &turn.dir, &log);
