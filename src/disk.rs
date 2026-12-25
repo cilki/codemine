@@ -141,11 +141,11 @@ fn due(free: Option<u64>, since_last: Option<Duration>) -> Option<Pass> {
         .then_some(Pass::Old)
 }
 
-/// Bytes an unprivileged writer may still use on the filesystem holding
-/// `path` — the root reserve left out, since the runner can't use it either.
-/// None when the filesystem can't be asked, which the monitor doesn't treat
-/// as full.
-fn free_bytes(path: &Path) -> Option<u64> {
+/// The size of the filesystem holding `path`, and the bytes an unprivileged
+/// writer may still use on it — the root reserve left out, since the runner
+/// can't use it either. None when the filesystem can't be asked, which the
+/// monitor doesn't treat as full and the host panel shows as a dash.
+pub fn space(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -156,7 +156,17 @@ fn free_bytes(path: &Path) -> Option<u64> {
     }
     let stat = unsafe { stat.assume_init() };
     #[allow(clippy::unnecessary_cast)] // the field widths differ by platform
-    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+    let (block, blocks, free) = (
+        stat.f_frsize as u64,
+        stat.f_blocks as u64,
+        stat.f_bavail as u64,
+    );
+    Some((blocks * block, free * block))
+}
+
+/// The free half of [`space`], which is all the monitor goes by.
+fn free_bytes(path: &Path) -> Option<u64> {
+    space(path).map(|(_, free)| free)
 }
 
 /// Something that can be cleared.
@@ -510,8 +520,8 @@ mod tests {
     #[test]
     fn free_space_is_read_from_the_filesystem() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(free_bytes(dir.path()).is_some_and(|free| free > 0));
-        assert!(free_bytes(&dir.path().join("missing")).is_none());
+        assert!(space(dir.path()).is_some_and(|(total, free)| total >= free && free > 0));
+        assert!(space(&dir.path().join("missing")).is_none());
     }
 
     /// Clones are found under every forge's directory; only the configured

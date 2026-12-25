@@ -6,19 +6,17 @@
 //! web UI's single-threaded runtime — every open event stream takes one
 //! every two seconds — so time spent here is time the runtime can't answer
 //! a request in. Building sysinfo's view of a thing costs far more than
-//! re-reading it (enumerating every mount to measure one filesystem,
-//! walking `/sys/class/hwmon` to read one sensor), so each of those views is
-//! kept process wide and only the one figure the page shows is re-read.
+//! re-reading it (walking `/sys/class/hwmon` to read one sensor), so each
+//! of those views is kept process wide and only the one figure the page
+//! shows is re-read. The disk figures need no view at all: one `statvfs` of
+//! the workspace answers for the filesystem holding it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use sysinfo::{
-    Component, Components, CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, RefreshKind,
-    System,
-};
+use sysinfo::{Component, Components, CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 #[derive(Serialize)]
 pub struct Host {
@@ -43,7 +41,7 @@ pub struct Host {
 /// else is the host as a whole.
 pub fn snapshot(workspace: &Path) -> Host {
     let (cpu_usage, mem_total, mem_available) = cpu_and_memory();
-    let (disk_total, disk_available) = disk_info(workspace);
+    let (disk_total, disk_available) = crate::disk::space(workspace).unwrap_or_default();
     Host {
         hostname: System::host_name().unwrap_or_default(),
         ip: local_ip(),
@@ -58,7 +56,7 @@ pub fn snapshot(workspace: &Path) -> Host {
 }
 
 /// How long any of the sysinfo views below stands before it is built again,
-/// so a mount or a sensor that appears or disappears is still noticed.
+/// so a sensor that appears or disappears is still noticed.
 const LIST_TTL: Duration = Duration::from_secs(60);
 
 /// The source address of a would-be packet to a public host; connecting a
@@ -140,40 +138,33 @@ fn cpu_and_memory() -> (f32, u64, u64) {
 /// A sysinfo listing kept across calls, and which one entry of it the page
 /// is shown. Process wide like `SYSTEM`, and for the same reason: every open
 /// event stream asks for the same one figure on its own tick, and both
-/// halves of the work are wasted on repeat. Listing the mounts walks
-/// `/proc/mounts` and `statvfs`es every entry on it; listing the sensors
-/// walks `/sys/class/hwmon` and reads every one's name, label, and
-/// thresholds, and reading them all out costs a file read each — some of
-/// them, an NVMe drive's among them, served by the device rather than the
-/// kernel and slow in proportion. Only the chosen entry is ever re-read, so
-/// a host with thirty mounts or a dozen drive sensors costs no more than
-/// one with a single root and none.
-struct Listed<L, K> {
+/// halves of the work are wasted on repeat. Listing the sensors walks
+/// `/sys/class/hwmon` and reads every one's name, label, and thresholds,
+/// and reading them all out costs a file read each — some of them, an NVMe
+/// drive's among them, served by the device rather than the kernel and slow
+/// in proportion. Only the chosen entry is ever re-read, so a host with a
+/// dozen drive sensors costs no more than one with none.
+struct Listed<L> {
     list: L,
     /// Where in `list` the entry sits, settled when the list was built; None
     /// when nothing in it qualifies.
     chosen: Option<usize>,
-    /// What `chosen` was picked for, so an ask about something else — a
-    /// snapshot of a directory on another filesystem — isn't answered with
-    /// this one's entry.
-    key: K,
     /// When the list itself was built, as opposed to re-read.
     listed: Instant,
 }
 
 /// The listing in `slot` and the index of its chosen entry, re-reading that
 /// one entry in place while the list stands, and rebuilding the list —
-/// which carries its first reading already — once it has stood `LIST_TTL`
-/// or was built for another `key`. `build` is the listing and the pick made
-/// off it; None from it, or no entry chosen, is None here.
-fn chosen<L, K: PartialEq>(
-    slot: &mut Option<Listed<L, K>>,
-    key: K,
+/// which carries its first reading already — once it has stood `LIST_TTL`.
+/// `build` is the listing and the pick made off it; None from it, or no
+/// entry chosen, is None here.
+fn chosen<L>(
+    slot: &mut Option<Listed<L>>,
     build: impl FnOnce() -> Option<(L, Option<usize>)>,
     reread: impl FnOnce(&mut L, usize),
 ) -> Option<(&L, usize)> {
     match slot {
-        Some(listed) if listed.listed.elapsed() < LIST_TTL && listed.key == key => {
+        Some(listed) if listed.listed.elapsed() < LIST_TTL => {
             if let Some(index) = listed.chosen {
                 reread(&mut listed.list, index);
             }
@@ -183,7 +174,6 @@ fn chosen<L, K: PartialEq>(
             *slot = Some(Listed {
                 list,
                 chosen,
-                key,
                 listed: Instant::now(),
             });
         }
@@ -192,45 +182,8 @@ fn chosen<L, K: PartialEq>(
     Some((&listed.list, listed.chosen?))
 }
 
-/// The host's mounts, and which of them holds the workspace.
-static DISKS: Mutex<Option<Listed<Disks, PathBuf>>> = Mutex::new(None);
-
-/// Size and free space of the filesystem `path` lives on, in bytes — the
-/// mount closest to it, since every ancestor's filesystem also "holds" it.
-/// The free figure is what an unprivileged writer may actually use, so it
-/// leaves out the root reserve.
-fn disk_info(path: &Path) -> (u64, u64) {
-    let storage = DiskRefreshKind::nothing().with_storage();
-    let mut cached = crate::sync::lock(&DISKS);
-    chosen(
-        &mut cached,
-        path.to_path_buf(),
-        || {
-            let disks = Disks::new_with_refreshed_list_specifics(storage).ok()?;
-            let chosen = choose_mount(&disks, path);
-            Some((disks, chosen))
-        },
-        |disks, index| {
-            disks[index].refresh_specifics(storage);
-        },
-    )
-    .map(|(disks, index)| (disks[index].total_space(), disks[index].available_space()))
-    .unwrap_or((0, 0))
-}
-
-/// Which of the host's mounts holds `path`: the one closest to it, since
-/// every ancestor's filesystem also "holds" it.
-fn choose_mount(disks: &Disks, path: &Path) -> Option<usize> {
-    disks
-        .iter()
-        .enumerate()
-        .filter(|(_, disk)| path.starts_with(disk.mount_point()))
-        .max_by_key(|(_, disk)| disk.mount_point().as_os_str().len())
-        .map(|(index, _)| index)
-}
-
 /// The host's sensors, and which of them speaks for the CPU.
-static SENSORS: Mutex<Option<Listed<Components, ()>>> = Mutex::new(None);
+static SENSORS: Mutex<Option<Listed<Components>>> = Mutex::new(None);
 
 /// The CPU's temperature in degrees Celsius; None when the host exposes no
 /// sensor to read it from.
@@ -238,7 +191,6 @@ fn cpu_temp() -> Option<f32> {
     let mut cached = crate::sync::lock(&SENSORS);
     let (components, index) = chosen(
         &mut cached,
-        (),
         || {
             let components = Components::new_with_refreshed_list().ok()?;
             let chosen = choose_sensor(&components);
@@ -311,54 +263,5 @@ mod tests {
             remembered.map(Component::label),
             "the remembered sensor is not the one a full scan picks"
         );
-    }
-
-    /// The same contract for the mount list: measuring the one remembered
-    /// mount has to answer what enumerating every mount does, since the full
-    /// enumeration is what the page was shown before. And the memo is keyed
-    /// on the path it chose for, so a second directory on a different
-    /// filesystem is not answered with the first one's figures.
-    #[test]
-    fn the_remembered_mount_answers_like_a_full_scan() {
-        let all =
-            Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing().with_storage())
-                .expect("sysinfo supports Linux");
-        let scan = |path: &Path| {
-            choose_mount(&all, path)
-                .map(|at| {
-                    let disk = &all[at];
-                    (disk.total_space(), disk.available_space())
-                })
-                .unwrap_or((0, 0))
-        };
-
-        // Twice, so the second reading goes through the remembered list
-        // rather than building one. Total size can't move; the free figure
-        // is live, so it is only required to stay on the same filesystem,
-        // which a different mount would not.
-        let root = Path::new("/");
-        let (total, free) = disk_info(root);
-        assert_eq!(total, scan(root).0);
-        assert_eq!(disk_info(root).0, total);
-        assert!(
-            free.abs_diff(scan(root).1) < total / 100 + 1,
-            "free space moved from {} to {free}",
-            scan(root).1
-        );
-
-        // A path under /proc may belong to no listed mount (sysinfo leaves
-        // the pseudo-filesystems out), or fall through to / on a host where
-        // /proc isn't listed as its own mount; whatever it resolves to, the
-        // remembered answer has to be its own. Free space is live, so it
-        // gets the same tolerance as above.
-        let other = Path::new("/proc/self");
-        let (other_total, other_free) = disk_info(other);
-        let (scan_total, scan_free) = scan(other);
-        assert_eq!(other_total, scan_total);
-        assert!(
-            other_free.abs_diff(scan_free) < scan_total / 100 + 1,
-            "free space moved from {scan_free} to {other_free}"
-        );
-        assert_eq!(disk_info(root).0, total, "the first path still answers");
     }
 }
