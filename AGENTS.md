@@ -16,17 +16,24 @@ mid-window doesn't hand out a fresh set of N tasks. It is rewritten after each
 turn; a file that can't be read is logged and started over. At startup, logs
 no kept turn points at (a turn the process died during, say) are deleted.
 
-Clones keep their build caches (ignored files) between turns. Every 15 seconds,
-during turns too, and before each turn, the runner checks that the workspace's
-filesystem has at least 5 GiB free (a fixed floor, not a setting). Below that
-it clears everything no running turn is using: leftover `scratch/`
-directories, clones of repositories that are no longer enabled (or that belong
-to another forge), and the ignored files of all the other clones. The running
-turn's clone and scratch directory are left alone, and the codegraph index of
-an enabled repository is never deleted. If that isn't enough, no new turn
-starts until space is freed by hand, and the monitor looks again every five
-minutes. Nothing outside the workspace is cleared, `/tmp` and `/var/tmp`
-included.
+Clones keep their build caches (ignored files) between turns. A background
+thread clears what turns leave behind, during turns too:
+
+- Once an hour, whatever has gone unused for 3 days, however much space is
+  free: the ignored files of clones, whole clones of repositories that are no
+  longer enabled (or that belong to another forge), leftover `scratch/`
+  directories, and each file or directory in `/tmp/opencode` (`$TMPDIR`'s, if
+  set) and `/var/tmp/opencode`.
+- When the workspace's filesystem has less than 5 GiB free, which is checked
+  every 15 seconds, all of that whatever its age. If that isn't enough it
+  tries again every five minutes. Turns still start.
+
+Both figures are fixed, not settings. A running turn's clone and scratch
+directory are left alone, and so is anything in the temporary directories that
+changed since it began; a tool an earlier turn left there can go while it runs
+if space is low. An entry with something mounted in it is never removed, nor
+is the codegraph index of an enabled repository. The temporary directories are
+shared with any other opencode the same user runs on the host.
 
 Each clone is indexed with codegraph before its turn, unless it has more than
 20,000 tracked files: past that the index costs more than it saves. A sync that

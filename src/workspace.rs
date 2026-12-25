@@ -453,7 +453,7 @@ fn reclone(workspace: &Path, url: &str, dir: &Path, log: &File) -> Result<()> {
 /// Bring an existing clone back to a current default branch, whatever state
 /// the previous turn left it in. Ignored files (build caches) survive until
 /// the next restart, which clears every clone — see [`clear_clones`] — or
-/// until the disk runs low, when [`clean_ignored`] clears them.
+/// until they are old or the disk runs low, when [`clean_ignored`] clears them.
 fn update(workspace: &Path, url: &str, dir: &Path, log: &File) -> Result<()> {
     // Before any git that would act on it: the config is the agent's to
     // write and git reads it as code.
@@ -742,7 +742,7 @@ pub fn clear_clones(workspace: &Path) -> Result<()> {
 }
 
 /// Delete the ignored files of the clone at `dir` — its build caches, which
-/// the next turn there rebuilds — for the disk-space guard (`crate::disk`).
+/// the next turn there rebuilds — for the disk monitor (`crate::disk`).
 /// The codegraph index is kept whether or not the repository ignores it: it
 /// is no build output, and rebuilding it is the slowest part of a first turn.
 /// Tracked files and untracked ones that aren't ignored are left alone. Run
@@ -1285,7 +1285,7 @@ mod tests {
         assert_eq!(clear_notes(ws).unwrap(), 0);
     }
 
-    /// What the disk-space guard clears out of a clone: its ignored build
+    /// What the disk monitor clears out of a clone: its ignored build
     /// output, and nothing else — not tracked files, not untracked ones the
     /// agent may still want, and not the codegraph index, whether the
     /// repository ignores `.codegraph/` whole or only its database.

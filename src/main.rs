@@ -156,8 +156,8 @@ fn main() -> Result<()> {
     // someone waiting justifies a turn.
     events::spawn(store.clone(), pending.clone())?;
 
-    // Clear idle clones' build caches when the disk runs low, during turns
-    // too; each turn marks the directories it is using.
+    // Clear what turns left on the disk once it is old, or sooner when space
+    // runs low, during turns too; each turn marks the directories it is using.
     let in_use = disk::InUse::default();
     disk::spawn(cli.workspace.clone(), store.clone(), in_use.clone())?;
 
@@ -228,17 +228,6 @@ fn main() -> Result<()> {
                 continue;
             }
         };
-        // A full disk fails every turn in a way of its own, so it is caught
-        // here instead: turns are held if clearing the idle clones, which the
-        // monitor does while a turn runs, isn't enough.
-        if let Some(problem) = disk::check(&cli.workspace, &cfg.forge, &in_use) {
-            report_blocker(&cli, &mut blocked, &status, vec![problem])?;
-            // Re-asked on a slow beat: every pass under the floor clears the
-            // clones' caches again. Cut short by an edit, so a repository
-            // just disabled has its clone reclaimed at once.
-            wait(DISK_RETRY, 5, edited);
-            continue;
-        }
         // Queued once there is a forge to queue it on, and taken by the pick
         // ahead of anything else.
         if let Some((task, repo)) = run.take() {
@@ -429,10 +418,6 @@ fn main() -> Result<()> {
 /// from running. The web UI is how those get fixed, so this is also how long
 /// a fix takes to be noticed.
 const UNCONFIGURED_RETRY: Duration = Duration::from_secs(5);
-
-/// How long the loop waits before asking again about a disk that is still
-/// short of the floor after reclaiming, in seconds.
-const DISK_RETRY: u64 = 300;
 
 /// How long the loop waits before re-asking the forge for its repository
 /// listing when not one enabled repository came back. Longer than

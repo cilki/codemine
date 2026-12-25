@@ -354,3 +354,8 @@ startup breaks the sessions that come after yours.
 nothing placed there can run: not a script, not a virtualenv's interpreter, not
 a stub binary. Put anything executable under `/var/tmp/opencode` instead, and
 don't spend a turn rediscovering this.
+
+The runner deletes whatever in `/tmp/opencode` and `/var/tmp/opencode` hasn't
+changed for 3 days, and sooner when the disk is short of space. Don't count on a
+later turn finding what you leave there, and delete your own large files when
+you are done with them.

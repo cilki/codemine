@@ -917,7 +917,7 @@ mod tests {
         }
         // Everything after the front matter survives, task sections included.
         assert!(prompt.contains("## \"rebase\""));
-        assert!(prompt.ends_with("rediscovering this.\n"));
+        assert!(prompt.ends_with("you are done with them.\n"));
     }
 
     /// A `respond` turn is told which other ticked tasks it may take on:
