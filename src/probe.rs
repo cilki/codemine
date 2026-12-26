@@ -18,9 +18,8 @@
 //! the chooser compares with each pair's last turn in the ledger: nothing
 //! about it needs remembering here.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
@@ -28,7 +27,10 @@ use tracing::warn;
 
 use crate::config::{Forge, ForgeKind};
 use crate::events::{Subject, Thread};
-use crate::precheck::{conflicting_prs, review_requests};
+use crate::precheck::{
+    conflicting_prs, head_moved, last_word, open_issues, open_prs, review_requests,
+    untriaged_issues,
+};
 
 /// What each pair has passed on, and who had the last word on each issue,
 /// for the life of the process.
@@ -141,33 +143,13 @@ impl State {
     }
 }
 
-/// One repository's item keys, as `precheck::conflicting_prs`,
-/// `precheck::review_requests` and `precheck::untriaged_issues` spell them.
-type Keys = Vec<String>;
-
-/// One page of a repository's open PRs, as `precheck::open_prs` fetched it,
-/// shared rather than copied out to each set of keys read off it.
-type OpenPrs = Rc<Vec<serde_json::Value>>;
-
-/// What the forge shows at one reading: its notification feed, and per
-/// repository the open-PR listing with the conflicting PRs and pending
-/// review requests read off it, the issues owed an answer, and when the
-/// default branch last moved. Each is fetched at most once and answers for
-/// everything the reading asks after it. A probe lives for one reading on
-/// one thread, and a reading is over one forge.
+/// What the forge shows at one reading. A probe lives for one reading on one
+/// thread, and a reading is over one forge.
 pub struct Probe<'a> {
     marks: &'a Marks,
     forge: &'a Forge,
     /// The feed is account-wide, so one read answers for every repository.
-    unread: OnceCell<Option<BTreeMap<String, Vec<Thread>>>>,
-    /// The page both PR answers below are read from.
-    listings: RefCell<BTreeMap<String, Option<OpenPrs>>>,
-    conflicts: RefCell<BTreeMap<String, Option<Keys>>>,
-    reviews: RefCell<BTreeMap<String, Option<Keys>>>,
-    /// The issues owed an answer, read off a listing of their own.
-    issues: RefCell<BTreeMap<String, Option<Keys>>>,
-    /// When the default branch's newest commit was made, if it has one.
-    moved: RefCell<BTreeMap<String, Option<Option<u64>>>>,
+    unread: OnceCell<BTreeMap<String, Vec<Thread>>>,
 }
 
 impl<'a> Probe<'a> {
@@ -176,11 +158,6 @@ impl<'a> Probe<'a> {
             marks,
             forge,
             unread: OnceCell::new(),
-            listings: RefCell::default(),
-            conflicts: RefCell::default(),
-            reviews: RefCell::default(),
-            issues: RefCell::default(),
-            moved: RefCell::default(),
         }
     }
 
@@ -190,14 +167,24 @@ impl<'a> Probe<'a> {
         self.marks.passed(task, self.forge.kind, repo, items)
     }
 
-    /// Everything the forge shows about the repository.
+    /// Everything the forge shows about the repository, read now but for the
+    /// feed.
     pub fn state(&self, repo: &str) -> State {
+        let forge = self.forge;
+        // One page answers for both the review requests and the conflicts.
+        let prs = logged(open_prs(forge, repo), repo, "open PRs");
+        let issues = open_issues(forge, repo).and_then(|open| {
+            untriaged_issues(forge, &open, |issue| {
+                self.marks
+                    .last_word(forge.kind, repo, issue, || last_word(forge, repo, issue))
+            })
+        });
         State {
             threads: self.threads(repo),
-            reviews: self.pr_keys(true, repo).unwrap_or_default(),
-            conflicts: self.pr_keys(false, repo).unwrap_or_default(),
-            issues: self.issue_keys(repo).unwrap_or_default(),
-            moved: self.moved(repo),
+            reviews: logged(review_requests(forge, repo, &prs), repo, "review requests"),
+            conflicts: logged(conflicting_prs(forge, repo, &prs), repo, "conflicting PRs"),
+            issues: logged(issues, repo, "untriaged issues"),
+            moved: logged(head_moved(forge, repo), repo, "default branch"),
         }
     }
 
@@ -206,108 +193,29 @@ impl<'a> Probe<'a> {
     pub fn threads(&self, repo: &str) -> Vec<Thread> {
         self.unread
             .get_or_init(|| {
-                logged(crate::events::unread(self.forge).with_context(|| {
-                    format!("failed to read {}'s activity feed", self.forge.kind.name())
-                }))
+                let feed = crate::events::unread(self.forge);
+                logged(feed, self.forge.kind.name(), "activity feed")
             })
-            .as_ref()
-            .and_then(|feed| feed.get(repo))
+            .get(repo)
             .into_iter()
             .flatten()
             .filter(|thread| thread.subject != Subject::Other)
             .cloned()
             .collect()
     }
-
-    /// The PR keys read off the repository's open-PR page — the ones the
-    /// bot is asked to review, or with `reviews` false its own conflicting
-    /// PRs —
-    /// answered once per repository and remembered for the rest of the
-    /// reading. `None` when either the page or the keys couldn't be read.
-    ///
-    /// The page is read once per repository too, and shared by both sets.
-    /// An unreadable page is logged where it is fetched, and only there.
-    fn pr_keys(&self, reviews: bool, repo: &str) -> Option<Keys> {
-        let (memo, what, read): (_, _, fn(&Forge, &str, &_) -> _) = match reviews {
-            true => (&self.reviews, "review requests", review_requests),
-            false => (&self.conflicts, "conflicting PRs", conflicting_prs),
-        };
-        if let Some(keys) = memo.borrow().get(repo) {
-            return keys.clone();
-        }
-        let open = self.open_prs(repo)?;
-        once(memo, repo, || {
-            read(self.forge, repo, &open).with_context(|| format!("failed to read {repo}'s {what}"))
-        })
-    }
-
-    /// The open issues owed an answer on the repository, answered once per
-    /// reading. `None` when the listing or a comment page couldn't be read.
-    fn issue_keys(&self, repo: &str) -> Option<Keys> {
-        let read = || {
-            let open = crate::precheck::open_issues(self.forge, repo)?;
-            crate::precheck::untriaged_issues(self.forge, &open, |issue| {
-                self.marks.last_word(self.forge.kind, repo, issue, || {
-                    crate::precheck::last_word(self.forge, repo, issue)
-                })
-            })
-        };
-        once(&self.issues, repo, || {
-            read().with_context(|| format!("failed to read {repo}'s untriaged issues"))
-        })
-    }
-
-    /// When the repository's default branch last moved, read once per
-    /// reading. `None` when it couldn't be read, or the repository has no
-    /// commit yet.
-    fn moved(&self, repo: &str) -> Option<u64> {
-        once(&self.moved, repo, || {
-            crate::precheck::head_moved(self.forge, repo)
-                .with_context(|| format!("failed to read {repo}'s default branch"))
-        })
-        .flatten()
-    }
-
-    /// The repository's page of open PRs, fetched once per reading and
-    /// shared by everything read off it.
-    fn open_prs(&self, repo: &str) -> Option<OpenPrs> {
-        once(&self.listings, repo, || {
-            crate::precheck::open_prs(self.forge, repo)
-                .map(Rc::new)
-                .with_context(|| format!("failed to list {repo}'s open PRs"))
-        })
-    }
 }
 
-/// Ask the forge for one repository's worth of state at most once per
-/// reading, handing every later caller the same answer — a failure
-/// included, since a listing the forge just refused is not worth re-asking
-/// straight away.
-fn once<V: Clone>(
-    memo: &RefCell<BTreeMap<String, Option<V>>>,
-    repo: &str,
-    read: impl FnOnce() -> Result<V>,
-) -> Option<V> {
-    if let Some(answer) = memo.borrow().get(repo) {
-        return answer.clone();
-    }
-    let answer = logged(read());
-    memo.borrow_mut().insert(repo.to_owned(), answer.clone());
+/// A forge read's answer, or nothing with the failure logged.
+fn logged<V: Default>(answer: Result<V>, whose: &str, what: &str) -> V {
     answer
-}
-
-/// A forge read's answer, with a failure logged and dropped.
-fn logged<V>(answer: Result<V>) -> Option<V> {
-    answer.inspect_err(|err| warn!("{err:#}")).ok()
+        .with_context(|| format!("failed to read {whose}'s {what}"))
+        .inspect_err(|err| warn!("{err:#}"))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The forge every probe below draws on.
-    static GITHUB: std::sync::LazyLock<Forge> =
-        std::sync::LazyLock::new(|| Forge::test(ForgeKind::Github, "https://github.com"));
 
     fn thread(id: &str, stamp: &str, subject: Subject) -> Thread {
         Thread {
@@ -319,51 +227,69 @@ mod tests {
         }
     }
 
-    /// A probe with every reading of `me/repo` already answered, so the
-    /// tests never reach for a forge. `None` is a feed that couldn't be
-    /// read.
-    fn probe<'a>(marks: &'a Marks, feed: Option<&[(&str, Thread)]>) -> Probe<'a> {
-        let probe = Probe::new(marks, &GITHUB);
-        let feed = feed.map(|feed| {
-            let mut repos: BTreeMap<String, Vec<Thread>> = BTreeMap::new();
-            for (repo, thread) in feed {
-                repos
-                    .entry((*repo).to_owned())
-                    .or_default()
-                    .push(thread.clone());
-            }
-            repos
-        });
-        probe.unread.set(feed).unwrap();
-        for memo in [&probe.reviews, &probe.conflicts, &probe.issues] {
-            memo.borrow_mut().insert("me/repo".into(), None);
-        }
-        probe.moved.borrow_mut().insert("me/repo".into(), None);
-        probe
-    }
-
     /// A repository shows its unread threads about PRs and issues, and none
     /// of the rest of what the feed carries, nor another repository's.
     #[test]
     fn a_repository_shows_its_own_pr_and_issue_threads() {
-        let marks = Marks::default();
-        let feed = [
-            ("me/repo", thread("1", "t1", Subject::Pr)),
-            ("me/repo", thread("2", "t2", Subject::Issue)),
-            ("me/repo", thread("3", "t3", Subject::Other)),
-            ("me/other", thread("4", "t4", Subject::Pr)),
-        ];
-        let state = probe(&marks, Some(&feed)).state("me/repo");
-        assert_eq!(
-            state.threads,
-            [
-                thread("1", "t1", Subject::Pr),
-                thread("2", "t2", Subject::Issue)
-            ]
+        let (marks, forge) = (
+            Marks::default(),
+            Forge::test(ForgeKind::Github, "https://github.com"),
         );
-        assert_eq!(state.items(), ["thread:1@t1", "thread:2@t2"]);
-        // A feed that couldn't be read announced nothing.
-        assert_eq!(probe(&marks, None).state("me/repo"), State::default());
+        let probe = Probe::new(&marks, &forge);
+        let own = [
+            thread("1", "t1", Subject::Pr),
+            thread("2", "t2", Subject::Issue),
+        ];
+        let mut listed = own.to_vec();
+        listed.push(thread("3", "t3", Subject::Other));
+        let feed = [
+            ("me/repo".to_owned(), listed),
+            ("me/other".to_owned(), vec![thread("4", "t4", Subject::Pr)]),
+        ];
+        probe.unread.set(feed.into()).unwrap();
+        assert_eq!(probe.threads("me/repo"), own);
+        assert!(probe.threads("me/quiet").is_empty());
+    }
+
+    /// A repository's state costs one page of PRs, one of issues and one
+    /// commit, and the feed is read once for all of them. A listing the
+    /// forge refuses shows nothing and leaves the others standing.
+    #[test]
+    fn a_reading_asks_for_each_listing_once_and_survives_a_refusal() {
+        let prs = r#"[
+            {"number": 4, "user": {"login": "bot"}, "mergeable": false,
+             "requested_reviewers": [{"login": "bot"}], "head": {"sha": "abc"}}
+        ]"#;
+        let issues = r#"[
+            {"number": 7, "updated_at": "t7", "comments": 0, "user": {"login": "alice"}}
+        ]"#;
+        let feed = r#"[
+            {"id": 9, "repository": {"full_name": "me/other"}, "updated_at": "t9",
+             "subject": {"type": "Pull", "state": "open"}}
+        ]"#;
+        let (url, requests) = crate::precheck::tests::serve(vec![
+            ("200 OK", prs),
+            ("200 OK", issues),
+            ("200 OK", feed),
+            ("200 OK", "[]"),
+            ("500 Internal Server Error", "{}"),
+            ("200 OK", issues),
+            ("500 Internal Server Error", "{}"),
+        ]);
+        let forge = Forge {
+            login: "bot".into(),
+            ..Forge::test(ForgeKind::Gitea, &url)
+        };
+        let marks = Marks::default();
+        let probe = Probe::new(&marks, &forge);
+        assert_eq!(
+            probe.state("me/repo").items(),
+            ["review:4@abc", "conflict:4@abc", "issue:7@t7"]
+        );
+        let other = probe.state("me/other");
+        assert_eq!(other.items(), ["thread:9@t9", "issue:7@t7"]);
+        assert_eq!(other.moved, None);
+        assert_eq!(requests.join().unwrap().len(), 7);
     }
 
     /// Every kind of item is named by its kind and its version, so the
@@ -425,20 +351,6 @@ mod tests {
                 .passed("review", ForgeKind::Github, "me/repo", &now)
                 .is_empty()
         );
-    }
-
-    /// A reading asks the forge about each repository once, however often
-    /// it is asked after it.
-    #[test]
-    fn a_reading_is_memoized_per_repository() {
-        let marks = Marks::default();
-        let probe = probe(&marks, Some(&[]));
-        probe
-            .reviews
-            .borrow_mut()
-            .insert("me/repo".into(), Some(vec!["1@a".into()]));
-        assert_eq!(probe.state("me/repo").reviews, ["1@a"]);
-        assert_eq!(probe.state("me/repo").reviews, ["1@a"]);
     }
 
     /// Who had the last word on an issue is asked once per `updated_at`: the
