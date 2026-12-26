@@ -311,7 +311,7 @@ pub fn opened_in(
                     true => Kind::Issue,
                     false => Kind::Pr,
                 }),
-                number: row["iid"].as_u64().or_else(|| row["number"].as_u64())?,
+                number: crate::precheck::number(row)?,
                 url: row["html_url"]
                     .as_str()
                     .or_else(|| row["web_url"].as_str())

@@ -129,8 +129,7 @@ pub fn clear_notes(root: &Path) -> Result<usize> {
             if path.symlink_metadata().with_context(failed)?.is_dir() {
                 cleared += clear(&path)?;
             } else {
-                std::fs::remove_file(&path)
-                    .with_context(|| format!("failed to remove {}", path.display()))?;
+                remove(&path)?;
                 cleared += 1;
             }
         }
@@ -169,11 +168,7 @@ pub fn cap_notes(path: &Path, cap: usize) -> Result<()> {
     };
     if !meta.is_file() {
         warn!("{} is not a plain file; removing it", path.display());
-        let removed = match meta.is_dir() {
-            true => std::fs::remove_dir_all(path),
-            false => std::fs::remove_file(path),
-        };
-        return removed.with_context(|| format!("failed to remove {}", path.display()));
+        return remove(path);
     }
     if meta.len() <= cap as u64 {
         return Ok(());
@@ -347,6 +342,23 @@ pub fn private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("failed to restrict {}", path.display()))
 }
 
+/// Remove whatever is at `path`, a directory with all that is in it; nothing
+/// there is not an error. A symlink is removed itself, never followed.
+pub fn remove(path: &Path) -> Result<()> {
+    let removed = path
+        .symlink_metadata()
+        .and_then(|meta| match meta.is_dir() {
+            true => std::fs::remove_dir_all(path),
+            false => std::fs::remove_file(path),
+        });
+    match removed {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            Err(err).with_context(|| format!("failed to remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Where the runner's hold on a workspace is taken. Kept in the root beside
 /// the settings, and never removed: an advisory lock lives on the open
 /// descriptor, not on the file existing.
@@ -435,10 +447,7 @@ fn clone_url(forge: &Forge, repo: &str) -> String {
 /// it outlasted the timeout. A forge that doesn't serve filters says so and
 /// sends a full clone instead, so this costs nothing there.
 fn reclone(workspace: &Path, url: &str, dir: &Path, log: &File) -> Result<()> {
-    if dir.exists() {
-        std::fs::remove_dir_all(dir)
-            .with_context(|| format!("failed to remove {}", dir.display()))?;
-    }
+    remove(dir)?;
     let parent = dir.parent().expect("repo dirs have parents");
     private_dir(parent)?;
     run_logged(
@@ -460,10 +469,7 @@ fn update(workspace: &Path, url: &str, dir: &Path, log: &File) -> Result<()> {
     reset_local_config(workspace, dir, url)?;
     // A turn killed mid-operation can leave the index locked; nothing else
     // touches the repository between turns, so the lock is always stale.
-    let lock = dir.join(".git/index.lock");
-    if lock.exists() {
-        std::fs::remove_file(&lock)?;
-    }
+    remove(&dir.join(".git/index.lock"))?;
     let git = |args: &[&str]| run_logged(git_in(workspace, dir).args(args), GIT_TIMEOUT, log);
     // Every branch, spelled out rather than left to the clone's configured
     // refspec, so the agent sees all of them at their latest and a clone
@@ -729,14 +735,7 @@ pub fn clear_clones(workspace: &Path) -> Result<()> {
         .into_iter()
         .chain([SCRATCH])
     {
-        let path = workspace.join(dir);
-        // Not followed through a symlink: one is removed like a file.
-        let removed = match path.symlink_metadata() {
-            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&path),
-            Ok(_) => std::fs::remove_file(&path),
-            Err(_) => continue,
-        };
-        removed.with_context(|| format!("failed to remove {}", path.display()))?;
+        remove(&workspace.join(dir))?;
     }
     Ok(())
 }
@@ -822,8 +821,7 @@ fn remove_codegraph_index(dir: &Path) -> Result<()> {
             .file_name()
             .is_some_and(|name| name.as_encoded_bytes().starts_with(INDEX_PREFIX.as_bytes()));
         if index {
-            std::fs::remove_file(&path)
-                .with_context(|| format!("failed to remove {}", path.display()))?;
+            remove(&path)?;
         }
     }
     Ok(())
@@ -1471,7 +1469,10 @@ mod tests {
     }
 
     /// Every branch the turn might touch starts at what origin has now, not
-    /// at what a previous turn left in the clone.
+    /// at what a previous turn left in the clone. One is named like an
+    /// option: no `git branch` will create `-x`, but git reads a ref written
+    /// straight into `refs/heads`, which is the agent's to write. It sorts
+    /// ahead of the others, so failing on it must not hold them up.
     #[test]
     fn update_brings_every_branch_forward() {
         let root = tempfile::tempdir().unwrap();
@@ -1499,61 +1500,12 @@ mod tests {
         // catch up to and must survive.
         git(&clone, &["branch", "local-only"]);
         let local_only = head_of(&clone, "local-only");
-
-        // Upstream moves on both branches while the clone sits idle.
-        git(&origin, &["checkout", "feature"]);
-        commit(&origin, "feature-two");
-        git(&origin, &["checkout", "main"]);
-        commit(&origin, "second");
-
-        let log = tempfile::tempfile().unwrap();
-        update(root.path(), &url_of(&origin), &clone, &log).unwrap();
-
-        assert_eq!(head_of(&clone, "main"), head_of(&origin, "main"));
-        assert_eq!(head_of(&clone, "feature"), head_of(&origin, "feature"));
-        assert_eq!(
-            head_of(&clone, "origin/feature"),
-            head_of(&origin, "feature")
-        );
-        assert_eq!(head_of(&clone, "local-only"), local_only);
-    }
-
-    /// The pass exists so a branch an earlier turn left behind cannot hide
-    /// work pushed since, which makes one branch stopping it the worst thing
-    /// that can happen to it. A ref named like an option used to: no `git
-    /// branch` will create `-x`, but git reads one written straight into
-    /// `refs/heads` — and `refs/heads` is inside the clone, which is the
-    /// agent's to write. Passed positionally the name was a
-    /// flag rather than a branch, and since `-` sorts ahead of the
-    /// characters branches normally start with, the command failed before a
-    /// single real branch had been brought forward.
-    #[test]
-    fn a_branch_named_like_an_option_holds_up_no_other() {
-        let root = tempfile::tempdir().unwrap();
-        let origin = root.path().join("origin");
-        std::fs::create_dir(&origin).unwrap();
-        git(&origin, &["init", "-b", "main"]);
-        commit(&origin, "first");
-        git(&origin, &["checkout", "-b", "feature"]);
-        commit(&origin, "feature-one");
-        git(&origin, &["checkout", "main"]);
-        let clone = root.path().join("clone");
-        git(
-            root.path(),
-            &[
-                "clone",
-                &origin.display().to_string(),
-                &clone.display().to_string(),
-            ],
-        );
-        // A branch an earlier turn left pinned to the old commit, plus the
-        // ref no `git branch` would have made. Both sides need it: the
-        // fetch's `--prune` drops a remote-tracking ref origin doesn't have.
-        git(&clone, &["branch", "feature", "origin/feature"]);
+        // Both sides need it: the fetch's `--prune` drops a remote-tracking
+        // ref origin doesn't have.
         git(&origin, &["update-ref", "refs/heads/-x", "refs/heads/main"]);
         git(&clone, &["update-ref", "refs/heads/-x", "refs/heads/main"]);
 
-        // Upstream moves on everything while the clone sits idle.
+        // Upstream moves on every branch while the clone sits idle.
         git(&origin, &["checkout", "feature"]);
         commit(&origin, "feature-two");
         git(&origin, &["checkout", "main"]);
@@ -1567,13 +1519,16 @@ mod tests {
         update(root.path(), &url_of(&origin), &clone, &log).unwrap();
 
         assert_eq!(head_of(&clone, "main"), head_of(&origin, "main"));
-        // The ordinary branch sorted behind it came forward...
         assert_eq!(head_of(&clone, "feature"), head_of(&origin, "feature"));
-        // ...and so did the awkwardly named one itself.
+        assert_eq!(
+            head_of(&clone, "origin/feature"),
+            head_of(&origin, "feature")
+        );
         assert_eq!(
             head_of(&clone, "refs/heads/-x"),
             head_of(&origin, "refs/heads/-x")
         );
+        assert_eq!(head_of(&clone, "local-only"), local_only);
     }
 
     /// The clone is the agent's to write, so its `.git` is whatever the last
@@ -1623,11 +1578,7 @@ mod tests {
         // The update did its job...
         assert_eq!(head_of(&clone, "main"), head_of(&origin, "main"));
         // ...without running any of it.
-        let ran: Vec<String> = std::fs::read_dir(&fired)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
+        let ran = plants_that_ran(&fired);
         assert!(ran.is_empty(), "the clone's own git metadata ran: {ran:?}");
 
         // The helper is the one plant `update` can't reach on a local origin,

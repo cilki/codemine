@@ -88,7 +88,7 @@ impl Marks {
         issue: &serde_json::Value,
         read: impl FnOnce() -> Result<String>,
     ) -> Result<String> {
-        let number = issue["number"].as_u64().or_else(|| issue["iid"].as_u64());
+        let number = crate::precheck::number(issue);
         let stamp = issue["updated_at"].as_str().unwrap_or_default();
         let key = format!("{}:{repo}#{}", forge.name(), number.unwrap_or_default());
         if let Some((at, login)) = crate::sync::lock(&self.last_words).get(&key)

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use tracing::{debug, info, warn};
 
 use crate::config::{Forge, ForgeKind};
@@ -208,11 +208,7 @@ impl Item {
                 path.display()
             );
         }
-        match path.symlink_metadata()?.is_dir() {
-            true => std::fs::remove_dir_all(path),
-            false => std::fs::remove_file(path),
-        }
-        .with_context(|| format!("failed to remove {}", path.display()))
+        crate::workspace::remove(path)
     }
 }
 
@@ -475,7 +471,7 @@ mod tests {
     }
 
     /// A symlink where a temporary directory would be isn't followed, and
-    /// neither is one inside it.
+    /// neither is one inside it, which goes even when it points nowhere.
     #[test]
     fn symlinks_are_not_followed() {
         let (root, ws, temp) = populated();
@@ -485,12 +481,15 @@ mod tests {
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         std::os::unix::fs::symlink(&outside, temp.join("inside")).unwrap();
+        std::os::unix::fs::symlink("missing", temp.join("dangling")).unwrap();
         tick();
         let in_use = InUse::default();
         run(Pass::Everything, &ws, &link, &in_use, SystemTime::now());
         run(Pass::Everything, &ws, &temp, &in_use, SystemTime::now());
         assert!(outside.join("precious").exists());
-        assert!(temp.join("inside").symlink_metadata().is_err());
+        for link in ["inside", "dangling"] {
+            assert!(temp.join(link).symlink_metadata().is_err(), "{link}");
+        }
     }
 
     #[test]

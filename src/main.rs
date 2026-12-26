@@ -95,10 +95,8 @@ fn main() -> Result<()> {
     let marks = probe::Marks::default();
     // Where the commits the push tasks had answered for were kept before
     // the chooser compared the default branch's last move with the ledger.
-    if let Err(err) = std::fs::remove_file(cli.workspace.join("heads.json"))
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        warn!("failed to remove the old heads.json: {err}");
+    if let Err(err) = workspace::remove(&cli.workspace.join("heads.json")) {
+        warn!("{err:#}");
     }
     // The PRs and issues turns opened and what became of them: what the page
     // colors each turn's links by.

@@ -285,17 +285,12 @@ pub fn untriaged_issues(
 /// system notes (label changes, mentions) aren't anybody's word and are
 /// skipped.
 pub fn last_word(forge: &Forge, repo: &str, issue: &serde_json::Value) -> Result<String> {
-    let author = issue["user"]["login"]
-        .as_str()
-        .or_else(|| issue["author"]["username"].as_str())
-        .unwrap_or_default()
-        .to_owned();
+    let author = author(issue).unwrap_or_default().to_owned();
     let count = issue["comments"]
         .as_u64()
         .or_else(|| issue["user_notes_count"].as_u64())
         .unwrap_or(0);
-    let number = issue["number"].as_u64().or_else(|| issue["iid"].as_u64());
-    if let (1.., Some(number)) = (count, number) {
+    if let (1.., Some(number)) = (count, number(issue)) {
         // Gitea answers every comment at once, oldest first; GitHub pages
         // them oldest first, so the newest is on the page the count puts
         // last; GitLab can sort its notes newest first.
@@ -333,9 +328,7 @@ fn comment_author(comment: &serde_json::Value) -> Option<&str> {
     if comment["system"].as_bool() == Some(true) {
         return None;
     }
-    comment["user"]["login"]
-        .as_str()
-        .or_else(|| comment["author"]["username"].as_str())
+    author(comment)
 }
 
 /// Whether `login` is among the issue's assignees, under either forge
@@ -349,11 +342,10 @@ fn assigned_to(issue: &serde_json::Value, login: &str) -> bool {
     })
 }
 
-/// `number@updated_at` naming the issue's current revision, under either
-/// forge spelling (`number` on Gitea and GitHub, `iid` on GitLab). None for
-/// a malformed entry, which is dropped rather than failing the whole probe.
+/// `number@updated_at` naming the issue's current revision. None for a
+/// malformed entry, which is dropped rather than failing the whole probe.
 pub fn issue_key(issue: &serde_json::Value) -> Option<String> {
-    let number = issue["number"].as_u64().or_else(|| issue["iid"].as_u64())?;
+    let number = number(issue)?;
     let updated = issue["updated_at"].as_str()?;
     Some(format!("{number}@{updated}"))
 }
@@ -560,10 +552,9 @@ fn keep_branch(
             == Some(name)
     };
     if let Some(pr) = open.iter().find(|pr| heads(pr)) {
-        let number = pr["number"].as_u64().or_else(|| pr["iid"].as_u64());
         return Some(format!(
             "it is also the head of open PR #{}",
-            number.map_or("?".into(), |n| n.to_string())
+            number(pr).map_or("?".into(), |n| n.to_string())
         ));
     }
     None
@@ -622,14 +613,23 @@ fn gitea_call(
     Ok(body.into_bytes())
 }
 
-/// Whether the PR or issue was authored by `login`, under either forge
-/// spelling of the author field (`user.login` on Gitea and GitHub,
-/// `author.username` on GitLab).
-pub fn authored_by(pr: &serde_json::Value, login: &str) -> bool {
-    pr["user"]["login"]
+/// The number of a PR or issue, under either forge spelling: `number` on
+/// Gitea and GitHub, `iid` on GitLab.
+pub fn number(item: &serde_json::Value) -> Option<u64> {
+    item["number"].as_u64().or_else(|| item["iid"].as_u64())
+}
+
+/// Who wrote a PR, issue or comment, under either forge spelling:
+/// `user.login` on Gitea and GitHub, `author.username` on GitLab.
+fn author(item: &serde_json::Value) -> Option<&str> {
+    item["user"]["login"]
         .as_str()
-        .or_else(|| pr["author"]["username"].as_str())
-        == Some(login)
+        .or_else(|| item["author"]["username"].as_str())
+}
+
+/// Whether the PR or issue was authored by `login`.
+pub fn authored_by(item: &serde_json::Value, login: &str) -> bool {
+    author(item) == Some(login)
 }
 
 /// Whether `login` is among the PR's requested reviewers, under either forge
@@ -665,11 +665,11 @@ fn conflicting(pr: &serde_json::Value) -> bool {
 }
 
 /// `number@head-sha` naming the PR's current revision, under either forge
-/// spelling (`number` plus `head.sha` on Gitea and GitHub, `iid` plus `sha`
-/// on GitLab). None for a malformed entry, which is dropped rather than
-/// failing the whole probe.
+/// spelling of the commit (`head.sha` on Gitea and GitHub, `sha` on GitLab).
+/// None for a malformed entry, which is dropped rather than failing the
+/// whole probe.
 fn pr_key(pr: &serde_json::Value) -> Option<String> {
-    let number = pr["number"].as_u64().or_else(|| pr["iid"].as_u64())?;
+    let number = number(pr)?;
     let sha = pr["head"]["sha"].as_str().or_else(|| pr["sha"].as_str())?;
     Some(format!("{number}@{sha}"))
 }

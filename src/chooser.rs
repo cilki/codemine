@@ -509,11 +509,7 @@ pub fn ask(
     timeout: Duration,
 ) -> Result<String> {
     let (cwd, data) = (home.join("cwd"), home.join("data"));
-    if let Err(err) = std::fs::remove_dir_all(&data)
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(err).with_context(|| format!("failed to clear {}", data.display()));
-    }
+    crate::workspace::remove(&data)?;
     for dir in [&cwd, &data] {
         crate::workspace::private_dir(dir)?;
     }
