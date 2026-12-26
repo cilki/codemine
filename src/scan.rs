@@ -2,8 +2,8 @@
 //! 0 even when the turn died on an error (missing auth, a provider refusing
 //! the request mid-session), so its exit status settles almost nothing and
 //! the log is the witness: it is scanned for opencode's error reports, the
-//! agent's own task markers, usage-limit notices, proxy authentication
-//! failures, and a model the configured ID doesn't name.
+//! agent's own task markers, proxy authentication failures, and a model the
+//! configured ID doesn't name.
 //!
 //! opencode colors its output, so the tail has to be read through ANSI
 //! escapes. That stripping — and the slice of closing lines the markers are
@@ -12,7 +12,7 @@
 //! and the only caller wants all four: two strips of the closing lines and
 //! two of the whole tail, to say four things about one piece of text.
 
-/// What the turn's log says about how it went: the five things the log is the
+/// What the turn's log says about how it went: the four things the log is the
 /// only witness to, read together because they are read from one text. The
 /// default is a log that said nothing.
 #[derive(Default)]
@@ -24,8 +24,6 @@ pub struct Verdict {
     /// The session ended on an opencode error report rather than on the
     /// agent's own marker, which it does while still exiting 0.
     pub died: bool,
-    /// The epoch an exhausted usage window reopens at, if the log named one.
-    pub usage_limit: Option<u64>,
     /// The turn died on proxy authentication.
     pub auth_error: bool,
     /// opencode refused the configured model outright, with whatever it said
@@ -39,20 +37,19 @@ pub struct Verdict {
 const CLOSING_LINES: usize = 50;
 
 impl Verdict {
-    /// Read the log tail once and answer all five questions off it, rather
+    /// Read the log tail once and answer all four questions off it, rather
     /// than scanning it again wherever one of the answers is wanted.
     pub fn read(tail: &str) -> Verdict {
         let tail = strip_ansi(tail);
         // The markers and how the session ended are the agent's last word, so
-        // they are looked for in the closing lines; the usage notice, the
-        // auth failure, and the refused model are whatever went wrong
-        // mid-turn and can sit anywhere in the tail.
+        // they are looked for in the closing lines; the auth failure and
+        // the refused model are whatever went wrong mid-turn and can sit
+        // anywhere in the tail.
         let closing = last_lines(&tail, CLOSING_LINES);
         let completed = reported_completed(closing);
         Verdict {
             completed,
             died: died_on_error(closing),
-            usage_limit: usage_limit_epoch(&tail),
             auth_error: auth_error(&tail),
             // A refused model never gets as far as a session, let alone one
             // the agent signed off as completed.
@@ -238,27 +235,6 @@ fn is_session_header(line: &str) -> bool {
     line.starts_with("> ") && line.contains(" · ")
 }
 
-/// The epoch at which an exhausted usage window reopens, parsed from a
-/// `usage limit reached|<epoch>` notice.
-///
-/// The runner holds turns until whatever this says, and what it reads is the
-/// agent's own output — which carries, verbatim, whatever the repository
-/// under the turn printed into it. So the digits are only taken as an epoch
-/// when they are the length of one: nine or ten. Fewer is the noise the lower
-/// bound always rejected; more is a number that reached the log some other
-/// way, and eleven digits already name a date past the year 5000.
-fn usage_limit_epoch(tail: &str) -> Option<u64> {
-    tail.split("usage limit reached|").skip(1).find_map(|rest| {
-        let digits = &rest[..rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len())];
-        (9..=10)
-            .contains(&digits.len())
-            .then(|| digits.parse().ok())
-            .flatten()
-    })
-}
-
 /// The text with ANSI escape sequences removed: CSI (colors, cursor moves),
 /// OSC (titles), and the two- and three-byte escapes.
 fn strip_ansi(text: &str) -> String {
@@ -363,39 +339,31 @@ mod tests {
     }
 
     /// Every answer is read through opencode's styling, off the one stripped
-    /// copy `Verdict::read` makes: an escape sequence between the words of a
-    /// marker, or in the middle of a usage-limit epoch, must not hide it.
+    /// copy `Verdict::read` makes: an escape sequence around a marker must not
+    /// hide it.
     #[test]
     fn markers_survive_ansi_styling() {
         assert!(Verdict::read("\x1b[0m \x1b[1mTASK COMPLETED\x1b[0m — opened PR #5\n").completed);
         assert!(Verdict::read("\x1b[91m\x1b[1mError:\x1b[0m the user rejected permission\n").died);
-        assert_eq!(
-            Verdict::read("\x1b[33musage limit reached|\x1b[1m1757000000\x1b[0m").usage_limit,
-            Some(1_757_000_000)
-        );
         assert!(Verdict::read("\x1b[91mauthentication_error\x1b[0m").auth_error);
     }
 
     /// The log is read once, and where each thing is looked for matters. The
     /// agent's markers are its last word, so a `TASK COMPLETED` left far
     /// above the end — by a turn that reported and then ran on for pages — is
-    /// not its answer. A usage notice or an auth failure is whatever went
-    /// wrong mid-turn, so those are looked for in the whole tail.
+    /// not its answer. An auth failure is whatever went wrong mid-turn, so it
+    /// is looked for in the whole tail.
     #[test]
     fn markers_are_read_at_the_end_and_failures_anywhere() {
         let filler = "filler\n".repeat(CLOSING_LINES + 10);
 
-        let verdict = Verdict::read(&format!(
-            "TASK COMPLETED\nusage limit reached|1757000000\nauthentication_error\n{filler}"
-        ));
-        assert_eq!(verdict.usage_limit, Some(1_757_000_000));
+        let verdict = Verdict::read(&format!("TASK COMPLETED\nauthentication_error\n{filler}"));
         assert!(verdict.auth_error);
         assert!(!verdict.completed, "a buried marker is not the answer");
 
         let verdict = Verdict::read(&format!("{filler}TASK COMPLETED\n"));
         assert!(verdict.completed);
         assert!(!verdict.died);
-        assert_eq!(verdict.usage_limit, None);
         assert!(!verdict.auth_error);
 
         let verdict = Verdict::read(&format!("{filler}Error: unknown command\n"));
@@ -585,36 +553,5 @@ mod tests {
         assert!(Verdict::read(&headless).rejected_model.is_some());
         let signed_off = format!("{headless}\nTASK COMPLETED — answered the review\n");
         assert_eq!(Verdict::read(&signed_off).rejected_model, None);
-    }
-
-    #[test]
-    fn usage_limit() {
-        assert_eq!(
-            usage_limit_epoch("blah usage limit reached|1757000000 blah"),
-            Some(1757000000)
-        );
-        assert_eq!(usage_limit_epoch("usage limit reached|123"), None); // too short
-        assert_eq!(usage_limit_epoch("usage limit reached soon"), None);
-        assert_eq!(usage_limit_epoch("all quiet"), None);
-
-        // Ten digits is still a date a usage window could carry; the notice
-        // is scanned for in the agent's output, so anything longer is a
-        // number from the repository under the turn rather than an epoch.
-        // Taken at face value these park the runner for centuries, and the
-        // widest of them overflows the Instant the wait is built from.
-        assert_eq!(
-            usage_limit_epoch("usage limit reached|9999999999"),
-            Some(9_999_999_999)
-        );
-        assert_eq!(usage_limit_epoch("usage limit reached|99999999999"), None);
-        assert_eq!(
-            usage_limit_epoch("usage limit reached|18446744073709551615"),
-            None
-        );
-        // One good notice still wins over a decoy alongside it.
-        assert_eq!(
-            usage_limit_epoch("usage limit reached|99999999999\nusage limit reached|1757000000"),
-            Some(1757000000)
-        );
     }
 }

@@ -179,9 +179,6 @@ pub enum Activity {
     Idle {
         until: u64,
     },
-    UsageLimit {
-        until: u64,
-    },
     /// The rate limit's window is full of completed tasks; the next turn may
     /// start at this epoch, when the oldest of them ages out.
     RateLimited {

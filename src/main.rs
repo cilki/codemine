@@ -349,14 +349,14 @@ fn main() -> Result<()> {
                     info!("{NOTHING_TO_DO}");
                 }
                 idle_draws = idle_draws.saturating_add(1);
-                sleep(&cli, None, &status, &pending, Some(idle_draws), edited);
+                sleep(&cli, &status, &pending, Some(idle_draws), edited);
             }
             // The chooser gave no usable answer, which it has logged. Backed
             // off like a pass with nothing to do, so a chooser that keeps
             // failing is asked every ten minutes rather than every minute.
             Ok(Report::Idle(Idle::ChooserFailed)) => {
                 idle_draws = idle_draws.saturating_add(1);
-                sleep(&cli, None, &status, &pending, Some(idle_draws), edited);
+                sleep(&cli, &status, &pending, Some(idle_draws), edited);
             }
             Ok(Report::Ran {
                 verdict,
@@ -390,12 +390,10 @@ fn main() -> Result<()> {
                         );
                     }
                 }
-                // A cancelled turn heads straight into the next one — that is
-                // the button's promise — but a usage-limit backoff still
-                // holds, since retrying early just burns the next turn on the
-                // same limit.
-                if outcome != Outcome::Canceled || verdict.usage_limit.is_some() {
-                    sleep(&cli, verdict.usage_limit, &status, &pending, None, edited);
+                // A cancelled turn heads straight into the next one: that is
+                // the button's promise.
+                if outcome != Outcome::Canceled {
+                    sleep(&cli, &status, &pending, None, edited);
                 }
             }
             // A failing turn (bad token, unreachable forge, ...) must not
@@ -404,7 +402,7 @@ fn main() -> Result<()> {
                 idle_draws = 0;
                 error!("turn failed: {err:#}");
                 Status::update(&status, |s| s.log_tail = format!("turn failed: {err:#}"));
-                sleep(&cli, None, &status, &pending, None, edited);
+                sleep(&cli, &status, &pending, None, edited);
             }
         }
         if cli.once {
@@ -604,14 +602,7 @@ const AUTH_RETRY: u64 = 5 * 60;
 /// window widened, a comment landing on a forge — so none of them are slept
 /// out in one go.
 fn wait(seconds: u64, slice: u64, interrupt: impl Fn() -> bool) {
-    // Checked: adding a duration to an `Instant` panics on overflow, and this
-    // runs on the thread the main loop is. A figure too far out to be a point
-    // in time is not a wait anyone asked for, so it is no wait at all —
-    // degrading into an immediate return keeps the loop going where the panic
-    // took the whole runner down with it.
-    let deadline = Instant::now()
-        .checked_add(Duration::from_secs(seconds))
-        .unwrap_or_else(Instant::now);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
     loop {
         if interrupt() {
             return;
@@ -843,16 +834,6 @@ fn credential_line(forge: &Forge) -> String {
     )
 }
 
-/// The longest a usage-limit notice may hold the runner. The epoch it names
-/// is read out of the turn log, which is the agent's own output and so
-/// carries whatever the repository under the turn printed into it. The widest
-/// usage window a subscription has is a weekly one, so a reopening further
-/// out than that is a number that reached the log some other way, and obeying
-/// it costs far more than re-asking does: the usage hold is the one wait
-/// nothing can cut short, so until the process is restarted the runner takes
-/// no turns at all.
-const MAX_USAGE_HOLD: u64 = 7 * 24 * 3600;
-
 /// The gap after a turn that ran, after one that failed, and before the first
 /// re-draw once the pool goes quiet. Short: taking the next turn is the point
 /// of the process.
@@ -883,35 +864,12 @@ fn idle_gap(streak: u32) -> u64 {
     (TURN_GAP << doublings).min(MAX_IDLE_GAP)
 }
 
-/// How long to hold before the next turn, and whether the hold is a usage
-/// window — which, unlike an ordinary pause, fresh forge activity may not cut
-/// short, since nothing can run before the window reopens. `usage_limit` is
-/// the epoch an exhausted usage window reopens at, when the turn's log named
-/// one. `idle` carries the number of consecutive draws that have found
-/// nothing, and is None when the pass took a turn.
-fn hold(usage_limit: Option<u64>, idle: Option<u32>, now: u64) -> (u64, bool) {
-    match usage_limit {
-        // A minute past the reopening, so the next turn isn't racing it.
-        Some(epoch) if epoch > now => {
-            let asked = (epoch - now).saturating_add(60);
-            if asked > MAX_USAGE_HOLD {
-                warn!(
-                    "usage: the log asks for a {asked}s hold, further out than a \
-                     usage window reaches; holding {MAX_USAGE_HOLD}s instead"
-                );
-            }
-            (asked.min(MAX_USAGE_HOLD), true)
-        }
-        _ => (idle.map_or(TURN_GAP, idle_gap), false),
-    }
-}
-
-/// When the usage window is exhausted, the log names the epoch at which it
-/// reopens; wait for that instead of burning turns until then. Otherwise pause
-/// just long enough to keep a failing run from spinning the loop.
+/// Pause before the next turn, just long enough to keep a failing run from
+/// spinning the loop. `idle` carries the number of consecutive draws that have
+/// found nothing, which lengthens the pause, and is None when the pass took a
+/// turn: the page tells the two apart.
 fn sleep(
     cli: &Cli,
-    usage_limit: Option<u64>,
     status: &status::Shared,
     pending: &events::Pending,
     idle: Option<u32>,
@@ -920,17 +878,13 @@ fn sleep(
     if cli.once {
         return;
     }
-    let now = status::epoch_now();
-    let (seconds, limited) = hold(usage_limit, idle, now);
-    let until = now + seconds;
-    if limited {
-        info!(
-            "usage: limit reached; sleeping until {}",
-            deliveries::format_rfc3339(until)
-        );
-    }
+    let seconds = idle.map_or(TURN_GAP, idle_gap);
+    let until = status::epoch_now() + seconds;
     Status::update(status, |s| {
-        s.activity = paused_as(limited, idle.is_some(), until);
+        s.activity = match idle {
+            Some(_) => Activity::Idle { until },
+            None => Activity::Sleeping { until },
+        };
     });
     // Sliced, so fresh forge activity starts the next turn right away
     // instead of waiting out the pause — and so does a settings edit, which
@@ -938,12 +892,7 @@ fn sleep(
     // the runner has nothing to do must not wait out a ten-minute gap that
     // was computed before it existed. A pause ends it too, so the page shows
     // the runner paused rather than counting down to a turn that won't start.
-    // The usage-limit hold is slept out in full: nothing can run before the
-    // window reopens.
     wait(seconds, 5, || {
-        if limited {
-            return false;
-        }
         if status.lock().paused {
             return true;
         }
@@ -957,18 +906,6 @@ fn sleep(
         }
         false
     });
-}
-
-/// What a pause between turns reads as on the page: an exhausted usage
-/// window, a pool the draw found nothing in, or the ordinary gap after a turn
-/// that ran. The last two used to be the same state, so a runner that had
-/// never found anything to do was indistinguishable from one taking turns.
-fn paused_as(limited: bool, idle: bool, until: u64) -> Activity {
-    match (limited, idle) {
-        (true, _) => Activity::UsageLimit { until },
-        (false, true) => Activity::Idle { until },
-        (false, false) => Activity::Sleeping { until },
-    }
 }
 
 #[cfg(test)]
@@ -1264,48 +1201,6 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_secs(1));
     }
 
-    /// A span too long to be a point in time used to panic here — adding it
-    /// to an `Instant` overflows — and this is the main loop's own thread, so
-    /// the panic took the runner with it.
-    #[test]
-    fn a_wait_too_far_out_to_represent_is_no_wait_at_all() {
-        let start = Instant::now();
-        wait(u64::MAX, 5, || false);
-        assert!(start.elapsed() < Duration::from_secs(1));
-    }
-
-    /// The usage hold is the one wait nothing can cut short, and the epoch it
-    /// is built from is parsed out of the turn log — the agent's own output,
-    /// which carries whatever the repository under the turn printed into it.
-    /// So it is capped: a far-future epoch must not take the runner out of
-    /// service until somebody restarts it.
-    #[test]
-    fn a_usage_hold_never_outlasts_a_usage_window() {
-        let now = 1_760_000_000;
-        // No limit reported: the short pause that keeps a failing run from
-        // spinning the loop.
-        assert_eq!(hold(None, None, now), (TURN_GAP, false));
-        // A window reopening in an hour is obeyed as given, plus the minute
-        // of slack that keeps the next turn from racing it.
-        assert_eq!(hold(Some(now + 3600), None, now), (3660, true));
-        // One that already reopened is no hold at all.
-        assert_eq!(hold(Some(now - 1), None, now), (TURN_GAP, false));
-        // A weekly window is the widest a subscription has, and lands right at
-        // the cap rather than being clipped by it.
-        assert_eq!(
-            hold(Some(now + MAX_USAGE_HOLD - 60), None, now),
-            (MAX_USAGE_HOLD, true)
-        );
-        // Anything beyond is capped: the largest epoch the scanner will hand
-        // over is a 261-year hold taken at face value.
-        assert_eq!(hold(Some(9_999_999_999), None, now), (MAX_USAGE_HOLD, true));
-        assert_eq!(hold(Some(u64::MAX), None, now), (MAX_USAGE_HOLD, true));
-        // An idle streak lengthens the ordinary gap and nothing else: a usage
-        // window outranks it, since the hold is the window's either way.
-        assert_eq!(hold(None, Some(3), now), (240, false));
-        assert_eq!(hold(Some(now + 3600), Some(9), now), (3660, true));
-    }
-
     /// A draw that finds nothing costs a forge round trip per repository, and
     /// on a caught-up runner it finds nothing every time, so the gap grows
     /// instead of staying at a minute forever. The first gap after work dries
@@ -1356,24 +1251,6 @@ mod tests {
         assert!(!blocked.cleared());
         // Blocked again after a clear stretch: news once more.
         assert!(blocked.news(&reasons(&["no repositories are enabled"])));
-    }
-
-    /// "Nothing to do" and "pausing between turns" used to be the same state
-    /// on the page, so a runner that had never found anything to work on was
-    /// indistinguishable from one taking turns back to back.
-    #[test]
-    fn an_idle_pause_is_not_the_gap_between_turns() {
-        let state = |limited, idle| {
-            serde_json::to_value(paused_as(limited, idle, 42)).expect("activity serializes")
-        };
-        assert_eq!(state(false, true)["state"], "idle");
-        assert_eq!(state(false, false)["state"], "sleeping");
-        // A usage window outranks both: the pause is the limit's, and the
-        // draw never got as far as having nothing to do.
-        assert_eq!(state(true, false)["state"], "usage_limit");
-        assert_eq!(state(true, true)["state"], "usage_limit");
-        // Every one of them counts down to the same reopening.
-        assert_eq!(state(false, true)["until"], 42);
     }
 
     /// `--once` promises one turn and an exit, so a hold the long-running

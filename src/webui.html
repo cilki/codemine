@@ -197,7 +197,6 @@
     #stat-state.paused,
     #stat-state.rate_limited,
     #stat-state.off_hours,
-    #stat-state.usage_limit,
     #stat-state.unconfigured {
       color: #e67e22;
     }
@@ -1589,7 +1588,7 @@
     // something.
     const STATES = {
       starting: "starting", running: "running", sleeping: "sleeping",
-      idle: "idle", usage_limit: "usage limit", rate_limited: "rate limit",
+      idle: "idle", rate_limited: "rate limit",
       off_hours: "off hours", unconfigured: "unconfigured",
       incomplete_install: "incomplete install", paused: "paused",
       choosing: "choosing",
@@ -1606,7 +1605,6 @@
       choosing: "the chooser is picking the next turn",
       off_hours: "outside the schedule's daily window; automatic turns wait, forge activity still has the chooser asked",
       rate_limited: "the rate limit's window is full; waiting for its oldest completed task to age out",
-      usage_limit: "the model's usage window is exhausted",
       unconfigured: "something in the settings has to be fixed first",
       paused: "paused in the settings; no turn starts until it is resumed there",
     };

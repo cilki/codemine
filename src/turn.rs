@@ -64,10 +64,9 @@ pub enum Report {
     Idle(Idle),
     Ran {
         /// What the turn's log said about it, which the main loop acts on: a
-        /// usage notice holds the next turn, a proxy auth failure briefly
-        /// gates turns, and a refused model blocks them until another is
-        /// picked. A turn that died preparing its clone never wrote a log to
-        /// read, and says nothing.
+        /// proxy auth failure briefly gates turns, and a refused model is
+        /// passed over for the next one down. A turn that died preparing its
+        /// clone never wrote a log to read, and says nothing.
         verdict: Verdict,
         /// What the turn amounted to, as its record shows it: a completed
         /// one counts toward the rate limit, and after a cancelled one the
