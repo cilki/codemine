@@ -18,17 +18,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
-use reqwest::Method;
 use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::config::{Forge, ForgeKind};
 use crate::events::{Focus, Pending, Request, fresh, mark_read, repo_of, stamp, thread_id};
-use crate::precheck::{forge_call, forge_json, project};
-
-/// The reaction a taken command is acknowledged with; every forge spells it
-/// the same.
-const ACK: &str = "eyes";
+use crate::eyes::EYES;
+use crate::precheck::{forge_json, project};
 
 /// Queue the commands on the feed's fresh entries and drop each entry that
 /// carried one from `feed`, so the caller doesn't also queue its repository
@@ -317,7 +313,7 @@ fn acknowledged(forge: &Forge, comment: &Comment) -> bool {
 fn reacted(reactions: &Value, login: &str) -> bool {
     reactions.as_array().is_some_and(|all| {
         all.iter().any(|r| {
-            r["content"].as_str() == Some(ACK)
+            r["content"].as_str() == Some(EYES)
                 && r["user"]["login"]
                     .as_str()
                     .is_some_and(|who| who.eq_ignore_ascii_case(login))
@@ -331,11 +327,7 @@ fn react(forge: &Forge, repo: &str, reactions: &Option<String>) {
     let Some(path) = reactions else {
         return;
     };
-    let field = match forge.kind {
-        ForgeKind::Gitlab => ("name", ACK),
-        _ => ("content", ACK),
-    };
-    if let Err(err) = forge_call(forge, Method::POST, path, path, path, &[field]) {
+    if let Err(err) = crate::eyes::react(forge, path) {
         warn!("failed to react to the command on {repo}: {err:#}");
     }
 }

@@ -380,6 +380,8 @@ pub fn run(
     // Before the clone is touched, and until the turn is over: the disk
     // monitor clears whatever isn't leased.
     let _lease = in_use.lease(vec![turn.dir.clone(), turn.scratch.clone()]);
+    // Until the turn is over too: whoever is waiting on it sees it started.
+    let _working = crate::eyes::Working::on(forge, repo, &turn.threads, turn.focus.as_ref());
     // A failed preparation (deleted repository, network blip, ...) fails the
     // turn, not the runner.
     let prepared = workspace::prepare(&cfg.workspace, forge, repo, &turn.dir, &log);

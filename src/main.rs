@@ -12,6 +12,7 @@ mod deliveries;
 mod disk;
 mod emblem;
 mod events;
+mod eyes;
 #[cfg(feature = "hostinfo")]
 mod host;
 mod http;

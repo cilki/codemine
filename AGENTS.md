@@ -109,6 +109,19 @@ feed, polled once a minute.
 provided that task is on for the repository and isn't `review` (which gets its
 own turn).
 
+### Working reaction
+
+While a turn set off by forge notifications runs, the PRs and issues it answers
+carry the bot's 👀: those of the threads the chooser named, and the one a forge
+command was commented on. It is removed when the turn ends, however it ends. (The
+👀 on a command's own comment stays: it marks the command as taken.)
+
+- If the runner itself is killed mid-turn the reaction is left behind. The
+  threads are still unread, so the turn that answers them next clears it; one
+  left by a forge command stays until removed by hand.
+- GitLab gets none: reacting there marks the bot's to-do items on the issue or
+  merge request as done, and a turn that then failed would never be retried.
+
 ### Cross-repository changes
 
 A turn starts on one repository, but a change that can't be made whole there
