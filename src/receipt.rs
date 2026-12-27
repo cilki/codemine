@@ -8,12 +8,14 @@
 //! looking — the web UI's turn list is gone with every restart.
 
 use crate::deliveries::format_rfc3339;
+use crate::models::Stop;
 use crate::status::{Savings, TokenUsage};
 
-/// Everything a receipt reports: which task, which model, and what it spent.
+/// Everything a receipt reports: which task, which model at what
+/// effort, and what it spent.
 pub struct Receipt<'a> {
     pub task: &'a str,
-    pub model: &'a str,
+    pub model: Stop,
     /// Epoch seconds.
     pub started: u64,
     pub duration_secs: u64,
@@ -33,7 +35,10 @@ impl Receipt<'_> {
         let mut lines = vec![
             format!("**codemine: {}**", self.task),
             String::new(),
-            format!("- model: `{}`", self.model),
+            match self.model.effort {
+                Some(effort) => format!("- model: `{}`, {effort} effort", self.model.model),
+                None => format!("- model: `{}`", self.model.model),
+            },
             format!("- ran {}, started {started}", duration(self.duration_secs)),
         ];
         lines.push(match self.tokens {
@@ -167,7 +172,10 @@ mod tests {
         };
         let receipt = Receipt {
             task: "simplify",
-            model: "anthropic/claude-opus-5-5",
+            model: Stop {
+                effort: Some("xhigh"),
+                ..Stop::test("anthropic/claude-opus-5-5")
+            },
             // 2026-11-25T20:02:09Z
             started: 1_795_636_929,
             duration_secs: 23 * 60 + 41,
@@ -178,7 +186,7 @@ mod tests {
             receipt.render(),
             "**codemine: simplify**\n\
              \n\
-             - model: `anthropic/claude-opus-5-5`\n\
+             - model: `anthropic/claude-opus-5-5`, xhigh effort\n\
              - ran 23m 41s, started 2026-11-25 20:02 UTC\n\
              - tokens: 1,284,310 (input 41,220 · output 18,904 · reasoning 6,112 · cache read 1,201,880 · cache write 16,194)\n\
              - rtk saved ~212,000 tokens over 37 commands"
@@ -193,7 +201,7 @@ mod tests {
         for rtk in [None, Some(&idle)] {
             let body = Receipt {
                 task: "docs",
-                model: "m",
+                model: Stop::test("m"),
                 started: 0,
                 duration_secs: 5,
                 tokens: None,

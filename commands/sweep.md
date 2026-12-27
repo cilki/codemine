@@ -143,6 +143,7 @@ the user decide what to do.
 
 ## "review"
 
+<!-- effort: xhigh -->
 - Review the open PRs on which your own forge account is a pending requested
   reviewer. Who opened the PR doesn't matter: one of your own is yours to review
   when someone asks you to, and review it as critically as anyone else's. A PR
@@ -206,6 +207,7 @@ the user decide what to do.
 
 ## "bump"
 
+<!-- effort: medium -->
 - This task is due about once a week on each repository
 - Bump the project's dependencies to the latest releases in `Cargo.toml`
   - Only make a PR if we had to make code changes as a result of the dependency
@@ -259,6 +261,7 @@ the user decide what to do.
 
 ## "audit"
 
+<!-- effort: xhigh -->
 - This task is due about once a week on each repository
 - Audit dependencies for known vulnerabilities (`cargo audit`, `npm audit`, or
   the ecosystem's equivalent) and update or patch the affected ones

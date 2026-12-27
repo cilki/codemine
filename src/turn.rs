@@ -16,6 +16,7 @@ use crate::chooser::{self, Consulted};
 use crate::config::{Config, Forge, ForgeKind};
 use crate::deliveries::{CLOCK_SLACK_SECS, Deliveries, Opened};
 use crate::ledger::Ledger;
+use crate::models::Stop;
 use crate::precheck;
 use crate::probe;
 use crate::scan::{Verdict, last_lines};
@@ -206,7 +207,7 @@ impl Turn<'_> {
     /// opened, on whichever repository that was. Best-effort like
     /// `delivered`: a forge that refuses the edit costs the receipt, never
     /// the turn.
-    fn post_receipts(&self, model: &str, spent: &Spent, own: &[Opened]) {
+    fn post_receipts(&self, model: Stop, spent: &Spent, own: &[Opened]) {
         if own.is_empty() {
             return;
         }
@@ -331,9 +332,10 @@ pub fn run(
         return Ok(Report::Idle(Idle::Paused));
     }
     let model = match chosen.as_ref().is_some_and(|chosen| chosen.lesser) {
-        true => cfg.models.lesser.clone(),
-        false => cfg.models.greater.clone(),
-    };
+        true => cfg.models.lesser,
+        false => cfg.models.greater,
+    }
+    .at(crate::prompts::task(task).and_then(|task| task.effort.as_deref()));
 
     let id = next_id();
     let (log_path, mut log) = open_log(&cfg.workspace.join("logs"), id)?;
@@ -406,7 +408,7 @@ pub fn run(
         return Ok(Report::Ran {
             verdict: Verdict::default(),
             outcome: Outcome::Failed,
-            model,
+            model: model.model.to_owned(),
         });
     }
     // Whether the clone has a codegraph index, which is whether the prompt
@@ -433,7 +435,7 @@ pub fn run(
     if let Err(err) = workspace::private_dir(&turn.scratch) {
         warn!("{err:#}");
     }
-    let mut child = spawn_agent(cfg, opencode, &model, &turn, indexed, &log)?;
+    let mut child = spawn_agent(cfg, opencode, model, &turn, indexed, &log)?;
     // The chooser is asked for the next turn while this one runs, so its
     // answer is waiting when this one ends. Off hours there is no next
     // automatic turn to pick.
@@ -512,12 +514,12 @@ pub fn run(
         spent.clone(),
         opened,
     );
-    turn.post_receipts(&model, &spent, &own);
+    turn.post_receipts(model, &spent, &own);
 
     Ok(Report::Ran {
         verdict,
         outcome,
-        model,
+        model: model.model.to_owned(),
     })
 }
 
@@ -631,7 +633,7 @@ fn ask_chooser(
         chooser::ask(
             "opencode",
             opencode,
-            &cfg.models.lesser,
+            cfg.models.lesser,
             &chooser::prompt(&situation),
             &chooser::home(&cfg.workspace),
             chooser::TIMEOUT,
@@ -737,20 +739,20 @@ fn open_log(logs_dir: &Path, id: u64) -> Result<(PathBuf, File)> {
 fn spawn_agent(
     cfg: &Config,
     opencode: &crate::opencode::Version,
-    model: &str,
+    model: Stop,
     turn: &Turn,
     indexed: bool,
     log: &File,
 ) -> Result<Child> {
     // Commits are attributed to the model that authored them; the email comes
     // from the forge's account via identity::resolve.
-    let author = crate::settings::model_author_name(model);
+    let author = crate::settings::model_author_name(model.model);
     Command::new("opencode")
         .arg("run")
         // Which flags keep the session private and pre-approved depends on the
         // opencode: see `Version::run_flags`.
         .args(opencode.run_flags())
-        .args(["--model", model])
+        .args(opencode.model_args(model))
         // One argument, so a clone path with spaces in it stays whole.
         .arg(crate::prompts::sweep_prompt(
             &crate::prompts::Assignment {

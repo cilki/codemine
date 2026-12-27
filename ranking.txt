@@ -1,42 +1,48 @@
-# The models turns may run on, per provider, best first within each tier.
+# The models turns may run on, per provider, best first within each tier, and
+# the efforts each can run at.
 #
-# One `provider/model tier` per line. The provider is the one picked in the
-# settings, the model is the ID opencode and CLIProxyAPI both answer for
+# One `provider/model tier effort...` per line. The provider is the one picked
+# in the settings, the model is the ID opencode and CLIProxyAPI both answer for
 # (CLIProxyAPI serves some models only under their dated IDs), and the tier
 # is `greater` (a turn that has to get things right) or `lesser` (one that
 # just has to get them done cheaply).
 #
-# The settings' slider runs through a provider's lines in this order, so list
-# its `greater` models before its `lesser` ones. For a handle nobody moved:
-# of the models both opencode and the proxy offer, codemine takes the first
-# `greater` line as the greater model and the first `lesser` line as the
-# lesser one. A provider with no `lesser` model on offer uses its greater one
-# for both, and one with no `greater` model on offer the other way round.
-# A model listed nowhere here is never picked, so a new release runs only
-# once it is added.
+# The efforts are the model's variants in `opencode models --verbose`, highest
+# first. The one marked `*` is the default: what the model's API runs it at when
+# a request names none (Google's, what opencode asks for). A model listed
+# without any has no effort to pick.
+#
+# The settings' slider has a stop for each effort of a provider's lines, in this
+# order, so list its `greater` models before its `lesser` ones. For a handle
+# nobody moved: of the models both opencode and the proxy offer, codemine takes
+# the first `greater` line as the greater model and the first `lesser` line as
+# the lesser one, each at its default effort. A provider with no `lesser` model
+# on offer uses its greater one for both, and one with no `greater` model on
+# offer the other way round. A model listed nowhere here is never picked, so a
+# new release runs only once it is added.
 
-anthropic/claude-opus-5-6 greater
-anthropic/claude-opus-5-5 greater
-anthropic/claude-opus-5 greater
-anthropic/claude-opus-4-8 greater
-anthropic/claude-opus-4-7 greater
-anthropic/claude-opus-4-6 greater
-anthropic/claude-sonnet-5-6 lesser
-anthropic/claude-sonnet-5-5 lesser
-anthropic/claude-sonnet-5 lesser
-anthropic/claude-sonnet-4-6 lesser
-anthropic/claude-haiku-5-5 lesser
+anthropic/claude-opus-5-6 greater max xhigh high medium* low
+anthropic/claude-opus-5-5 greater max xhigh high medium* low
+anthropic/claude-opus-5 greater max xhigh high* medium low
+anthropic/claude-opus-4-8 greater max xhigh high* medium low
+anthropic/claude-opus-4-7 greater max xhigh high* medium low
+anthropic/claude-opus-4-6 greater max high* medium low
+anthropic/claude-sonnet-5-6 lesser max xhigh high medium* low
+anthropic/claude-sonnet-5-5 lesser max xhigh high* medium low
+anthropic/claude-sonnet-5 lesser max xhigh high* medium low
+anthropic/claude-sonnet-4-6 lesser max high* medium low
+anthropic/claude-haiku-5-5 lesser max xhigh high medium* low
 anthropic/claude-haiku-4-5-20251001 lesser
 
-openai/gpt-5.6 greater
-openai/gpt-5.5 greater
-openai/gpt-5.4 greater
-openai/gpt-5.2 greater
-openai/gpt-5.4-mini lesser
+openai/gpt-5.6 greater max xhigh high medium* low none
+openai/gpt-5.5 greater xhigh high medium* low none
+openai/gpt-5.4 greater xhigh high medium* low none
+openai/gpt-5.2 greater xhigh high medium* low none
+openai/gpt-5.4-mini lesser xhigh high medium* low none
 
-google/gemini-3.1-pro-preview greater
-google/gemini-pro-latest greater
-google/gemini-3.8-flash lesser
-google/gemini-3.6-flash lesser
-google/gemini-3-flash-preview lesser
-google/gemini-flash-latest lesser
+google/gemini-3.1-pro-preview greater high* medium low
+google/gemini-pro-latest greater high* medium low
+google/gemini-3.8-flash lesser high* medium low
+google/gemini-3.6-flash lesser high* medium low minimal
+google/gemini-3-flash-preview lesser high* medium low minimal
+google/gemini-flash-latest lesser high* medium low

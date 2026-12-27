@@ -18,6 +18,8 @@ use std::sync::OnceLock;
 
 use tracing::info;
 
+use crate::models::Stop;
+
 /// The opencode on `PATH`, as `opencode --version` reported it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Version {
@@ -49,6 +51,21 @@ impl Version {
         match self.v2() {
             true => &["--standalone", "--auto"],
             false => &[],
+        }
+    }
+
+    /// The arguments that name the model and its effort, which opencode calls
+    /// a variant: a flag of its own on 1.x, part of the model on 2.x. The
+    /// effort is named even at the model's default, since without a variant
+    /// opencode leaves thinking off on the older Claude models.
+    pub fn model_args(&self, stop: Stop) -> Vec<String> {
+        let model = stop.model.to_owned();
+        match (stop.effort, self.v2()) {
+            (None, _) => vec!["--model".into(), model],
+            (Some(effort), true) => vec!["--model".into(), format!("{model}#{effort}")],
+            (Some(effort), false) => {
+                vec!["--model".into(), model, "--variant".into(), effort.into()]
+            }
         }
     }
 
@@ -163,6 +180,20 @@ mod tests {
         assert_eq!(parse("1."), None);
         assert_eq!(parse("v.1"), None);
         assert_eq!(parse("a.b.c"), None);
+    }
+
+    #[test]
+    fn the_effort_is_named_the_way_the_version_takes_it() {
+        let args = |major, stop| Version::test(major).model_args(stop).join(" ");
+        let plain = Stop::test("p/m");
+        let max = Stop {
+            effort: Some("max"),
+            ..plain
+        };
+        assert_eq!(args(1, max), "--model p/m --variant max");
+        assert_eq!(args(2, max), "--model p/m#max");
+        assert_eq!(args(1, plain), "--model p/m");
+        assert_eq!(args(2, plain), "--model p/m");
     }
 
     #[test]

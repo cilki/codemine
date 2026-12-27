@@ -550,6 +550,58 @@
       font-size: 0.85em;
     }
 
+    /* The slider and the names under it, which hang down to the left of their
+     ticks: --chars is the longest one's length. Scrolls sideways when the
+     stops don't fit. */
+    #s-models-scroll {
+      --name: calc(var(--chars) * 0.75 * 11px * 0.62);
+      overflow-x: auto;
+      padding: 0 4px 0 var(--name);
+    }
+
+    #s-models-scroll > div {
+      min-width: calc(var(--stops) * 16px);
+    }
+
+    /* Inset by half a thumb, which is how far a range input keeps its ends
+     from the edges. */
+    #s-stops {
+      position: relative;
+      height: calc(var(--name) + 18px);
+      margin: 0 8px;
+      font-size: 11px;
+      line-height: 1;
+      color: #9aa0a6;
+    }
+
+    #s-stops span {
+      position: absolute;
+      border-left: 1px solid rgb(100, 108, 111);
+      height: 5px;
+    }
+
+    /* The first stop of each model. */
+    #s-stops .model {
+      height: 9px;
+      border-color: #9aa0a6;
+    }
+
+    #s-stops i {
+      position: absolute;
+      top: 10px;
+      right: 0;
+      font-family: monospace;
+      font-style: normal;
+      white-space: nowrap;
+      transform: rotate(-45deg);
+      transform-origin: top right;
+    }
+
+    #s-stops .picked i {
+      color: var(--accent);
+      font-weight: bold;
+    }
+
     /* Two range inputs on one track. Only the thumbs take the pointer, so
      the input on top doesn't cover the other's. */
     .slider {
@@ -1345,10 +1397,15 @@
           <select id="s-provider"></select>
           <span class="muted" id="s-provider-models"></span>
           <div id="s-models" hidden
-            title="Weakest model on the left, strongest on the right. The filled handle is the greater model, which turns run on unless the work is mechanical; the hollow one is the lesser model, which does the mechanical turns and picks what runs next. A handle left on its default moves to newer models as codemine adds them.">
-            <div class="slider">
-              <input id="s-lesser" type="range" min="0" step="1" aria-label="lesser model">
-              <input id="s-greater" type="range" min="0" step="1" aria-label="greater model">
+            title="Weakest model on the left, strongest on the right, with a stop for each effort it can run at. The filled handle is the greater model, which turns run on unless the work is mechanical; the hollow one is the lesser model, which does the mechanical turns and picks what runs next. A handle left on its default moves to newer models as codemine adds them. Some tasks ask for an effort of their own, which their tooltips say; their turns run at that instead.">
+            <div id="s-models-scroll">
+              <div>
+                <div class="slider">
+                  <input id="s-lesser" type="range" min="0" step="1" aria-label="lesser model and effort">
+                  <input id="s-greater" type="range" min="0" step="1" aria-label="greater model and effort">
+                </div>
+                <div id="s-stops" aria-hidden="true"></div>
+              </div>
             </div>
             <div class="slider-ends muted">
               <span id="s-lesser-name"></span>
@@ -2131,9 +2188,10 @@
     const repos = new Map();
 
     // The choices from /api/options: the providers routed through the proxy,
-    // each with the ranked models opencode and the proxy offer right now,
-    // best first, and the two that run when none is picked (or why there are
-    // none), and the tasks parsed out of the sweep command.
+    // each with the ranked models opencode and the proxy offer right now, once
+    // per effort ("provider/model effort"), best first, and the two that run
+    // when none is picked (or why there are none), and the tasks parsed out of
+    // the sweep command.
     let options = {providers: [], tasks: []};
 
     // The models picked over those two; null follows the ranking. A pick that
@@ -2157,8 +2215,9 @@
 
     const providerOption = () => options.providers.find(p => p.id === $("s-provider").value);
 
-    // The slider of the selected provider's models, weakest to strongest,
-    // with a handle on each of the two its turns run on.
+    // The slider of the selected provider's models and efforts, weakest to
+    // strongest, with a handle on each of the two its turns run on and a named
+    // tick at every stop.
     function renderProviderModels() {
       const p = providerOption();
       $("s-provider-models").textContent = p?.unavailable ?? "";
@@ -2178,6 +2237,18 @@
           ? `${picks[tier].slice(p.id.length + 1)} not offered` : "default";
         $(`s-${tier}-name`).textContent = `${tier}: ${name}` + (picked ? "" : ` (${missing})`);
       }
+      const names = p.choices.map(choice => choice.slice(p.id.length + 1)).reverse();
+      const scroll = $("s-models-scroll").style;
+      scroll.setProperty("--stops", names.length);
+      scroll.setProperty("--chars", Math.max(...names.map(name => name.length)));
+      const handles = [Number($("s-lesser").value), Number($("s-greater").value)];
+      $("s-stops").replaceChildren(...names.map((name, i) => {
+        const stop = make("span", {}, make("i", {}, name));
+        stop.style.left = `${last ? i / last * 100 : 50}%`;
+        stop.classList.toggle("model", name.split(" ")[0] !== names[i - 1]?.split(" ")[0]);
+        stop.classList.toggle("picked", handles.includes(i));
+        return stop;
+      }));
     }
 
     // A handle moved past the other takes it along, so the greater model is
@@ -2199,7 +2270,8 @@
     // silently dropped, so a hand-edited config.json isn't rewritten behind
     // the user's back, and labelled as the no-op it is.
     function taskColumns() {
-      const offered = new Map(options.tasks.map(t => [t.slug, t.description]));
+      const offered = new Map(options.tasks.map(t =>
+        [t.slug, t.description + (t.effort ? `\n\nRuns at ${t.effort} effort.` : "")]));
       for (const {tasks} of repos.values())
         for (const slug of tasks)
           if (!offered.has(slug))

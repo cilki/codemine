@@ -52,16 +52,29 @@ minutes while the page is open; only Claude logins report usage, so other
 logins show no bars.
 
 The settings pick a provider and, with a two-handled slider, optionally its
-greater and lesser models. `ranking.txt` lists each provider's models best
-first, each tagged `greater` or `lesser`; before every turn codemine takes, for
-each tier, the picked model, or without a pick the first of that tier, out of
-those both opencode and the proxy offer (`models::resolve`). A handle left on
+greater and lesser models and the effort of each: every effort of every model is
+a stop. `ranking.txt` lists each provider's models best first, each tagged
+`greater` or `lesser` and followed by its efforts, the default one marked `*`;
+before every turn codemine takes, for each tier, the picked stop, or without a
+pick the first model of that tier at its default effort, out of those both
+opencode and the proxy offer (`models::resolve`). A handle left on
 the default stores no pick, so it moves on to newer models, and a pick that
 can't run falls back to the default without being forgotten. Turns run on the greater one unless the chooser
 (see *Choosing turns*) picks the lesser, and the chooser runs on the lesser.
 A model opencode refuses during a turn is passed over for the next one down
 until restart. A new model release runs only once it is added to
 `ranking.txt`.
+
+A task can ask for an effort with an `<!-- effort: xhigh -->` line in its section
+of `commands/sweep.md` or `tasks.md` (there it also replaces a built-in task's).
+Its turns run at that instead of the slider's effort, on whichever model was
+picked, or at the nearest effort below that the model has. `review` and `audit`
+ask for `xhigh`, `bump` for `medium`. The line is not shown to the agent.
+
+The effort reaches opencode as a variant (`Version::model_args`), the default
+one included: without a variant opencode leaves thinking off on the older Claude
+models. opencode 2.x fails a run on a variant it doesn't know, so `ranking.txt`
+lists only efforts opencode has for the model.
 
 rtk savings are estimated at 4 bytes per token: the percentage is reliable, the
 token counts approximate.
@@ -231,7 +244,8 @@ prompt tells it to rank waiting people first.
 `## "slug"` heading per task followed by its instructions, which the chooser
 reads too, so say there how often the task is worth a turn. A built-in slug
 appends to that task; any other slug is a new task. A leftover
-`<!-- trigger: … -->` line is dropped with a warning. New slugs are limited to ASCII letters, digits, `-`
+`<!-- trigger: … -->` line is dropped with a warning; an `<!-- effort: … -->`
+line sets the effort the task runs at (see *Proxy*). New slugs are limited to ASCII letters, digits, `-`
 and `_`. `$2`, `$3` and `$4` are filled with the repository, forge and clone.
 Content outside a task section is ignored. The file is read once at startup,
 and a parse failure stops startup.

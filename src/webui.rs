@@ -467,8 +467,8 @@ fn appended(file: &mut std::fs::File, offset: u64) -> std::io::Result<(String, u
 }
 
 /// The choices the settings form renders: the providers routed through the
-/// proxy, each with the models to pick from, best first (the ones in
-/// `ranking.txt` out of an `opencode models` listing fetched once and cached,
+/// proxy, each with the models and efforts to pick from, best first (the ones
+/// in `ranking.txt` out of an `opencode models` listing fetched once and cached,
 /// narrowed to what the proxy serves), and the two its turns run on when none
 /// is picked, or why there are none; and the tasks,
 /// which come from the embedded sweep command so the per-repository toggles
@@ -943,7 +943,7 @@ mod tests {
                 "repos": { "me/repo": { "enabled": true, "tasks": ["docs"] } },
             },
             "provider": "anthropic",
-            "models": { "greater": null, "lesser": "anthropic/claude-haiku-5-5" },
+            "models": { "greater": null, "lesser": "anthropic/claude-haiku-5-5 low" },
             "rate_limit": { "tasks": 1, "hours": 2 },
         });
         let response = request(addr, "PUT", "/api/settings", &update.to_string());
