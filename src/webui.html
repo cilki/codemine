@@ -550,45 +550,38 @@
       font-size: 0.85em;
     }
 
-    /* The slider and the names under it, which hang down to the left of their
-     ticks: --chars is the longest one's length. Scrolls sideways when the
-     stops don't fit. */
-    #s-models-scroll {
+    /* A slider and the names under it, which hang down to the left of their
+     ticks: --chars is the longest one's length. */
+    #s-models,
+    #s-efforts {
       --name: calc(var(--chars) * 0.75 * 11px * 0.62);
-      overflow-x: auto;
-      padding: 0 4px 0 var(--name);
     }
 
-    #s-models-scroll > div {
-      min-width: calc(var(--stops) * 16px);
+    #s-models .slider,
+    #s-efforts .slider {
+      margin-left: var(--name);
     }
 
     /* Inset by half a thumb, which is how far a range input keeps its ends
      from the edges. */
-    #s-stops {
+    .stops {
       position: relative;
       height: calc(var(--name) + 18px);
-      margin: 0 8px;
+      margin: 0 8px 0 calc(var(--name) + 8px);
       font-size: 11px;
       line-height: 1;
       color: #9aa0a6;
     }
 
-    #s-stops span {
+    .stops span {
       position: absolute;
-      border-left: 1px solid rgb(100, 108, 111);
-      height: 5px;
+      border-left: 1px solid #9aa0a6;
+      height: 6px;
     }
 
-    /* The first stop of each model. */
-    #s-stops .model {
-      height: 9px;
-      border-color: #9aa0a6;
-    }
-
-    #s-stops i {
+    .stops i {
       position: absolute;
-      top: 10px;
+      top: 8px;
       right: 0;
       font-family: monospace;
       font-style: normal;
@@ -597,7 +590,7 @@
       transform-origin: top right;
     }
 
-    #s-stops .picked i {
+    .stops .picked i {
       color: var(--accent);
       font-weight: bold;
     }
@@ -661,11 +654,13 @@
       outline: 2px solid #e8eaed;
     }
 
-    #s-lesser {
+    #s-lesser,
+    #s-lowest {
       --thumb: rgb(24, 26, 27);
     }
 
-    #s-greater {
+    #s-greater,
+    #s-highest {
       --thumb: var(--accent);
     }
 
@@ -1397,19 +1392,27 @@
           <select id="s-provider"></select>
           <span class="muted" id="s-provider-models"></span>
           <div id="s-models" hidden
-            title="Weakest model on the left, strongest on the right, with a stop for each effort it can run at. The filled handle is the greater model, which turns run on unless the work is mechanical; the hollow one is the lesser model, which does the mechanical turns and picks what runs next. A handle left on its default moves to newer models as codemine adds them. Some tasks ask for an effort of their own, which their tooltips say; their turns run at that instead.">
-            <div id="s-models-scroll">
-              <div>
-                <div class="slider">
-                  <input id="s-lesser" type="range" min="0" step="1" aria-label="lesser model and effort">
-                  <input id="s-greater" type="range" min="0" step="1" aria-label="greater model and effort">
-                </div>
-                <div id="s-stops" aria-hidden="true"></div>
-              </div>
+            title="Weakest model on the left, strongest on the right. The filled handle is the greater model, which turns run on unless the work is mechanical; the hollow one is the lesser model, which does the mechanical turns and picks what runs next. A handle left on its default moves to newer models as codemine adds them.">
+            <div class="slider">
+              <input id="s-lesser" type="range" min="0" step="1" aria-label="lesser model">
+              <input id="s-greater" type="range" min="0" step="1" aria-label="greater model">
             </div>
+            <div class="stops" aria-hidden="true"></div>
             <div class="slider-ends muted">
               <span id="s-lesser-name"></span>
               <span id="s-greater-name"></span>
+            </div>
+          </div>
+          <div id="s-efforts" hidden
+            title="The efforts turns may run at, on either model. A turn runs at its model's default effort, or at the one its task asks for (the task's tooltip says), moved into this range if it is outside it.">
+            <div class="slider">
+              <input id="s-lowest" type="range" min="0" step="1" aria-label="lowest effort">
+              <input id="s-highest" type="range" min="0" step="1" aria-label="highest effort">
+            </div>
+            <div class="stops" aria-hidden="true"></div>
+            <div class="slider-ends muted">
+              <span id="s-lowest-name"></span>
+              <span id="s-highest-name"></span>
             </div>
           </div>
         </div>
@@ -2188,15 +2191,18 @@
     const repos = new Map();
 
     // The choices from /api/options: the providers routed through the proxy,
-    // each with the ranked models opencode and the proxy offer right now, once
-    // per effort ("provider/model effort"), best first, and the two that run
-    // when none is picked (or why there are none), and the tasks parsed out of
-    // the sweep command.
-    let options = {providers: [], tasks: []};
+    // each with the ranked models opencode and the proxy offer right now, best
+    // first, the efforts those have, lowest first, and the two that run when
+    // none is picked (or why there are none); every effort there is, lowest
+    // first; and the tasks parsed out of the sweep command.
+    let options = {providers: [], efforts: [], tasks: []};
 
     // The models picked over those two; null follows the ranking. A pick that
     // isn't on offer is kept, not rewritten, until its handle is moved.
     let picks = {greater: null, lesser: null};
+
+    // The range of efforts turns stay within; null is no bound.
+    let efforts = {lowest: null, highest: null};
 
     // A stored value that is no longer on offer (a provider from a
     // hand-edited config.json, a task slug an older sweep.md defined) is
@@ -2215,52 +2221,87 @@
 
     const providerOption = () => options.providers.find(p => p.id === $("s-provider").value);
 
-    // The slider of the selected provider's models and efforts, weakest to
-    // strongest, with a handle on each of the two its turns run on and a named
-    // tick at every stop.
-    function renderProviderModels() {
-      const p = providerOption();
-      $("s-provider-models").textContent = p?.unavailable ?? "";
-      $("s-models").hidden = !p?.models;
-      if (!p?.models) return;
-      const last = p.choices.length - 1;
-      for (const tier of ["lesser", "greater"]) {
-        const picked = p.choices.includes(picks[tier]);
-        const model = picked ? picks[tier] : p.models[tier];
-        const name = model.slice(p.id.length + 1);
-        const input = $("s-" + tier);
+    // Two handles on one track, `low` never right of `high`, with a named tick
+    // at each of the `names`, which run left to right.
+    function renderSlider(box, names, low, high) {
+      const last = names.length - 1;
+      for (const [id, at] of [low, high]) {
+        const input = $(id);
         input.max = last;
-        input.value = last - p.choices.indexOf(model);
+        input.value = at;
         input.disabled = !last;
-        input.setAttribute("aria-valuetext", name);
-        const missing = !picked && picks[tier]?.startsWith(p.id + "/")
-          ? `${picks[tier].slice(p.id.length + 1)} not offered` : "default";
-        $(`s-${tier}-name`).textContent = `${tier}: ${name}` + (picked ? "" : ` (${missing})`);
+        input.setAttribute("aria-valuetext", names[at]);
       }
-      const names = p.choices.map(choice => choice.slice(p.id.length + 1)).reverse();
-      const scroll = $("s-models-scroll").style;
-      scroll.setProperty("--stops", names.length);
-      scroll.setProperty("--chars", Math.max(...names.map(name => name.length)));
-      const handles = [Number($("s-lesser").value), Number($("s-greater").value)];
-      $("s-stops").replaceChildren(...names.map((name, i) => {
+      $(box).style.setProperty("--chars", Math.max(...names.map(name => name.length)));
+      $(box).querySelector(".stops").replaceChildren(...names.map((name, i) => {
         const stop = make("span", {}, make("i", {}, name));
         stop.style.left = `${last ? i / last * 100 : 50}%`;
-        stop.classList.toggle("model", name.split(" ")[0] !== names[i - 1]?.split(" ")[0]);
-        stop.classList.toggle("picked", handles.includes(i));
+        stop.classList.toggle("picked", i === low[1] || i === high[1]);
         return stop;
       }));
     }
 
-    // A handle moved past the other takes it along, so the greater model is
-    // never the weaker one and two handles on one spot can't get stuck.
-    function moveModel(tier) {
+    // The selected provider's models, weakest to strongest, with a handle on
+    // each of the two its turns run on, and the range of efforts they run at.
+    function renderProviderModels() {
       const p = providerOption();
-      const at = Number($("s-" + tier).value);
-      const other = tier === "greater" ? "lesser" : "greater";
-      const passed = tier === "greater" ? at < $("s-lesser").value : at > $("s-greater").value;
+      $("s-provider-models").textContent = p?.unavailable ?? "";
+      $("s-models").hidden = !p?.models;
+      $("s-efforts").hidden = !p?.efforts?.length;
+      if (!p?.models) return;
+      const short = model => model.slice(p.id.length + 1);
+      const last = p.choices.length - 1;
+      const handle = tier => {
+        const picked = p.choices.includes(picks[tier]);
+        const model = picked ? picks[tier] : p.models[tier];
+        const missing = !picked && picks[tier]?.startsWith(p.id + "/")
+          ? `${short(picks[tier])} not offered` : "default";
+        $(`s-${tier}-name`).textContent =
+          `${tier}: ${short(model)}` + (picked ? "" : ` (${missing})`);
+        return ["s-" + tier, last - p.choices.indexOf(model)];
+      };
+      renderSlider("s-models", p.choices.map(short).reverse(), handle("lesser"), handle("greater"));
+      if (p.efforts.length) renderEfforts(p.efforts);
+    }
+
+    // A bound the provider's models don't have (set while another was
+    // selected) shows on the nearest stop inside it, else on the end past it.
+    function renderEfforts(stops) {
+      const level = effort => options.efforts.indexOf(effort);
+      const last = stops.length - 1;
+      const {lowest, highest} = efforts;
+      const from = lowest === null ? 0 : stops.findIndex(e => level(e) >= level(lowest));
+      const to = highest === null ? last : stops.findLastIndex(e => level(e) <= level(highest));
+      const high = Math.max(to, 0);
+      const low = Math.min(from < 0 ? last : from, high);
+      renderSlider("s-efforts", stops, ["s-lowest", low], ["s-highest", high]);
+      $("s-lowest-name").textContent = `lowest effort: ${stops[low]}`;
+      $("s-highest-name").textContent = `highest effort: ${stops[high]}`;
+    }
+
+    // The handles a move of `name` puts where it now is: one moved past the
+    // other takes it along, so they never cross and two on one spot can't get
+    // stuck. A handle that stays put keeps what it stores, on offer or not.
+    function movedHandles(name, low, high) {
+      const at = Number($("s-" + name).value);
+      const passed = name === low ? at > $("s-" + high).value : at < $("s-" + low).value;
+      return {at, names: passed ? [low, high] : [name]};
+    }
+
+    function moveModel(moved) {
+      const p = providerOption();
+      const {at, names} = movedHandles(moved, "lesser", "greater");
       const model = p.choices[p.choices.length - 1 - at];
-      for (const t of passed ? [tier, other] : [tier])
-        picks[t] = model === p.models[t] ? null : model;
+      for (const tier of names) picks[tier] = model === p.models[tier] ? null : model;
+      renderProviderModels();
+    }
+
+    // A handle at its end of the slider is no bound.
+    function moveEffort(moved) {
+      const stops = providerOption().efforts;
+      const {at, names} = movedHandles(moved, "lowest", "highest");
+      const end = {lowest: 0, highest: stops.length - 1};
+      for (const side of names) efforts[side] = at === end[side] ? null : stops[at];
       renderProviderModels();
     }
 
@@ -2271,7 +2312,7 @@
     // the user's back, and labelled as the no-op it is.
     function taskColumns() {
       const offered = new Map(options.tasks.map(t =>
-        [t.slug, t.description + (t.effort ? `\n\nRuns at ${t.effort} effort.` : "")]));
+        [t.slug, t.description + (t.effort ? `\n\nAsks for ${t.effort} effort.` : "")]));
       for (const {tasks} of repos.values())
         for (const slug of tasks)
           if (!offered.has(slug))
@@ -2527,6 +2568,7 @@
 
     function renderSettings(s) {
       picks = s.models;
+      efforts = s.efforts;
       renderProviders(s.provider);
       $("proxy-base-url").value = s.proxy.base_url;
       // Both keys are optional, and each is useless for a different reason
@@ -2612,6 +2654,7 @@
         },
         provider: $("s-provider").value,
         models: picks,
+        efforts,
         rate_limit: tasks === null ? null : {tasks, hours: hours ?? 1},
         turn_timeout_secs: minutes === null ? 0 : minutes * 60,
         sign_commits: $("s-sign-commits").checked,
@@ -2829,6 +2872,8 @@
     // controls save themselves.
     for (const tier of ["lesser", "greater"])
       $("s-" + tier).oninput = () => moveModel(tier);
+    for (const side of ["lowest", "highest"])
+      $("s-" + side).oninput = () => moveEffort(side);
     $("settings").addEventListener("input", event => {
       if (event.target.type !== "password") scheduleSave(600);
     });

@@ -16,7 +16,7 @@ use crate::chooser::{self, Consulted};
 use crate::config::{Config, Forge, ForgeKind};
 use crate::deliveries::{CLOCK_SLACK_SECS, Deliveries, Opened};
 use crate::ledger::Ledger;
-use crate::models::Stop;
+use crate::models::ModelEffort;
 use crate::precheck;
 use crate::probe;
 use crate::scan::{Verdict, last_lines};
@@ -207,7 +207,7 @@ impl Turn<'_> {
     /// opened, on whichever repository that was. Best-effort like
     /// `delivered`: a forge that refuses the edit costs the receipt, never
     /// the turn.
-    fn post_receipts(&self, model: Stop, spent: &Spent, own: &[Opened]) {
+    fn post_receipts(&self, model: ModelEffort, spent: &Spent, own: &[Opened]) {
         if own.is_empty() {
             return;
         }
@@ -335,7 +335,10 @@ pub fn run(
         true => cfg.models.lesser,
         false => cfg.models.greater,
     }
-    .at(crate::prompts::task(task).and_then(|task| task.effort.as_deref()));
+    .at(
+        crate::prompts::task(task).and_then(|task| task.effort.as_deref()),
+        &cfg.efforts,
+    );
 
     let id = next_id();
     let (log_path, mut log) = open_log(&cfg.workspace.join("logs"), id)?;
@@ -739,7 +742,7 @@ fn open_log(logs_dir: &Path, id: u64) -> Result<(PathBuf, File)> {
 fn spawn_agent(
     cfg: &Config,
     opencode: &crate::opencode::Version,
-    model: Stop,
+    model: ModelEffort,
     turn: &Turn,
     indexed: bool,
     log: &File,

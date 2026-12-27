@@ -52,11 +52,10 @@ minutes while the page is open; only Claude logins report usage, so other
 logins show no bars.
 
 The settings pick a provider and, with a two-handled slider, optionally its
-greater and lesser models and the effort of each: every effort of every model is
-a stop. `ranking.txt` lists each provider's models best first, each tagged
-`greater` or `lesser` and followed by its efforts, the default one marked `*`;
-before every turn codemine takes, for each tier, the picked stop, or without a
-pick the first model of that tier at its default effort, out of those both
+greater and lesser models. `ranking.txt` lists each provider's models best
+first, each tagged `greater` or `lesser` and followed by its efforts, the
+default one marked `*`; before every turn codemine takes, for each tier, the
+picked model, or without a pick the first of that tier, out of those both
 opencode and the proxy offer (`models::resolve`). A handle left on
 the default stores no pick, so it moves on to newer models, and a pick that
 can't run falls back to the default without being forgotten. Turns run on the greater one unless the chooser
@@ -65,11 +64,18 @@ A model opencode refuses during a turn is passed over for the next one down
 until restart. A new model release runs only once it is added to
 `ranking.txt`.
 
-A task can ask for an effort with an `<!-- effort: xhigh -->` line in its section
-of `commands/sweep.md` or `tasks.md` (there it also replaces a built-in task's).
-Its turns run at that instead of the slider's effort, on whichever model was
-picked, or at the nearest effort below that the model has. `review` and `audit`
-ask for `xhigh`, `bump` for `medium`. The line is not shown to the agent.
+A turn runs at its model's default effort, unless its task asks for another with
+an `<!-- effort: xhigh -->` line in its section of `commands/sweep.md` or
+`tasks.md` (there it also replaces a built-in task's). `review` and `audit` ask
+for `xhigh`, `bump` for `medium`. The line is not shown to the agent.
+
+A second two-handled slider sets the range of efforts turns stay within,
+whichever model they run on: an effort outside it, a task's or a model's
+default, is moved to the nearer end (`ModelEffort::at`). The chooser is held to
+it too. A model without the effort that leaves runs at the nearest below it in
+the range, else at its lowest in the range; one with none in the range runs at
+the nearest below the range, or at its lowest. A handle at its end of the slider
+stores no bound.
 
 The effort reaches opencode as a variant (`Version::model_args`), the default
 one included: without a variant opencode leaves thinking off on the older Claude

@@ -8,14 +8,14 @@
 //! looking — the web UI's turn list is gone with every restart.
 
 use crate::deliveries::format_rfc3339;
-use crate::models::Stop;
+use crate::models::ModelEffort;
 use crate::status::{Savings, TokenUsage};
 
 /// Everything a receipt reports: which task, which model at what
 /// effort, and what it spent.
 pub struct Receipt<'a> {
     pub task: &'a str,
-    pub model: Stop,
+    pub model: ModelEffort,
     /// Epoch seconds.
     pub started: u64,
     pub duration_secs: u64,
@@ -172,9 +172,9 @@ mod tests {
         };
         let receipt = Receipt {
             task: "simplify",
-            model: Stop {
+            model: ModelEffort {
                 effort: Some("xhigh"),
-                ..Stop::test("anthropic/claude-opus-5-5")
+                ..ModelEffort::test("anthropic/claude-opus-5-5")
             },
             // 2026-11-25T20:02:09Z
             started: 1_795_636_929,
@@ -201,7 +201,7 @@ mod tests {
         for rtk in [None, Some(&idle)] {
             let body = Receipt {
                 task: "docs",
-                model: Stop::test("m"),
+                model: ModelEffort::test("m"),
                 started: 0,
                 duration_secs: 5,
                 tokens: None,

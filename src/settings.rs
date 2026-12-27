@@ -31,6 +31,8 @@ pub struct Settings {
     /// The models picked over the ranking's for either tier. Picks of another
     /// provider's models are kept but don't apply (see `crate::models`).
     pub models: crate::models::Picks,
+    /// The efforts turns may run at.
+    pub efforts: crate::models::Efforts,
     /// At most this many completed (not skipped) tasks in any rolling
     /// window; None is unlimited. Configs written while this was a
     /// fractional `hourly_limit` still load: the old key is ignored, so the
@@ -59,6 +61,7 @@ impl Default for Settings {
             forge: ForgeSettings::default(),
             provider: String::new(),
             models: Default::default(),
+            efforts: Default::default(),
             rate_limit: None,
             turn_timeout_secs: 21600,
             schedule: Schedule::default(),
@@ -348,7 +351,8 @@ impl Settings {
             forge: self
                 .runtime_forge()
                 .expect("a forge without problems is active"),
-            models,
+            models: models.within(&self.efforts),
+            efforts: self.efforts.clone(),
             turn_timeout: Duration::from_secs(self.turn_timeout_secs),
             workspace: workspace.to_owned(),
         }
@@ -402,6 +406,7 @@ impl Settings {
             bail!("turn timeout must be positive");
         }
         self.schedule.validate()?;
+        self.efforts.validate()?;
         // Empty is how a forge asks for its default instance; Gitea has
         // none, which `problems` reports instead.
         let url = &self.forge.url;
@@ -560,6 +565,26 @@ mod tests {
         assert!(config.forge.runs("docs", "owner/repo"));
         assert!(!config.forge.runs("bump", "owner/repo"));
         assert_eq!(config.workspace, PathBuf::from("/tmp/ws"));
+    }
+
+    /// Both models, so the chooser's too, start out inside the range.
+    #[test]
+    fn a_config_keeps_its_models_within_the_effort_range() {
+        let mut settings = configured();
+        settings.efforts.highest = Some("low".into());
+        let offered = ["opus-5-6", "sonnet-5-6"].map(|m| format!("anthropic/claude-{m}"));
+        let models = crate::models::resolve(
+            &settings.provider,
+            &settings.models,
+            &offered,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(models.greater.effort, Some("medium"));
+        let config = settings.to_config(Path::new("/tmp/ws"), models);
+        assert_eq!(config.models.greater.effort, Some("low"));
+        assert_eq!(config.models.lesser.effort, Some("low"));
+        assert_eq!(config.efforts, settings.efforts);
     }
 
     /// A stored pick outlives the sweep command that defined it: dropping a

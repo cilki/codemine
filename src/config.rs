@@ -244,6 +244,8 @@ pub struct Config {
     /// runs on the greater one unless the chooser picked the lesser, and the
     /// chooser itself runs on the lesser.
     pub models: crate::models::Models,
+    /// What a task's own effort is kept within.
+    pub efforts: crate::models::Efforts,
     pub turn_timeout: Duration,
     /// Root of the persistent workspace where repositories stay cloned across
     /// turns.

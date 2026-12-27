@@ -467,12 +467,13 @@ fn appended(file: &mut std::fs::File, offset: u64) -> std::io::Result<(String, u
 }
 
 /// The choices the settings form renders: the providers routed through the
-/// proxy, each with the models and efforts to pick from, best first (the ones
-/// in `ranking.txt` out of an `opencode models` listing fetched once and cached,
-/// narrowed to what the proxy serves), and the two its turns run on when none
-/// is picked, or why there are none; and the tasks,
-/// which come from the embedded sweep command so the per-repository toggles
-/// can't drift from the prompt.
+/// proxy, each with the models to pick from, best first (the ones in
+/// `ranking.txt` out of an `opencode models` listing fetched once and cached,
+/// narrowed to what the proxy serves), the efforts those have between them,
+/// and the two its turns run on when none is picked, or why there are none;
+/// every effort there is, lowest first; and the tasks, which come from the
+/// embedded sweep command so the per-repository toggles can't drift from the
+/// prompt.
 async fn api_options(State(state): State<AppState>) -> Json<serde_json::Value> {
     let proxy = state.settings.snapshot().0.proxy;
     // A cache miss shells out to opencode, and the narrowing makes a blocking
@@ -492,8 +493,12 @@ async fn api_options(State(state): State<AppState>) -> Json<serde_json::Value> {
             ) {
                 Ok(models) => json!({
                     "id": provider,
-                    "models": models,
+                    "models": {
+                        "greater": models.greater.model,
+                        "lesser": models.lesser.model,
+                    },
                     "choices": crate::models::choices(provider, &offered),
+                    "efforts": crate::models::efforts(provider, &offered),
                 }),
                 Err(reason) => json!({ "id": provider, "unavailable": reason }),
             },
@@ -501,6 +506,7 @@ async fn api_options(State(state): State<AppState>) -> Json<serde_json::Value> {
         .collect();
     Json(json!({
         "providers": providers,
+        "efforts": crate::models::EFFORTS,
         "tasks": crate::prompts::tasks(),
     }))
 }
@@ -943,7 +949,8 @@ mod tests {
                 "repos": { "me/repo": { "enabled": true, "tasks": ["docs"] } },
             },
             "provider": "anthropic",
-            "models": { "greater": null, "lesser": "anthropic/claude-haiku-5-5 low" },
+            "models": { "greater": null, "lesser": "anthropic/claude-haiku-5-5" },
+            "efforts": { "lowest": "low", "highest": null },
             "rate_limit": { "tasks": 1, "hours": 2 },
         });
         let response = request(addr, "PUT", "/api/settings", &update.to_string());
@@ -957,6 +964,7 @@ mod tests {
         assert_eq!(status["allowance"]["completions"], json!([]));
         let value = body_json(&response);
         assert_eq!(value["models"], update["models"]);
+        assert_eq!(value["efforts"], update["efforts"]);
         assert_eq!(value["forge"]["kind"], "gitlab");
         assert_eq!(value["forge"]["token_set"], true);
         assert!(value["forge"].get("token").is_none());
@@ -981,7 +989,13 @@ mod tests {
         let status = body_json(&request(addr, "GET", "/api/status", ""));
         assert!(status["allowance"].is_null());
 
-        // A limit of no tasks at all is refused, not stored.
+        // A range of efforts that holds none is refused.
+        let mut crossed = update.clone();
+        crossed["efforts"] = json!({ "lowest": "high", "highest": "low" });
+        let response = request(addr, "PUT", "/api/settings", &crossed.to_string());
+        assert!(response.starts_with("HTTP/1.1 422"), "{response}");
+
+        // So is a limit of no tasks at all, and neither is stored.
         let mut zero = update.clone();
         zero["rate_limit"] = json!({ "tasks": 0, "hours": 1 });
         let response = request(addr, "PUT", "/api/settings", &zero.to_string());

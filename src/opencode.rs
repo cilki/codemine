@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 
 use tracing::info;
 
-use crate::models::Stop;
+use crate::models::ModelEffort;
 
 /// The opencode on `PATH`, as `opencode --version` reported it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,9 +58,9 @@ impl Version {
     /// a variant: a flag of its own on 1.x, part of the model on 2.x. The
     /// effort is named even at the model's default, since without a variant
     /// opencode leaves thinking off on the older Claude models.
-    pub fn model_args(&self, stop: Stop) -> Vec<String> {
-        let model = stop.model.to_owned();
-        match (stop.effort, self.v2()) {
+    pub fn model_args(&self, run: ModelEffort) -> Vec<String> {
+        let model = run.model.to_owned();
+        match (run.effort, self.v2()) {
             (None, _) => vec!["--model".into(), model],
             (Some(effort), true) => vec!["--model".into(), format!("{model}#{effort}")],
             (Some(effort), false) => {
@@ -184,9 +184,9 @@ mod tests {
 
     #[test]
     fn the_effort_is_named_the_way_the_version_takes_it() {
-        let args = |major, stop| Version::test(major).model_args(stop).join(" ");
-        let plain = Stop::test("p/m");
-        let max = Stop {
+        let args = |major, run| Version::test(major).model_args(run).join(" ");
+        let plain = ModelEffort::test("p/m");
+        let max = ModelEffort {
             effort: Some("max"),
             ..plain
         };

@@ -12,14 +12,13 @@
 # a request names none (Google's, what opencode asks for). A model listed
 # without any has no effort to pick.
 #
-# The settings' slider has a stop for each effort of a provider's lines, in this
-# order, so list its `greater` models before its `lesser` ones. For a handle
-# nobody moved: of the models both opencode and the proxy offer, codemine takes
-# the first `greater` line as the greater model and the first `lesser` line as
-# the lesser one, each at its default effort. A provider with no `lesser` model
-# on offer uses its greater one for both, and one with no `greater` model on
-# offer the other way round. A model listed nowhere here is never picked, so a
-# new release runs only once it is added.
+# The settings' model slider runs through a provider's lines in this order, so
+# list its `greater` models before its `lesser` ones. For a handle nobody moved:
+# of the models both opencode and the proxy offer, codemine takes the first
+# `greater` line as the greater model and the first `lesser` line as the lesser
+# one. A provider with no `lesser` model on offer uses its greater one for both,
+# and one with no `greater` model on offer the other way round. A model listed
+# nowhere here is never picked, so a new release runs only once it is added.
 
 anthropic/claude-opus-5-6 greater max xhigh high medium* low
 anthropic/claude-opus-5-5 greater max xhigh high medium* low

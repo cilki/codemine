@@ -446,8 +446,8 @@ fn configures_codegraph(path: &Path) -> bool {
 pub struct Task {
     pub slug: String,
     pub description: String,
-    /// The effort its turns run at instead of the slider's, from an
-    /// `<!-- effort: … -->` line.
+    /// The effort its turns run at instead of the model's default, as far as
+    /// the settings' range allows, from an `<!-- effort: … -->` line.
     pub effort: Option<String>,
     /// The section's markdown as the prompt carries it: no heading, no
     /// surrounding blank lines.

@@ -31,7 +31,7 @@ use anyhow::{Context, Result, bail};
 use wait_timeout::ChildExt;
 
 use crate::ledger::History;
-use crate::models::{Models, Stop};
+use crate::models::{ModelEffort, Models};
 use crate::probe::State;
 
 /// How long the chooser may take to answer. A lesser model answers a
@@ -503,7 +503,7 @@ pub fn home(workspace: &Path) -> PathBuf {
 pub fn ask(
     program: &str,
     opencode: &crate::opencode::Version,
-    model: Stop,
+    model: ModelEffort,
     prompt: &str,
     home: &Path,
     timeout: Duration,
@@ -682,8 +682,8 @@ mod tests {
     #[test]
     fn the_prompt_shows_every_repository_and_candidate_and_what_is_known_of_them() {
         let models = Models {
-            greater: Stop::test("anthropic/big"),
-            lesser: Stop::test("anthropic/small"),
+            greater: ModelEffort::test("anthropic/big"),
+            lesser: ModelEffort::test("anthropic/small"),
         };
         let now = 10 * 86_400;
         let mut places = places();
@@ -898,12 +898,20 @@ mod tests {
         let version = crate::opencode::Version::test(1);
         let home = dir.path().join("chooser");
 
-        let output = ask(program, &version, Stop::test("p/m"), "go", &home, TIMEOUT).unwrap();
+        let output = ask(
+            program,
+            &version,
+            ModelEffort::test("p/m"),
+            "go",
+            &home,
+            TIMEOUT,
+        )
+        .unwrap();
         assert_eq!(output, "model=p/m\ncwd=cwd\n");
         let slow = ask(
             program,
             &version,
-            Stop::test("p/m"),
+            ModelEffort::test("p/m"),
             "slow",
             &home,
             Duration::from_millis(300),
