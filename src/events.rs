@@ -202,7 +202,10 @@ fn watch(store: SharedSettings, pending: SharedPending) -> ! {
             continue;
         }
         let kind = forge.kind;
-        let mut feed = match feed(&forge) {
+        // The login is what a command has to mention, and what tells the
+        // bot's own comments apart.
+        let polled = crate::identity::resolve(&mut forge).and_then(|()| feed(&forge));
+        let mut feed = match polled {
             Ok(feed) => {
                 if std::mem::replace(&mut failing, false) {
                     info!("polling {} activity works again", kind.name());
@@ -221,7 +224,7 @@ fn watch(store: SharedSettings, pending: SharedPending) -> ! {
         // Commands first: a thread that carried one is cleared and taken off
         // the feed, so it doesn't also queue its repository for feedback.
         if settings.forge_commands {
-            crate::commands::take(&mut forge, &mut feed, &mut thread_stamps, &pending);
+            crate::commands::take(&forge, &mut feed, &mut thread_stamps, &pending);
         }
         if !queue_activity {
             continue;
@@ -387,21 +390,18 @@ fn closing(entry: &serde_json::Value) -> Closing {
 /// closed, and nobody but the bot had the last word on it. A comment made
 /// while closing — "merged, but please follow up on X" — is someone else's
 /// last word, and keeps the thread. Costs one request for a thread with
-/// comments, none otherwise; a comment that can't be read, or an account
-/// whose login isn't known yet, keeps the thread too.
+/// comments, none otherwise; a comment that can't be read keeps the thread
+/// too.
 fn settled(forge: &Forge, repo: &str, entry: &serde_json::Value) -> bool {
     match closing(entry) {
         Closing::No => false,
         Closing::Silent => true,
         Closing::After(id) => {
-            let Some(login) = crate::identity::login(forge) else {
-                return false;
-            };
             let path = format!("repos/{repo}/issues/comments/{id}");
             forge_json(forge, &path, &path, "").is_ok_and(|comment| {
                 comment["user"]["login"]
                     .as_str()
-                    .is_some_and(|author| author.eq_ignore_ascii_case(&login))
+                    .is_some_and(|author| author.eq_ignore_ascii_case(&forge.login))
             })
         }
     }

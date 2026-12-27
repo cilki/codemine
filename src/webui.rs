@@ -248,7 +248,9 @@ async fn pump(state: AppState, tx: Events) -> Option<()> {
         // or an hourly recheck finds a PR merged or closed.
         let revision = state.deliveries.revision();
         if sent_deliveries != Some(revision) {
-            send(&tx, "deliveries", &state.deliveries.view().to_string()).await?;
+            let states =
+                serde_json::to_string(&state.deliveries.view()).unwrap_or_else(|_| "{}".into());
+            send(&tx, "deliveries", &states).await?;
             sent_deliveries = Some(revision);
         }
         #[cfg_attr(not(feature = "hostinfo"), allow(unused_mut))]
@@ -722,12 +724,14 @@ async fn api_post_unqueue(State(state): State<AppState>, Json(incoming): Json<Qu
                 .runtime_forge()
                 .filter(|forge| forge.kind == kind);
             let read = match forge {
-                Some(forge) => {
+                Some(mut forge) => {
                     let on = repo.clone();
                     // Two forge round trips at least; off the runtime the
                     // event stream shares.
-                    let marked =
-                        tokio::task::spawn_blocking(move || crate::events::dismiss(&forge, &on));
+                    let marked = tokio::task::spawn_blocking(move || {
+                        crate::identity::resolve(&mut forge)?;
+                        crate::events::dismiss(&forge, &on)
+                    });
                     match marked.await {
                         Ok(Ok(read)) => read,
                         failed => {
@@ -1342,8 +1346,12 @@ mod tests {
             {"id": 9, "repository": {"full_name": "me/other"}, "updated_at": "t3",
              "subject": {"type": "Issue", "state": "open"}}
         ]"#;
-        let (forge_url, forge_requests) =
-            crate::precheck::tests::serve(vec![("200 OK", feed), ("200 OK", "{}")]);
+        let account = r#"{"login": "bot", "email": "bot@example.com"}"#;
+        let (forge_url, forge_requests) = crate::precheck::tests::serve(vec![
+            ("200 OK", account),
+            ("200 OK", feed),
+            ("200 OK", "{}"),
+        ]);
         let config = json!({ "forge": { "kind": "gitea", "token": "t", "url": forge_url, "repos": {
             "me/repo": { "enabled": true, "tasks": ["respond"] },
             "me/other": { "enabled": true, "tasks": ["respond"] },
@@ -1391,6 +1399,7 @@ mod tests {
         assert_eq!(
             asked,
             [
+                "GET /api/v1/user HTTP/1.1",
                 "GET /api/v1/notifications HTTP/1.1",
                 "PATCH /api/v1/notifications/threads/7 HTTP/1.1"
             ]

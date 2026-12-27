@@ -139,7 +139,7 @@ pub struct Forge {
     pub token: String,
     /// The account's login on the forge, as PRs name their author; empty
     /// until `identity::resolve` fills it from the forge's whoami endpoint,
-    /// which the main loop does before any turn runs.
+    /// which comes before any turn and any read of the activity feed.
     pub login: String,
     /// The email commits on this forge are authored (and committed) as;
     /// empty until `identity::resolve` fills it from the forge's whoami

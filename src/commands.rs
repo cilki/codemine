@@ -31,7 +31,7 @@ use crate::precheck::{forge_json, project};
 /// for a feedback turn. `seen` is what the previous poll saw, thread id →
 /// stamp, and is replaced by this poll's.
 pub fn take(
-    forge: &mut Forge,
+    forge: &Forge,
     feed: &mut Value,
     seen: &mut BTreeMap<String, String>,
     pending: &Pending,
@@ -44,19 +44,6 @@ pub fn take(
         .filter_map(|entry| Some((thread_id(entry)?, stamp(forge.kind, entry).to_owned())))
         .collect();
     let fresh = fresh(seen, &current);
-    if fresh.is_empty() {
-        *seen = current;
-        return;
-    }
-    // The login is what a command has to mention, and what tells the bot's
-    // own comments apart. Without it nothing is marked seen, so the next
-    // poll tries the same entries again.
-    if forge.login.is_empty()
-        && let Err(err) = crate::identity::resolve(forge)
-    {
-        warn!("not reading forge commands: {err:#}");
-        return;
-    }
     *seen = current;
     let mut handled = BTreeSet::new();
     for entry in entries.iter() {
@@ -453,18 +440,17 @@ mod tests {
         );
     }
 
-    /// Without a fresh entry nothing is fetched or queued — the login isn't
-    /// even resolved — and the entries stay on the feed for the activity
-    /// queue.
+    /// Without a fresh entry nothing is fetched or queued, and the entries
+    /// stay on the feed for the activity queue.
     #[test]
     fn a_feed_with_nothing_new_costs_nothing() {
-        let (mut forge, _) = Forge::sweep(&["me/repo"], &["docs"]);
+        let (forge, _) = Forge::sweep(&["me/repo"], &["docs"]);
         let mut feed = json!([
             {"id": "1", "repository": {"full_name": "me/repo"}, "updated_at": "2"},
         ]);
         let mut seen = BTreeMap::from([("1".to_owned(), "2".to_owned())]);
         let pending = Pending::new();
-        take(&mut forge, &mut feed, &mut seen, &pending);
+        take(&forge, &mut feed, &mut seen, &pending);
         assert!(pending.is_empty());
         assert_eq!(feed.as_array().unwrap().len(), 1);
         assert_eq!(seen["1"], "2");

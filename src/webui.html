@@ -1482,9 +1482,9 @@
     // for the history rather than `turns`, which is already the id of the
     // container the rows go in.
     let turnHistory = [];
-    // What turns delivered: `states` maps forge:repo:kind:number to open,
-    // merged or closed.
-    let deliveryView = {states: {}};
+    // What became of the PRs and issues turns opened: forge:repo:kind:number
+    // to open, merged or closed.
+    let deliveryStates = {};
     // The turn (by its id) a cancel was sent for, so its button stays dead
     // until that turn is gone and can't fire twice or hit its successor.
     let canceling = null;
@@ -1846,7 +1846,7 @@
     // spans two — is keyed by that repository and names it.
     function deliveryLink(turn, d) {
       const key = [turn.forge, d.repo, d.kind, d.number].join(":");
-      const status = deliveryView.states[key] || "open";
+      const status = deliveryStates[key] || "open";
       const where = d.repo === turn.repo ? "" : d.repo;
       const kind = d.kind === "pr" ? "PR " : "issue ";
       return make("a", {
@@ -2092,7 +2092,7 @@
       });
       // Sent when a turn ends or a recheck finds a PR merged or closed.
       events.addEventListener("deliveries", event => {
-        deliveryView = JSON.parse(event.data);
+        deliveryStates = JSON.parse(event.data);
         if (state) render();
       });
       events.addEventListener("log", event => setLog(JSON.parse(event.data)));

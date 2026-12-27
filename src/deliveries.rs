@@ -10,10 +10,10 @@
 //! repositories leaves a PR on each, and every one of them is followed under
 //! the repository it lives on.
 //!
-//! Kept in `deliveries.json` at the workspace root, next to the draw ledger,
-//! since the turn list is gone with every restart and this is worth keeping
-//! across them. Losing it costs the history and nothing else, so a malformed
-//! file is logged and dropped rather than failing startup.
+//! Kept in `deliveries.json` at the workspace root rather than on the turn
+//! list's records, since a PR can stay open longer than its turn is listed.
+//! Losing it costs the history and nothing else, so a malformed file is
+//! logged and dropped rather than failing startup.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -85,14 +85,13 @@ pub struct Answer {
     pub head: Option<Head>,
 }
 
-/// One delivery as the file keeps it: the task that opened it and what
-/// settling it needs. The page links a delivery from its turn's record, so
-/// the link isn't kept here.
+/// One delivery as the file keeps it: what settling it needs. The page links
+/// a delivery from its turn's record, so neither the link nor the task that
+/// opened it is kept here.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 struct Delivery {
     forge: ForgeKind,
     repo: String,
-    task: String,
     kind: Kind,
     number: u64,
     state: State,
@@ -173,7 +172,6 @@ impl Deliveries {
             ledger.deliveries.push(Delivery {
                 forge,
                 repo: opened.repo.clone(),
-                task: task.to_owned(),
                 kind: opened.kind,
                 number: opened.number,
                 state: State::Open,
@@ -266,14 +264,13 @@ impl Deliveries {
 
     /// What the page shows: each delivery's state by its key, for the turn
     /// rows.
-    pub fn view(&self) -> serde_json::Value {
+    pub fn view(&self) -> BTreeMap<String, State> {
         let ledger = self.ledger.lock();
-        let states: BTreeMap<String, State> = ledger
+        ledger
             .deliveries
             .iter()
             .map(|d| (d.key(), d.state))
-            .collect();
-        serde_json::json!({ "states": states })
+            .collect()
     }
 
     /// Write the ledger back out. A failure costs the history after the next
@@ -539,8 +536,8 @@ mod tests {
         // deleted, the failed one included.
         ledger.settle_with(ForgeKind::Gitea, 2 * RECHECK_SECS, ask, delete);
         let view = ledger.view();
-        assert_eq!(view["states"]["gitea:me/repo:pr:3"], "merged");
-        assert_eq!(view["states"]["gitea:me/repo:pr:4"], "open");
+        assert_eq!(view["gitea:me/repo:pr:3"], State::Merged);
+        assert_eq!(view["gitea:me/repo:pr:4"], State::Open);
         assert_eq!(deleted.into_inner(), ["Pr-1", "Pr-2", "Pr-3"]);
     }
 
@@ -712,9 +709,9 @@ mod tests {
         );
 
         let view = ledger.view();
-        assert_eq!(view["states"]["gitea:me/repo:pr:1"], "merged");
-        assert_eq!(view["states"]["gitea:me/repo:pr:2"], "open");
-        assert_eq!(view["states"]["github:me/repo:pr:4"], "open");
+        assert_eq!(view["gitea:me/repo:pr:1"], State::Merged);
+        assert_eq!(view["gitea:me/repo:pr:2"], State::Open);
+        assert_eq!(view["github:me/repo:pr:4"], State::Open);
     }
 
     /// A delivery is the turn's that first finds it: one found again by a
@@ -743,7 +740,10 @@ mod tests {
         assert_eq!(ledger.revision(), revision);
         assert_eq!(
             ledger.view(),
-            json!({"states": {"gitea:me/repo:pr:3": "open", "gitea:me/repo:pr:4": "open"}})
+            BTreeMap::from([
+                ("gitea:me/repo:pr:3".to_owned(), State::Open),
+                ("gitea:me/repo:pr:4".to_owned(), State::Open),
+            ])
         );
     }
 
@@ -777,7 +777,10 @@ mod tests {
         );
         assert_eq!(
             ledger.view(),
-            json!({"states": {"gitea:me/lib:pr:3": "merged", "gitea:me/repo:pr:3": "open"}})
+            BTreeMap::from([
+                ("gitea:me/lib:pr:3".to_owned(), State::Merged),
+                ("gitea:me/repo:pr:3".to_owned(), State::Open),
+            ])
         );
     }
 
@@ -790,11 +793,11 @@ mod tests {
         let path = dir.path().join("deliveries.json");
         let reloaded = Deliveries::load(path.clone());
         assert_eq!(reloaded.view(), ledger.view());
-        assert_eq!(reloaded.view()["states"]["gitea:me/repo:pr:7"], "open");
+        assert_eq!(reloaded.view()["gitea:me/repo:pr:7"], State::Open);
 
         std::fs::write(&path, "{ not json").unwrap();
         let reloaded = Deliveries::load(path);
-        assert_eq!(reloaded.view(), json!({"states": {}}));
+        assert!(reloaded.view().is_empty());
     }
 
     #[test]
