@@ -2675,9 +2675,8 @@
     // that failed says so rather than leaving the bars out without a word.
     function renderUsage(h) {
       const box = $("proxy-usage");
-      const managed = !!(h && h.proxy_up && h.managed && h.connected && h.usage_tracked);
-      box.hidden = !managed;
-      if (!managed) return;
+      box.hidden = !h?.usage_tracked;
+      if (box.hidden) return;
       const windows = [["5h", h.usage?.five_hour], ["7d", h.usage?.seven_day]]
         .filter(([, usage]) => usage);
       if (!windows.length) {

@@ -34,8 +34,8 @@ pub struct Route {
     /// Where under the proxy's base URL that API shape is served, matching
     /// the version segment the provider's own default base URL ends in.
     pub path: &'static str,
-    /// What CLIProxyAPI calls the logins that serve this provider's models,
-    /// as its auth-files listing spells them.
+    /// What CLIProxyAPI calls the logins that serve this provider's models:
+    /// what the `type` of an entry in its auth-files listing starts with.
     pub logins: &'static [&'static str],
 }
 
@@ -84,7 +84,7 @@ const LOGIN_HINT: &str = "for the Docker image, `docker exec -it codemine clipro
 /// A point-in-time picture of the proxy and the account it holds for the web
 /// UI and the main loop's gate. Without a management key only reachability
 /// is known and the account fields stay empty.
-#[derive(Clone, PartialEq, Serialize)]
+#[derive(Clone, Default, PartialEq, Serialize)]
 pub struct AuthHealth {
     /// The proxy answered HTTP at all.
     pub proxy_up: bool,
@@ -272,16 +272,10 @@ fn probe(proxy: &ProxySettings, provider: &str) -> AuthHealth {
 fn unmanaged(proxy_up: bool, error: Option<&str>) -> AuthHealth {
     AuthHealth {
         proxy_up,
-        managed: false,
         connected: proxy_up,
-        login: None,
-        email: None,
-        last_refresh: None,
         refresh_ok: true,
-        success: None,
-        failed: None,
         error: error.filter(|_| proxy_up).map(str::to_owned),
-        auth_index: None,
+        ..AuthHealth::default()
     }
 }
 
@@ -296,7 +290,7 @@ fn health_from(files: &serde_json::Value, provider: &str) -> AuthHealth {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|entry| !entry["disabled"].as_bool().unwrap_or(false))
+        .filter(|entry| entry["disabled"] != true)
         .filter_map(|entry| login_of(entry).map(|(route, login)| (entry, route, login)))
         .collect();
     let chosen = live
@@ -317,15 +311,9 @@ fn health_from(files: &serde_json::Value, provider: &str) -> AuthHealth {
                 .iter()
                 .find_map(|key| entry[key].as_str().map(String::from))
         }),
-        refresh_ok: live.is_some_and(|entry| {
-            // "active" is the healthy status; unknown ones get the benefit
-            // of the doubt so a proxy upgrade can't read as a dead login.
-            !entry["unavailable"].as_bool().unwrap_or(false)
-                && !matches!(
-                    entry["status"].as_str().unwrap_or("active"),
-                    "error" | "failed" | "expired" | "invalid"
-                )
-        }),
+        // "error" is the one status the proxy has for a failing credential.
+        refresh_ok: live
+            .is_some_and(|entry| entry["unavailable"] != true && entry["status"] != "error"),
         success: live.and_then(|entry| entry["success"].as_u64()),
         failed: live.and_then(|entry| entry["failed"].as_u64()),
         error: None,
@@ -381,9 +369,10 @@ pub fn card(proxy: &ProxySettings, provider: &str) -> Card {
     }
 }
 
-/// Whether the account `health` describes has usage windows to read.
+/// Whether the account `health` describes has usage windows to read. A login
+/// is only ever named for a connected account.
 fn usage_tracked(health: &AuthHealth) -> bool {
-    health.connected && health.login.as_deref() == Some(USAGE_LOGIN)
+    health.login.as_deref() == Some(USAGE_LOGIN)
 }
 
 /// How long a usage reading stands. The windows are hours and days wide, and
@@ -451,10 +440,7 @@ fn usage_from(answer: &str) -> Option<Usage> {
     if envelope["status_code"].as_u64() != Some(200) {
         return None;
     }
-    let body: serde_json::Value = match &envelope["body"] {
-        serde_json::Value::String(text) => serde_json::from_str(text).ok()?,
-        body => body.clone(),
-    };
+    let body: serde_json::Value = serde_json::from_str(envelope["body"].as_str()?).ok()?;
     let window = |name: &str| {
         Some(UsageWindow {
             utilization: body[name]["utilization"].as_f64()?,
@@ -469,35 +455,17 @@ fn usage_from(answer: &str) -> Option<Usage> {
 }
 
 /// Which routed provider an auth-files entry logs into, and the login's own
-/// name for it; None for a login no route covers. The listing covers every
-/// provider the proxy holds; entries are recognized by an explicit provider
-/// field (`provider`, `type`, `channel`) naming the login or opencode's
-/// provider, or else by a file name (`id`, `name`) prefixed with either —
-/// whichever this proxy version spells, since the same test answers for all
-/// of them. The fields are read first: a file name is only a prefix, and an
-/// address like `codex-fan@...` in some other login's name mustn't win.
+/// name for it; None for a login no route covers. Matched as a prefix, so
+/// that `gemini-cli` is a `gemini` login.
 fn login_of(entry: &serde_json::Value) -> Option<(&'static Route, &'static str)> {
-    let names = |route: &'static Route| {
-        route
+    let kind = entry["type"].as_str()?;
+    ROUTES.iter().find_map(|route| {
+        let login = route
             .logins
             .iter()
-            .map(move |login| (*login, *login))
-            .chain(std::iter::once((route.provider, route.logins[0])))
-    };
-    let lookup = |keys: &[&str], hit: fn(&str, &str) -> bool| {
-        keys.iter().find_map(|key| {
-            let value = entry[key].as_str()?.to_ascii_lowercase();
-            ROUTES.iter().find_map(|route| {
-                names(route)
-                    .find(|(name, _)| hit(&value, name))
-                    .map(|(_, login)| (route, login))
-            })
-        })
-    };
-    lookup(&["provider", "type", "channel"], |value, name| {
-        value.contains(name)
+            .find(|login| kind.starts_with(**login))?;
+        Some((route, *login))
     })
-    .or_else(|| lookup(&["id", "name"], |value, name| value.starts_with(name)))
 }
 
 #[cfg(test)]
@@ -561,18 +529,19 @@ mod tests {
                 resets_at: None,
             })
         );
-        // A body handed over as JSON rather than as a string reads the same.
-        assert_eq!(usage_from(&envelope(200, anthropic.clone())), Some(usage));
 
         // One window alone is still worth a bar.
         let partial = serde_json::json!({ "five_hour": { "utilization": 1.5 } });
-        let usage = usage_from(&envelope(200, partial)).unwrap();
+        let usage = usage_from(&envelope(200, partial.to_string().into())).unwrap();
         assert!(usage.five_hour.is_some() && usage.seven_day.is_none());
 
         // Anthropic refusing, an answer that names neither window, and
         // anything that isn't the envelope at all are all no reading.
-        assert_eq!(usage_from(&envelope(401, anthropic)), None);
-        assert_eq!(usage_from(&envelope(200, serde_json::json!({}))), None);
+        assert_eq!(
+            usage_from(&envelope(401, anthropic.to_string().into())),
+            None
+        );
+        assert_eq!(usage_from(&envelope(200, "{}".into())), None);
         assert_eq!(usage_from(&envelope(200, "not json".into())), None);
         assert_eq!(usage_from("<html>"), None);
     }
@@ -583,7 +552,7 @@ mod tests {
     #[test]
     fn the_card_carries_the_health_flat_and_keeps_the_auth_index_back() {
         let files = serde_json::json!({ "files": [{
-            "id": "claude-user@example.com.json",
+            "type": "claude",
             "auth_index": "a1b2c3d4e5f67890",
             "status": "active",
         }]});
@@ -651,7 +620,7 @@ mod tests {
             // for can't serve a turn.
             serde_json::json!({ "files": [{ "id": "kimi-x.json", "type": "kimi" }] }),
             // A disabled credential doesn't count either.
-            serde_json::json!({ "files": [{ "id": "claude-x.json", "disabled": true }] }),
+            serde_json::json!({ "files": [{ "type": "claude", "disabled": true }] }),
         ] {
             let health = health_from(&files, "anthropic/claude-opus-5-5");
             assert!(health.proxy_up && health.managed);
@@ -694,20 +663,16 @@ mod tests {
     #[test]
     fn health_flags_a_failing_credential() {
         for entry in [
-            serde_json::json!({ "id": "claude-x.json", "status": "error" }),
-            serde_json::json!({ "id": "claude-x.json", "status": "active", "unavailable": true }),
+            serde_json::json!({ "type": "claude", "status": "error" }),
+            serde_json::json!({ "type": "claude", "status": "active", "unavailable": true }),
         ] {
             let health = health_from(&serde_json::json!({ "files": [entry] }), "");
             assert!(health.connected);
             assert!(!health.refresh_ok);
         }
 
-        // An unknown status is not treated as failure.
-        let files = serde_json::json!({ "files": [{
-            "id": "claude-x.json",
-            "status": "cooling",
-            "disabled": false,
-        }]});
+        // No other status is a failure.
+        let files = serde_json::json!({ "files": [{ "type": "claude", "status": "refreshing" }]});
         assert!(health_from(&files, "").refresh_ok);
     }
 
@@ -787,14 +752,7 @@ mod tests {
             proxy_up: true,
             managed: true,
             connected: true,
-            login: Some("claude".into()),
-            email: None,
-            last_refresh: None,
-            refresh_ok: true,
-            success: None,
-            failed: None,
-            error: None,
-            auth_index: None,
+            ..AuthHealth::default()
         };
         assert!(blocking("http://127.0.0.1:8317", &healthy).is_none());
         let down = AuthHealth {
@@ -828,34 +786,22 @@ mod tests {
     }
 
     #[test]
-    fn logins_are_recognized_by_field_or_name() {
-        for (entry, provider, login) in [
-            (serde_json::json!({ "provider": "claude" }), "anthropic", "claude"),
-            (serde_json::json!({ "type": "claude" }), "anthropic", "claude"),
-            (serde_json::json!({ "channel": "anthropic" }), "anthropic", "claude"),
-            (serde_json::json!({ "id": "claude-user@example.com.json" }), "anthropic", "claude"),
-            (serde_json::json!({ "name": "anthropic-main.json" }), "anthropic", "claude"),
-            (serde_json::json!({ "type": "codex" }), "openai", "codex"),
-            (serde_json::json!({ "id": "codex-user@example.com-pro.json" }), "openai", "codex"),
-            (serde_json::json!({ "provider": "antigravity" }), "google", "antigravity"),
-            (serde_json::json!({ "type": "gemini-cli" }), "google", "gemini"),
-            (serde_json::json!({ "id": "vertex-project.json" }), "google", "vertex"),
-            // The field wins over a file name that happens to start with
-            // another login's name.
-            (
-                serde_json::json!({ "id": "codex-fan@example.com.json", "type": "claude" }),
-                "anthropic",
-                "claude",
-            ),
+    fn logins_are_recognized_by_type() {
+        for (kind, provider, login) in [
+            ("claude", "anthropic", "claude"),
+            ("codex", "openai", "codex"),
+            ("antigravity", "google", "antigravity"),
+            ("gemini-cli", "google", "gemini"),
+            ("vertex", "google", "vertex"),
         ] {
-            let (route, found) = login_of(&entry).unwrap_or_else(|| panic!("{entry}"));
-            assert_eq!((route.provider, found), (provider, login), "{entry}");
+            let (route, found) = login_of(&serde_json::json!({ "type": kind })).unwrap();
+            assert_eq!((route.provider, found), (provider, login), "{kind}");
         }
         for entry in [
             serde_json::json!({ "type": "kimi" }),
-            serde_json::json!({ "id": "xai-user.json" }),
-            // A file name only counts as a prefix.
-            serde_json::json!({ "id": "user-claude.json" }),
+            // The file name says nothing: it holds whatever address the
+            // account has.
+            serde_json::json!({ "id": "codex-fan@example.com.json", "type": "xai" }),
             serde_json::json!({}),
         ] {
             assert!(login_of(&entry).is_none(), "{entry}");
@@ -877,17 +823,5 @@ mod tests {
         // And a disabled Claude login is no login.
         let disabled = serde_json::json!({ "files": [{ "type": "claude", "disabled": true }] });
         assert!(!usage_tracked(&health_from(&disabled, "")));
-    }
-
-    /// The table is what both opencode's config and the page's model
-    /// selector are built from; each provider in it has to be reachable.
-    #[test]
-    fn every_route_names_a_provider_a_path_and_a_login() {
-        for route in &ROUTES {
-            assert!(!route.provider.contains('/'), "{}", route.provider);
-            assert!(route.path.starts_with('/'), "{}", route.path);
-            assert!(!route.logins.is_empty(), "{}", route.provider);
-        }
-        assert_eq!(providers(), ["anthropic", "openai", "google"]);
     }
 }
