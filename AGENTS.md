@@ -64,18 +64,13 @@ A model opencode refuses during a turn is passed over for the next one down
 until restart. A new model release runs only once it is added to
 `ranking.txt`.
 
-A turn runs at its model's default effort, unless its task asks for another with
-an `<!-- effort: xhigh -->` line in its section of `commands/sweep.md` or
-`tasks.md` (there it also replaces a built-in task's). `review` and `audit` ask
-for `xhigh`, `bump` for `medium`. The line is not shown to the agent.
-
-A second two-handled slider sets the range of efforts turns stay within,
-whichever model they run on: an effort outside it, a task's or a model's
-default, is moved to the nearer end (`ModelEffort::at`). The chooser is held to
-it too. A model without the effort that leaves runs at the nearest below it in
-the range, else at its lowest in the range; one with none in the range runs at
-the nearest below the range, or at its lowest. A handle at its end of the slider
-stores no bound.
+A turn runs at its model's default effort, kept within the range a second
+two-handled slider sets: a default outside it is moved to the nearer end
+(`ModelEffort::within`). The range holds for both models, so for the chooser
+too, and only the settings have a say: a task can't ask for an effort. A model
+without the effort that leaves runs at the nearest below it in the range, else
+at its lowest in the range; one with none in the range runs at the nearest below
+the range, or at its lowest. A handle at its end of the slider stores no bound.
 
 The effort reaches opencode as a variant (`Version::model_args`), the default
 one included: without a variant opencode leaves thinking off on the older Claude
@@ -250,8 +245,7 @@ prompt tells it to rank waiting people first.
 `## "slug"` heading per task followed by its instructions, which the chooser
 reads too, so say there how often the task is worth a turn. A built-in slug
 appends to that task; any other slug is a new task. A leftover
-`<!-- trigger: … -->` line is dropped with a warning; an `<!-- effort: … -->`
-line sets the effort the task runs at (see *Proxy*). New slugs are limited to ASCII letters, digits, `-`
+`<!-- trigger: … -->` line is dropped with a warning. New slugs are limited to ASCII letters, digits, `-`
 and `_`. `$2`, `$3` and `$4` are filled with the repository, forge and clone.
 Content outside a task section is ignored. The file is read once at startup,
 and a parse failure stops startup.

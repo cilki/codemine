@@ -334,11 +334,7 @@ pub fn run(
     let model = match chosen.as_ref().is_some_and(|chosen| chosen.lesser) {
         true => cfg.models.lesser,
         false => cfg.models.greater,
-    }
-    .at(
-        crate::prompts::task(task).and_then(|task| task.effort.as_deref()),
-        &cfg.efforts,
-    );
+    };
 
     let id = next_id();
     let (log_path, mut log) = open_log(&cfg.workspace.join("logs"), id)?;

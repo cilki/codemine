@@ -1404,7 +1404,7 @@
             </div>
           </div>
           <div id="s-efforts" hidden
-            title="The efforts turns may run at, on either model. A turn runs at its model's default effort, or at the one its task asks for (the task's tooltip says), moved into this range if it is outside it.">
+            title="The efforts turns may run at, on either model. A turn runs at its model's default effort, moved into this range if it is outside it.">
             <div class="slider">
               <input id="s-lowest" type="range" min="0" step="1" aria-label="lowest effort">
               <input id="s-highest" type="range" min="0" step="1" aria-label="highest effort">
@@ -2311,8 +2311,7 @@
     // silently dropped, so a hand-edited config.json isn't rewritten behind
     // the user's back, and labelled as the no-op it is.
     function taskColumns() {
-      const offered = new Map(options.tasks.map(t =>
-        [t.slug, t.description + (t.effort ? `\n\nAsks for ${t.effort} effort.` : "")]));
+      const offered = new Map(options.tasks.map(t => [t.slug, t.description]));
       for (const {tasks} of repos.values())
         for (const slug of tasks)
           if (!offered.has(slug))

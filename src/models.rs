@@ -49,7 +49,7 @@ impl Efforts {
 
     pub fn validate(&self) -> Result<()> {
         for effort in [&self.lowest, &self.highest].into_iter().flatten() {
-            if !is_effort(effort) {
+            if level(effort).is_none() {
                 bail!("there is no effort \"{effort}\"");
             }
         }
@@ -71,13 +71,12 @@ pub struct ModelEffort {
 }
 
 impl ModelEffort {
-    /// The same model at the effort a task `requested`, or without a request
-    /// at its own, kept within `range`. A model that lacks that effort runs at
-    /// the nearest below it that is in the range, else at its lowest in the
-    /// range. One with none in the range runs at the nearest below the range,
-    /// else at its lowest.
-    pub fn at(self, requested: Option<&str>, range: &Efforts) -> ModelEffort {
-        let Some(wanted) = requested.or(self.effort).and_then(level) else {
+    /// The same model with its effort kept within `range`. A model that lacks
+    /// the effort that leaves runs at the nearest below it that is in the
+    /// range, else at its lowest in the range. One with none in the range runs
+    /// at the nearest below the range, else at its lowest.
+    fn within(self, range: &Efforts) -> ModelEffort {
+        let Some(wanted) = self.effort.and_then(level) else {
             return self;
         };
         let Some(line) = ranking().find(|line| line.model == self.model) else {
@@ -122,8 +121,8 @@ impl Models {
     /// The same models, their efforts kept within `range`.
     pub fn within(&self, range: &Efforts) -> Models {
         Models {
-            greater: self.greater.at(None, range),
-            lesser: self.lesser.at(None, range),
+            greater: self.greater.within(range),
+            lesser: self.lesser.within(range),
         }
     }
 }
@@ -135,11 +134,6 @@ impl Models {
 pub struct Picks {
     pub greater: Option<String>,
     pub lesser: Option<String>,
-}
-
-/// Whether `effort` is one a task can ask for.
-pub fn is_effort(effort: &str) -> bool {
-    level(effort).is_some()
 }
 
 #[cfg(test)]
@@ -347,54 +341,34 @@ mod tests {
         line.at_default()
     }
 
-    /// A task's effort replaces the model's default, on whichever model the
-    /// turn runs, as near as that model gets to it.
-    #[test]
-    fn a_requested_effort_replaces_the_default() {
-        let any = Efforts::default();
-        let opus = at_default("anthropic/claude-opus-5-6");
-        assert_eq!(opus.effort, Some("medium"));
-        assert_eq!(opus.at(None, &any), opus);
-        assert_eq!(opus.at(Some("xhigh"), &any).effort, Some("xhigh"));
-        // Lower than any it has, and one between two it has.
-        assert_eq!(opus.at(Some("none"), &any).effort, Some("low"));
-        let older = at_default("anthropic/claude-opus-4-6");
-        assert_eq!(older.at(Some("xhigh"), &any).effort, Some("high"));
-        // A model with no efforts runs as it is.
-        let haiku = at_default("anthropic/claude-haiku-4-5-20251001");
-        assert_eq!(haiku.at(Some("max"), &range("low", "high")), haiku);
-        assert_eq!(haiku.to_string(), haiku.model);
-    }
-
-    /// The range holds for a task's effort and a model's default alike.
+    /// A default outside the range moves to its nearer end, or as near to it
+    /// as the model gets.
     #[test]
     fn efforts_stay_within_the_range() {
         let opus = at_default("anthropic/claude-opus-5-6");
-        let effort = |requested, range| opus.at(requested, &range).effort;
-        assert_eq!(effort(None, range("low", "max")), Some("medium"));
-        assert_eq!(effort(None, range("high", "max")), Some("high"));
-        assert_eq!(effort(None, range("low", "low")), Some("low"));
-        assert_eq!(effort(Some("xhigh"), range("low", "high")), Some("high"));
-        assert_eq!(effort(Some("low"), range("medium", "max")), Some("medium"));
+        let effort = |range| opus.within(&range).effort;
+        assert_eq!(effort(Efforts::default()), Some("medium"));
+        assert_eq!(effort(range("low", "max")), Some("medium"));
+        assert_eq!(effort(range("high", "max")), Some("high"));
+        assert_eq!(effort(range("low", "low")), Some("low"));
         let from_high = Efforts {
             highest: None,
             ..range("high", "max")
         };
-        assert_eq!(effort(None, from_high.clone()), Some("high"));
-        assert_eq!(effort(Some("max"), from_high), Some("max"));
+        assert_eq!(effort(from_high), Some("high"));
 
         // No xhigh on this one: the range's max is nearer than leaving it, and
-        // with nothing in the range it runs just below.
+        // with nothing in the range it runs just below, or at its lowest.
         let older = at_default("anthropic/claude-opus-4-6");
-        assert_eq!(older.at(None, &range("xhigh", "max")).effort, Some("max"));
-        assert_eq!(
-            older.at(Some("low"), &range("xhigh", "xhigh")).effort,
-            Some("high")
-        );
-        assert_eq!(
-            older.at(None, &range("none", "minimal")).effort,
-            Some("low")
-        );
+        let effort = |range| older.within(&range).effort;
+        assert_eq!(effort(range("xhigh", "max")), Some("max"));
+        assert_eq!(effort(range("xhigh", "xhigh")), Some("high"));
+        assert_eq!(effort(range("none", "minimal")), Some("low"));
+
+        // A model with no efforts runs as it is.
+        let haiku = at_default("anthropic/claude-haiku-4-5-20251001");
+        assert_eq!(haiku.within(&range("low", "high")), haiku);
+        assert_eq!(haiku.to_string(), haiku.model);
     }
 
     #[test]

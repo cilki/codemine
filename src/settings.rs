@@ -352,7 +352,6 @@ impl Settings {
                 .runtime_forge()
                 .expect("a forge without problems is active"),
             models: models.within(&self.efforts),
-            efforts: self.efforts.clone(),
             turn_timeout: Duration::from_secs(self.turn_timeout_secs),
             workspace: workspace.to_owned(),
         }
@@ -584,7 +583,6 @@ mod tests {
         let config = settings.to_config(Path::new("/tmp/ws"), models);
         assert_eq!(config.models.greater.effort, Some("low"));
         assert_eq!(config.models.lesser.effort, Some("low"));
-        assert_eq!(config.efforts, settings.efforts);
     }
 
     /// A stored pick outlives the sweep command that defined it: dropping a

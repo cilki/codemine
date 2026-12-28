@@ -446,9 +446,6 @@ fn configures_codegraph(path: &Path) -> bool {
 pub struct Task {
     pub slug: String,
     pub description: String,
-    /// The effort its turns run at instead of the model's default, as far as
-    /// the settings' range allows, from an `<!-- effort: … -->` line.
-    pub effort: Option<String>,
     /// The section's markdown as the prompt carries it: no heading, no
     /// surrounding blank lines.
     #[serde(skip)]
@@ -508,7 +505,7 @@ pub fn tasks() -> &'static [Task] {
 /// sections themselves, and the prose after them. The task sections are the
 /// run of `## "slug"` headings; the first other heading after them starts
 /// the trailer, and everything from there on is kept as it is.
-fn parse_sweep(source: &str) -> Result<(String, Vec<Task>, String)> {
+fn parse_sweep(source: &str) -> (String, Vec<Task>, String) {
     let mut preamble = String::new();
     let mut sections: Vec<(&str, Vec<&str>)> = Vec::new();
     let mut trailer = String::new();
@@ -531,8 +528,8 @@ fn parse_sweep(source: &str) -> Result<(String, Vec<Task>, String)> {
     let tasks = sections
         .into_iter()
         .map(|(slug, lines)| section(slug, &lines))
-        .collect::<Result<_>>()?;
-    Ok((preamble, tasks, trailer))
+        .collect();
+    (preamble, tasks, trailer)
 }
 
 /// The slug a `## "slug"` heading line names.
@@ -542,38 +539,29 @@ fn section_slug(line: &str) -> Option<&str> {
         .and_then(|s| s.strip_suffix('"'))
 }
 
-/// One task section's lines as a task, kept as its body. An
-/// `<!-- effort: … -->` line is for the runner and not the agent, so it is
-/// taken out; one that names no effort is an error. A
+/// One task section's lines as a task, kept as its body. A
 /// `<!-- trigger: … -->` line, which said what gave the task a turn before
 /// the chooser picked every turn, is dropped with a warning: it is for the
 /// runner and not the agent, and the runner no longer reads it. What the
 /// task's prose says is what the chooser goes by.
-fn section(slug: &str, lines: &[&str]) -> Result<Task> {
+fn section(slug: &str, lines: &[&str]) -> Task {
     let mut body = Vec::new();
-    let mut effort = None;
     for line in lines {
         if let Some(name) = directive(line, "trigger") {
             tracing::warn!(
                 "task \"{slug}\": trigger lines are no longer read; dropping \"{name}\" \
                  (say how often the task is worth a turn in its instructions instead)"
             );
-        } else if let Some(name) = directive(line, "effort") {
-            if !crate::models::is_effort(name) {
-                anyhow::bail!("task \"{slug}\": there is no effort \"{name}\"");
-            }
-            effort = Some(name.to_owned());
         } else {
             body.push(line.trim_end_matches(['\n', '\r']));
         }
     }
     let body = body.join("\n").trim_matches('\n').to_owned();
-    Ok(Task {
+    Task {
         slug: slug.to_owned(),
         description: describe(&body),
-        effort,
         body,
-    })
+    }
 }
 
 /// The value a `<!-- key: value -->` line gives `key`.
@@ -589,14 +577,12 @@ fn directive<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 /// The built-in command with the user's task file merged in, and rendered
 /// back out for the prompt. A custom section for a slug the command defines
-/// appends to its instructions, and its effort, if it asks for one, replaces
-/// the built-in one; a section for any other slug is a new task, after the
-/// built-in ones. Anything in the file outside a task section is ignored.
+/// appends to its instructions; a section for any other slug is a new task,
+/// after the built-in ones. Anything in the file outside a task section is ignored.
 fn merge(custom: &str) -> Result<Sweep> {
-    let (mut rendered, mut tasks, trailer) = parse_sweep(SWEEP)?;
-    for task in parse_sweep(custom)?.1 {
+    let (mut rendered, mut tasks, trailer) = parse_sweep(SWEEP);
+    for task in parse_sweep(custom).1 {
         if let Some(existing) = tasks.iter_mut().find(|t| t.slug == task.slug) {
-            existing.effort = task.effort.or(existing.effort.take());
             if !task.body.is_empty() {
                 if !existing.body.is_empty() {
                     existing.body.push('\n');
@@ -706,8 +692,7 @@ mod tests {
     }
 
     /// Taking the command apart and putting it back together changes
-    /// nothing but the effort lines, which are the runner's, and it carries no
-    /// trigger line for the runner to warn about.
+    /// nothing, and it carries no trigger line for the runner to warn about.
     #[test]
     fn the_builtin_command_renders_as_written() {
         assert!(
@@ -716,11 +701,7 @@ mod tests {
                 .any(|line| directive(line, "trigger").is_some()),
             "sweep.md still declares a trigger"
         );
-        let without_efforts: String = SWEEP
-            .split_inclusive('\n')
-            .filter(|line| directive(line, "effort").is_none())
-            .collect();
-        assert_eq!(sweep().rendered, without_efforts);
+        assert_eq!(sweep().rendered, SWEEP);
     }
 
     #[test]
@@ -759,27 +740,6 @@ mod tests {
         );
         assert_eq!(by_slug("changelog").description, "- Keep CHANGELOG.md");
         assert!(!pool.rendered.contains("trigger"), "{}", pool.rendered);
-    }
-
-    /// A task's effort is read off its section and kept from the agent. The
-    /// user's file can change a built-in task's, and leaves it alone when it
-    /// says nothing about it.
-    #[test]
-    fn a_task_can_ask_for_an_effort() {
-        assert_eq!(task("review").unwrap().effort.as_deref(), Some("xhigh"));
-        assert_eq!(task("docs").unwrap().effort, None);
-        let pool = merge(
-            "## \"review\"\n<!-- effort: max -->\n\n## \"audit\"\n- Check CI too\n\n\
-             ## \"changelog\"\n<!-- effort: low -->\n- Keep CHANGELOG.md\n",
-        )
-        .unwrap();
-        let by_slug = |slug| pool.tasks.iter().find(|t| t.slug == slug).unwrap();
-        assert_eq!(by_slug("review").effort.as_deref(), Some("max"));
-        assert_eq!(by_slug("audit").effort, task("audit").unwrap().effort);
-        assert_eq!(by_slug("changelog").effort.as_deref(), Some("low"));
-        assert_eq!(by_slug("changelog").description, "- Keep CHANGELOG.md");
-        assert!(!pool.rendered.contains("<!-- effort"), "{}", pool.rendered);
-        assert!(merge("## \"docs\"\n<!-- effort: hihg -->\n").is_err());
     }
 
     #[test]
