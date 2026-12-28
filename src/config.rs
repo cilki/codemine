@@ -84,7 +84,8 @@ fn listing() -> Vec<String> {
 
 /// Forget the cached listing so the next call re-asks opencode. Called after
 /// the proxy target changes, which typically turns an empty or shortened
-/// listing into a full one.
+/// listing into a full one, and after a failed turn or chooser run, which a
+/// model opencode no longer knows would explain.
 pub fn invalidate_models() {
     *crate::sync::lock(&MODELS) = None;
 }

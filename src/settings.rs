@@ -572,13 +572,8 @@ mod tests {
         let mut settings = configured();
         settings.efforts.highest = Some("low".into());
         let offered = ["opus-5-6", "sonnet-5-6"].map(|m| format!("anthropic/claude-{m}"));
-        let models = crate::models::resolve(
-            &settings.provider,
-            &settings.models,
-            &offered,
-            &BTreeSet::new(),
-        )
-        .unwrap();
+        let models =
+            crate::models::resolve(&settings.provider, &settings.models, &offered).unwrap();
         assert_eq!(models.greater.effort, Some("medium"));
         let config = settings.to_config(Path::new("/tmp/ws"), models);
         assert_eq!(config.models.greater.effort, Some("low"));

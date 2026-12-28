@@ -60,9 +60,9 @@ opencode and the proxy offer (`models::resolve`). A handle left on
 the default stores no pick, so it moves on to newer models, and a pick that
 can't run falls back to the default without being forgotten. Turns run on the greater one unless the chooser
 (see *Choosing turns*) picks the lesser, and the chooser runs on the lesser.
-A model opencode refuses during a turn is passed over for the next one down
-until restart. A new model release runs only once it is added to
-`ranking.txt`.
+opencode is asked for its models at startup and again after a failed turn or
+chooser run, so one it drops gives way to the next one down. A new model release
+runs only once it is added to `ranking.txt`.
 
 A turn runs at its model's default effort, kept within the range a second
 two-handled slider sets: a default outside it is moved to the nearer end

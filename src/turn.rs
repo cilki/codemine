@@ -65,16 +65,13 @@ pub enum Report {
     Idle(Idle),
     Ran {
         /// What the turn's log said about it, which the main loop acts on: a
-        /// proxy auth failure briefly gates turns, and a refused model is
-        /// passed over for the next one down. A turn that died preparing its
-        /// clone never wrote a log to read, and says nothing.
+        /// proxy auth failure briefly gates turns. A turn that died preparing
+        /// its clone never wrote a log to read, and says nothing.
         verdict: Verdict,
         /// What the turn amounted to, as its record shows it: a completed
         /// one counts toward the rate limit, and after a cancelled one the
         /// main loop skips the between-turn sleep.
         outcome: Outcome,
-        /// The `provider/model` ID the turn ran on.
-        model: String,
     },
 }
 
@@ -407,7 +404,6 @@ pub fn run(
         return Ok(Report::Ran {
             verdict: Verdict::default(),
             outcome: Outcome::Failed,
-            model: model.model.to_owned(),
         });
     }
     // Whether the clone has a codegraph index, which is whether the prompt
@@ -515,11 +511,7 @@ pub fn run(
     );
     turn.post_receipts(model, &spent, &own);
 
-    Ok(Report::Ran {
-        verdict,
-        outcome,
-        model: model.model.to_owned(),
-    })
+    Ok(Report::Ran { verdict, outcome })
 }
 
 /// What a completed turn delivered: the PRs and issues the bot opened since

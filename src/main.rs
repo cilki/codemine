@@ -38,7 +38,6 @@ mod usage;
 mod webui;
 mod workspace;
 
-use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -161,11 +160,6 @@ fn main() -> Result<()> {
     disk::spawn(cli.workspace.clone(), store.clone(), in_use.clone())?;
 
     let mut applied_generation = None;
-    // The models turns found opencode refusing. Unlike the proxy auth gate
-    // (`Status::oauth_gated_until`) this has no expiry: a model ID the
-    // provider has renamed or retired stays wrong, so it is passed over for
-    // the next one down the ranking for as long as the runner runs.
-    let mut refused: BTreeSet<String> = BTreeSet::new();
     // What was last logged as blocking turns, so a blocker that needs a
     // human says so once instead of once per pass.
     let mut blocked = Blocked::default();
@@ -216,7 +210,6 @@ fn main() -> Result<()> {
             &cli.workspace,
             &settings,
             problems,
-            &refused,
             generation,
             &mut applied_generation,
         ) {
@@ -353,16 +346,14 @@ fn main() -> Result<()> {
             }
             // The chooser gave no usable answer, which it has logged. Backed
             // off like a pass with nothing to do, so a chooser that keeps
-            // failing is asked every ten minutes rather than every minute.
+            // failing is asked every ten minutes rather than every minute. Its
+            // model may be one opencode has dropped, as after a failed turn.
             Ok(Report::Idle(Idle::ChooserFailed)) => {
+                config::invalidate_models();
                 idle_draws = idle_draws.saturating_add(1);
                 sleep(&cli, &status, &pending, Some(idle_draws), edited);
             }
-            Ok(Report::Ran {
-                verdict,
-                outcome,
-                model,
-            }) => {
+            Ok(Report::Ran { verdict, outcome }) => {
                 idle_draws = 0;
                 if blocked.cleared() {
                     info!("taking turns again");
@@ -375,9 +366,10 @@ fn main() -> Result<()> {
                     );
                     Status::update(&status, |s| s.oauth_gated_until = Some(until));
                 }
-                if let Some(complaint) = verdict.rejected_model {
-                    error!("opencode refused {model}, passing over it from now on: {complaint}");
-                    refused.insert(model);
+                // A model opencode has dropped since it was last asked for its
+                // listing fails every turn on it, so ask again.
+                if outcome == Outcome::Failed {
+                    config::invalidate_models();
                 }
                 if outcome == Outcome::Completed {
                     // The turn's record already put it in the window; this
@@ -521,10 +513,9 @@ impl Blocked {
 
 /// Everything that has to hold before a turn can run, asked in the order
 /// that costs the least to find out: the proxy is reachable, a ranked model
-/// of the provider is on offer (bar the `refused` ones opencode won't run),
-/// the forge token's account is known (its login and commit email come from
-/// the forge, not the settings), and git and tea have been taught the
-/// current token.
+/// of the provider is on offer, the forge token's account is known (its login
+/// and commit email come from the forge, not the settings), and git and tea
+/// have been taught the current token.
 /// `blocking` is what the caller already knows stands in the way — unsound
 /// settings, or the hold after a turn died on proxy auth — and short-circuits
 /// the rest, since every check below costs a round trip. The error side is
@@ -534,7 +525,6 @@ fn runnable(
     workspace: &Path,
     settings: &Settings,
     blocking: Vec<Problem>,
-    refused: &BTreeSet<String>,
     generation: u64,
     applied_generation: &mut Option<u64>,
 ) -> Result<Config, Vec<Problem>> {
@@ -563,7 +553,7 @@ fn runnable(
     // and the proxy offer now: a model the proxy stops serving, or a better
     // one it starts to, moves the turns with it.
     let offered = config::models(&settings.proxy);
-    let models = models::resolve(&settings.provider, &settings.models, &offered, refused)
+    let models = models::resolve(&settings.provider, &settings.models, &offered)
         .map_err(|reason| vec![Problem::new("s-provider", reason)])?;
     let mut cfg = settings.to_config(workspace, models);
 

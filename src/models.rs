@@ -227,19 +227,11 @@ pub fn efforts(provider: &str, offered: &[String]) -> Vec<&'static str> {
 }
 
 /// The models `provider`'s turns run on, out of those `offered` (the
-/// `provider/model` IDs opencode can resolve and the proxy serves), leaving
-/// out the ones opencode has `refused`, each at its default effort. A pick
-/// that isn't among them (another provider's, say) counts as no pick. Err says
-/// why there are none.
-pub fn resolve(
-    provider: &str,
-    picks: &Picks,
-    offered: &[String],
-    refused: &BTreeSet<String>,
-) -> Result<Models, String> {
-    let usable: Vec<_> = on_offer(provider, offered)
-        .filter(|line| !refused.contains(line.model))
-        .collect();
+/// `provider/model` IDs opencode can resolve and the proxy serves), each at
+/// its default effort. A pick that isn't among them (another provider's, say)
+/// counts as no pick. Err says why there are none.
+pub fn resolve(provider: &str, picks: &Picks, offered: &[String]) -> Result<Models, String> {
+    let usable: Vec<_> = on_offer(provider, offered).collect();
     let model = |tier, pick: &Option<String>| {
         usable
             .iter()
@@ -257,14 +249,7 @@ pub fn resolve(
             lesser: only,
         }),
         (None, None) => Err(format!(
-            "none of the {provider} models in ranking.txt is on offer{}",
-            match refused.is_empty() {
-                true => String::new(),
-                false => format!(
-                    " (opencode refused {})",
-                    refused.iter().cloned().collect::<Vec<_>>().join(", ")
-                ),
-            }
+            "none of the {provider} models in ranking.txt is on offer"
         )),
     }
 }
@@ -407,7 +392,6 @@ mod tests {
                 "anthropic/claude-unranked-9",
                 "openai/gpt-5.6",
             ]),
-            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(
@@ -425,39 +409,25 @@ mod tests {
             "anthropic",
             &Picks::default(),
             &offered(&["anthropic/claude-haiku-5-5"]),
-            &BTreeSet::new(),
         )
         .unwrap();
         assert_eq!(only_lesser.greater.model, "anthropic/claude-haiku-5-5");
         assert_eq!(only_lesser.lesser.model, "anthropic/claude-haiku-5-5");
-        let only_greater = resolve(
-            "openai",
-            &Picks::default(),
-            &offered(&["openai/gpt-5.5"]),
-            &BTreeSet::new(),
-        )
-        .unwrap();
+        let only_greater =
+            resolve("openai", &Picks::default(), &offered(&["openai/gpt-5.5"])).unwrap();
         assert_eq!(only_greater.lesser.model, "openai/gpt-5.5");
     }
 
-    /// A model opencode refused is passed over for the next one down, and
-    /// with nothing left the reason names it.
     #[test]
-    fn a_refused_model_gives_way_to_the_next() {
-        let on_offer = offered(&["anthropic/claude-opus-5-6", "anthropic/claude-opus-5"]);
-        let refused: BTreeSet<String> = ["anthropic/claude-opus-5-6".to_owned()].into();
-        let models = resolve("anthropic", &Picks::default(), &on_offer, &refused).unwrap();
-        assert_eq!(models.greater.model, "anthropic/claude-opus-5");
-
-        let err = resolve("anthropic", &Picks::default(), &on_offer[..1], &refused).unwrap_err();
-        assert!(err.contains("anthropic/claude-opus-5-6"), "{err}");
-        let err = resolve("google", &Picks::default(), &on_offer, &BTreeSet::new()).unwrap_err();
+    fn a_provider_with_nothing_on_offer_is_named() {
+        let on_offer = offered(&["anthropic/claude-opus-5-6"]);
+        let err = resolve("google", &Picks::default(), &on_offer).unwrap_err();
         assert!(err.contains("google"), "{err}");
     }
 
     /// A pick decides its own tier, whichever tier the ranking has the model
     /// in, and leaves the other to the ranking. One that can't run (not on
-    /// offer, refused, another provider's) gives way to the ranking's.
+    /// offer, another provider's) gives way to the ranking's.
     #[test]
     fn a_pick_overrides_the_ranking_while_it_can_run() {
         let on_offer = offered(&[
@@ -474,12 +444,11 @@ mod tests {
                 "anthropic/claude-haiku-5-5",
             ]
         );
-        let none = BTreeSet::new();
         let picks = Picks {
             greater: Some("anthropic/claude-sonnet-5-6".into()),
             lesser: None,
         };
-        let models = resolve("anthropic", &picks, &on_offer, &none).unwrap();
+        let models = resolve("anthropic", &picks, &on_offer).unwrap();
         assert_eq!(models.greater.model, "anthropic/claude-sonnet-5-6");
         assert_eq!(models.lesser.model, "anthropic/claude-sonnet-5-6");
 
@@ -487,14 +456,11 @@ mod tests {
             greater: Some("openai/gpt-5.6".into()),
             lesser: Some("anthropic/claude-haiku-5-5".into()),
         };
-        let models = resolve("anthropic", &picks, &on_offer, &none).unwrap();
+        let models = resolve("anthropic", &picks, &on_offer).unwrap();
         assert_eq!(models.greater.model, "anthropic/claude-opus-5-6");
         assert_eq!(models.lesser.model, "anthropic/claude-haiku-5-5");
 
-        let refused = ["anthropic/claude-haiku-5-5".to_owned()].into();
-        let models = resolve("anthropic", &picks, &on_offer, &refused).unwrap();
-        assert_eq!(models.lesser.model, "anthropic/claude-sonnet-5-6");
-        let models = resolve("anthropic", &picks, &on_offer[..2], &none).unwrap();
+        let models = resolve("anthropic", &picks, &on_offer[..2]).unwrap();
         assert_eq!(models.lesser.model, "anthropic/claude-sonnet-5-6");
     }
 }

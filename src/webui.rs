@@ -485,12 +485,7 @@ async fn api_options(State(state): State<AppState>) -> Json<serde_json::Value> {
     let providers: Vec<serde_json::Value> = crate::proxy::providers()
         .into_iter()
         .map(
-            |provider| match crate::models::resolve(
-                provider,
-                &Default::default(),
-                &offered,
-                &Default::default(),
-            ) {
+            |provider| match crate::models::resolve(provider, &Default::default(), &offered) {
                 Ok(models) => json!({
                     "id": provider,
                     "models": {
