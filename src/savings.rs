@@ -26,11 +26,9 @@ fn history_db() -> PathBuf {
 
 /// One turn's rtk savings, resampled while the turn runs.
 ///
-/// Each sample is one aggregate over rtk's timestamp index rather than a
-/// cursor carried from sample to sample the way `usage::Sampler` does it:
-/// rtk writes one small row per command, so even a long turn's window is a
-/// few hundred rows of numbers, with none of the patch text that made
-/// re-reading opencode's table expensive.
+/// Each sample is one aggregate over rtk's timestamp index: rtk writes one
+/// small row per command, so even a long turn's window is a few hundred rows
+/// of numbers.
 pub struct Sampler {
     /// The turn's start, in epoch seconds: rtk stamps its rows to the second.
     since: i64,

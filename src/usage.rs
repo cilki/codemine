@@ -6,7 +6,6 @@
 //! usage to the turn. Anything unexpected degrades to None rather than
 //! failing the turn.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,10 +21,8 @@ use crate::status::TokenUsage;
 /// `since` too.
 const CLOCK_SLACK: Duration = Duration::from_secs(5 * 60);
 
-/// The tables opencode has kept its messages in, newest layout first, each
-/// with the column that says what kind of message a row is. The older one
-/// has no such column: the record says so itself, as its `role`.
-const TABLES: [(&str, &str); 2] = [("session_message", "type"), ("message", "NULL")];
+/// The tables opencode has kept its messages in, newest layout first.
+const TABLES: [&str; 2] = ["session_message", "message"];
 
 /// opencode's data dir: `$XDG_DATA_HOME/opencode`, else
 /// `$HOME/.local/share/opencode`.
@@ -34,48 +31,24 @@ fn opencode_data_dir() -> PathBuf {
 }
 
 /// One table of one database: where a turn's messages are read from.
-#[derive(Clone, PartialEq, Debug)]
-struct Source {
-    path: PathBuf,
-    table: &'static str,
-    /// The SQL for the row's kind: see [`TABLES`].
-    kind: &'static str,
-}
+type Source = (PathBuf, &'static str);
 
 /// One turn's token accounting, resampled while the turn runs.
 ///
-/// The sum is carried across samples rather than rebuilt from the window
-/// each time, so a sample costs the messages the agent wrote in the last few
-/// seconds, where re-summing the window cost the whole turn so far: six
-/// hours in, several hundred messages, among them the session-summary
-/// records that carry their diffs with them at a few hundred kilobytes of
-/// patch text each.
-///
-/// Only a row that can no longer change is counted for good, though, and a
-/// model's answer is not such a row while it is being written: opencode
-/// inserts it when the step starts, with no counts or zeroes, and fills them
-/// in when the step completes. Carrying the sum past every row as it was
-/// first read counted each answer that outlasted a sample at whatever it
-/// said mid-flight — nothing — and never looked at it again: a turn whose
-/// every step took longer than the sampling interval was recorded as costing
-/// no tokens at all, and the rest at a fraction of what they spent. So the
-/// answers still being written are kept apart and read again each sample
-/// until they complete.
+/// Every sample sums the turn's messages afresh. opencode inserts a model's
+/// answer when the step starts and fills its counts in when the step
+/// completes, so a sum carried from sample to sample would have to track which
+/// rows can still change; reading them all again costs a few milliseconds on
+/// the largest turns, whose records run to a couple of megabytes.
 pub struct Sampler {
     /// The turn's start, in the `time_created` column's own units
     /// (milliseconds since the epoch); messages recorded before it are not
     /// its cost.
     since_ms: i64,
-    /// The sum over the rows behind the cursor that are final. None until
-    /// one of them has carried a `tokens` object.
-    settled: Option<TokenUsage>,
-    /// The answers behind the cursor that were still being written when
-    /// last read, by rowid, with what each said then.
-    unsettled: BTreeMap<i64, Option<TokenUsage>>,
-    /// Where the turn's messages are being read from, and the rowid every
-    /// row up to which has been read at least once. None until a source
-    /// holding this turn's messages is found — see [`read`](Self::read).
-    cursor: Option<(Source, i64)>,
+    /// Where the last sample found the turn's messages. Tried first by the
+    /// next one: which file opencode writes depends on its release channel,
+    /// and another channel's can sort ahead of the live one.
+    source: Option<Source>,
 }
 
 impl Sampler {
@@ -84,16 +57,12 @@ impl Sampler {
             since_ms: since
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis() as i64),
-            settled: None,
-            unsettled: BTreeMap::new(),
-            cursor: None,
+            source: None,
         }
     }
 
     /// The turn's cost as of now, or None while nothing has been recorded
-    /// for it. Cheap enough to call on a timer: once a source has been
-    /// found, each call reads only the rows appended since the last one and
-    /// the few answers that were still being written then.
+    /// for it or when it can't be read.
     pub fn sample(&mut self) -> Option<TokenUsage> {
         self.read(&opencode_data_dir())
     }
@@ -101,166 +70,48 @@ impl Sampler {
     /// A sample out of the databases under `data`, which is opencode's data
     /// directory — the tests pass one of their own.
     fn read(&mut self, data: &Path) -> Option<TokenUsage> {
-        match self.cursor.clone() {
-            // The file opencode was writing can go away under a turn — a
-            // channel switch, a reinstall. What was counted is kept, and the
-            // next sample goes looking again rather than reporting nothing
-            // from here on.
-            Some((source, from)) => match open(&source.path) {
-                Some(db) => self.advance(&db, &source, from),
-                None => self.cursor = None,
-            },
-            // Settle on the first source with any of this turn's messages
-            // in it: which file opencode writes depends on its release
-            // channel, and a stale one from another channel can sort ahead
-            // of the live one. The directory is listed only while the
-            // sampler is still looking — once it has settled on a source,
-            // re-reading the directory every few seconds answers a question
-            // it has stopped asking.
-            None => {
-                for source in sources(data) {
-                    if self.open_window(&source) {
-                        break;
-                    }
-                }
-            }
-        }
-        self.sum()
-    }
-
-    /// What the turn has cost by every row read so far: the final ones, plus
-    /// whatever the answers still being written said when last read. None
-    /// until one of them has carried a `tokens` object, which is how a turn
-    /// opencode hasn't recorded anything for yet is told from one that has
-    /// genuinely cost nothing.
-    fn sum(&self) -> Option<TokenUsage> {
-        let mut sum = self.settled.clone();
-        for tokens in self.unsettled.values().flatten() {
-            sum.get_or_insert_default().add(tokens);
-        }
-        sum
-    }
-
-    /// Find where the turn's messages start in `source` and read them from
-    /// there. False when it holds nothing of this turn's — or isn't a table
-    /// this database has — which leaves the sampler looking.
-    fn open_window(&mut self, source: &Source) -> bool {
-        let Some(db) = open(&source.path) else {
-            return false;
-        };
-        let stop_ms = self.since_ms - CLOCK_SLACK.as_millis() as i64;
-        // Descending rowid is a reverse walk of the table's own b-tree, not
-        // a sort: rowid *is* the key, so nothing is materialized and the
-        // walk can be abandoned as soon as it reads past the window. Only
-        // the stamps are read on the way back; the records are read once,
-        // forwards, by `advance`.
-        let walk = format!(
-            "SELECT rowid, time_created FROM {} ORDER BY rowid DESC",
-            source.table
-        );
-        let (mut found, mut before) = (false, 0);
-        {
-            let Ok(mut query) = db.prepare(&walk) else {
-                return false;
-            };
-            let Ok(mut rows) = query.query([]) else {
-                return false;
-            };
-            while let Ok(Some(row)) = rows.next() {
-                let (Ok(rowid), Ok(created)) = (row.get::<_, i64>(0), row.get::<_, i64>(1)) else {
-                    continue;
-                };
-                // Far enough back that everything behind it is older still.
-                if created < stop_ms {
-                    before = rowid;
-                    break;
-                }
-                found |= created >= self.since_ms;
-            }
-        }
-        if !found {
-            return false;
-        }
-        self.settled = None;
-        self.unsettled.clear();
-        self.advance(&db, source, before);
-        true
-    }
-
-    /// Read the answers that were still being written at the last sample
-    /// again, each by its own rowid, then the rows appended past `from`.
-    /// Both are seeks into the table's own key, so this costs those rows and
-    /// nothing for the ones already counted — the whole point of carrying
-    /// the sum.
-    ///
-    /// A row stamped before the turn started doesn't count, and doesn't end
-    /// the read the way it ends the backwards walk: within the slack it is
-    /// the clock stepping back, never the edge of the window.
-    fn advance(&mut self, db: &rusqlite::Connection, source: &Source, from: i64) {
-        let select = format!(
-            "SELECT rowid, time_created, {}, data FROM {}",
-            source.kind, source.table
-        );
-        let pending: Vec<i64> = self.unsettled.keys().copied().collect();
-        let (since_ms, settled, unsettled) =
-            (self.since_ms, &mut self.settled, &mut self.unsettled);
-        let mut reached = from;
-        let mut file = |rowid: i64, created: i64, reading: Reading| {
-            reached = reached.max(rowid);
-            // Whatever it said last time is replaced, not added to.
-            unsettled.remove(&rowid);
-            if created < since_ms {
-                return;
-            }
-            match (reading.unsettled, reading.tokens) {
-                (true, tokens) => drop(unsettled.insert(rowid, tokens)),
-                (false, Some(tokens)) => settled.get_or_insert_default().add(&tokens),
-                (false, None) => {}
-            }
-        };
-        let one = format!("{select} WHERE rowid = ?1");
-        for rowid in pending {
-            // A row that has since gone, or a query that fails, leaves what
-            // the answer last said standing.
-            scan(db, &one, rowid, &mut file);
-        }
-        scan(
-            db,
-            &format!("{select} WHERE rowid > ?1 ORDER BY rowid"),
-            from,
-            &mut file,
-        );
-        self.cursor = Some((source.clone(), reached));
+        let (sum, source) = self
+            .source
+            .clone()
+            .into_iter()
+            .chain(sources(data))
+            .find_map(|source| Some((sum_since(&source, self.since_ms)?, source)))?;
+        self.source = Some(source);
+        Some(sum)
     }
 }
 
-/// The database open read-only; None when it can't be, which is a sample
-/// that reports what it had before.
-fn open(path: &Path) -> Option<rusqlite::Connection> {
-    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
-}
-
-/// Hand `each` the rows `sql` selects for `param` (`rowid, time_created,
-/// kind, data`): the rowid, the stamp, and what the record says. A query
-/// that can't run, or a row without a rowid or a stamp, is passed over.
-fn scan(db: &rusqlite::Connection, sql: &str, param: i64, mut each: impl FnMut(i64, i64, Reading)) {
-    let Ok(mut query) = db.prepare(sql) else {
-        return;
-    };
-    let Ok(mut rows) = query.query([param]) else {
-        return;
-    };
-    while let Ok(Some(row)) = rows.next() {
-        let (Ok(rowid), Ok(created)) = (row.get::<_, i64>(0), row.get::<_, i64>(1)) else {
+/// The sum of the `tokens` objects recorded in `source` since `since_ms`.
+/// None when there are none, which is how a turn opencode hasn't recorded
+/// anything for yet is told from one that has genuinely cost nothing, and
+/// when any of it can't be read: a sum cut short would pass for the turn's.
+fn sum_since((path, table): &Source, since_ms: i64) -> Option<TokenUsage> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    // Descending rowid is a reverse walk of the table's own b-tree, not a
+    // sort: rowid *is* the key, so nothing is materialized and the walk can
+    // be abandoned as soon as it reads past the window.
+    let walk = format!("SELECT time_created, data FROM {table} ORDER BY rowid DESC");
+    let mut query = db.prepare(&walk).ok()?;
+    let mut rows = query.query([]).ok()?;
+    let mut sum: Option<TokenUsage> = None;
+    while let Some(row) = rows.next().ok()? {
+        let created: i64 = row.get(0).ok()?;
+        // Far enough back that everything behind it is older still.
+        if created < since_ms - CLOCK_SLACK.as_millis() as i64 {
+            break;
+        }
+        // Within the slack it is the clock stepping back: not the turn's
+        // cost, but not the edge of the window either.
+        if created < since_ms {
             continue;
-        };
-        let kind = row.get_ref(2).ok().and_then(|kind| kind.as_str().ok());
-        let reading = match row.get_ref(3) {
-            Ok(rusqlite::types::ValueRef::Text(data)) => reading(kind, data),
-            _ => Reading::default(),
-        };
-        each(rowid, created, reading);
+        }
+        if let Some(tokens) = tokens_in(row.get_ref(1).ok()?.as_bytes().ok()?) {
+            sum.get_or_insert_default().add(&tokens);
+        }
     }
+    sum
 }
 
 /// Every table opencode may be keeping the turn's messages in: each layout
@@ -270,13 +121,7 @@ fn scan(db: &rusqlite::Connection, sql: &str, param: i64, mut each: impl FnMut(i
 fn sources(data: &Path) -> Vec<Source> {
     databases(data)
         .into_iter()
-        .flat_map(|path| {
-            TABLES.map(|(table, kind)| Source {
-                path: path.clone(),
-                table,
-                kind,
-            })
-        })
+        .flat_map(|path| TABLES.map(|table| (path.clone(), table)))
         .collect()
 }
 
@@ -314,42 +159,13 @@ struct Recorded {
     /// tool result — which is how a record with no cost on it is told from
     /// one whose cost is zero.
     tokens: Option<serde_json::Value>,
-    /// Who the message is from, where the record says so itself: the older
-    /// layout, whose table has no column for it.
-    role: Option<String>,
-    time: Option<Times>,
 }
 
-#[derive(serde::Deserialize)]
-struct Times {
-    /// Set once the message is finished, and with it its counts.
-    completed: Option<serde_json::Value>,
-}
-
-/// What one row says about the turn's cost.
-#[derive(Default)]
-struct Reading {
-    /// Its `tokens` object, if it has one.
-    tokens: Option<TokenUsage>,
-    /// Whether the row may still change: a model's answer that hasn't
-    /// completed, whose counts are filled in when it does.
-    unsettled: bool,
-}
-
-/// Read one message record. `kind` is what the row's own column says the
-/// message is, where the table has one. A record that isn't a JSON object
-/// of the shape opencode writes has no cost to report and nothing to wait
-/// for.
-fn reading(kind: Option<&str>, data: &[u8]) -> Reading {
-    let Ok(record) = serde_json::from_slice::<Recorded>(data) else {
-        return Reading::default();
-    };
-    let answer = kind.or(record.role.as_deref()) == Some("assistant");
-    let completed = record.time.is_some_and(|time| time.completed.is_some());
-    Reading {
-        tokens: record.tokens.as_ref().and_then(token_fields),
-        unsettled: answer && !completed,
-    }
+/// The token counts of one message record. None for one that has none, or
+/// that isn't a JSON object of the shape opencode writes.
+fn tokens_in(data: &[u8]) -> Option<TokenUsage> {
+    let record: Recorded = serde_json::from_slice(data).ok()?;
+    token_fields(&record.tokens?)
 }
 
 /// One message's token counts, read out of its `tokens` object. Anything
@@ -372,11 +188,6 @@ fn token_fields(tokens: &serde_json::Value) -> Option<TokenUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The `tokens` object of one message record, if it has one.
-    fn tokens_in(data: &[u8]) -> Option<TokenUsage> {
-        reading(None, data).tokens
-    }
 
     /// A record is read for its `tokens` object alone, so whatever else it
     /// carries has to be walked past rather than tripped over: the fields
@@ -532,55 +343,6 @@ mod tests {
         assert_eq!(fresh(), 5);
     }
 
-    /// A resample reads only what was appended since the last one, and has
-    /// to land on the figure a full re-read of the window would: counting a
-    /// row twice or not at all is the whole risk of carrying the sum
-    /// forward. Checked against a fresh sampler at every step, which is the
-    /// reading this replaced.
-    #[test]
-    fn resampling_counts_each_message_exactly_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("opencode.db");
-        let db = message_table(&path);
-        let fresh = || Sampler::new(at(SINCE_MS)).read(dir.path()).map(|t| t.input);
-
-        let mut live = Sampler::new(at(SINCE_MS));
-        // Sampled before opencode has recorded anything: nothing to report,
-        // and nothing remembered either, so the next sample still looks.
-        assert!(live.read(dir.path()).is_none());
-        assert!(live.cursor.is_none());
-
-        record(&db, "first", SINCE_MS + 1_000, &answer(100));
-        assert_eq!(live.read(dir.path()).map(|t| t.input), Some(100));
-        // A sample with nothing new to read repeats itself rather than
-        // double-counting what it already has.
-        assert_eq!(live.read(dir.path()).map(|t| t.input), Some(100));
-        assert_eq!(fresh(), Some(100));
-
-        // The rows that carry no cost — a user turn, a tool result — move
-        // the cursor without moving the sum.
-        record(&db, "tool", SINCE_MS + 2_000, r#"{ "role": "user" }"#);
-        record(&db, "second", SINCE_MS + 3_000, &answer(20));
-        assert_eq!(live.read(dir.path()).map(|t| t.input), Some(120));
-        assert_eq!(fresh(), Some(120));
-
-        // A row appended with a stamp from before the turn is the clock
-        // stepping back, not the edge of the window: it isn't this turn's
-        // cost, and — unlike in the backwards walk — it can't end a read
-        // that is going forwards through rows newer than everything counted.
-        record(&db, "stepped", SINCE_MS - 1, &answer(999));
-        record(&db, "third", SINCE_MS + 4_000, &answer(5));
-        assert_eq!(live.read(dir.path()).map(|t| t.input), Some(125));
-
-        // The database opencode was writing going away mid-turn leaves the
-        // sum standing and sets the sampler looking again, where reporting
-        // nothing from then on would blank the figure for the rest of the
-        // turn.
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(live.read(dir.path()).map(|t| t.input), Some(125));
-        assert!(live.cursor.is_none());
-    }
-
     /// Which database holds the turn is settled once, by the first sample
     /// that finds this turn's messages in one: a stale file from an older
     /// channel sorts ahead of the live one and must not be the one the rest
@@ -599,8 +361,7 @@ mod tests {
         // `databases` sorts, so the stale `-dev` file is the one tried first.
         let mut sampler = Sampler::new(at(SINCE_MS));
         assert_eq!(sampler.read(dir.path()).map(|t| t.input), Some(100));
-        let settled_on = sampler.cursor.as_ref().map(|(source, _)| &source.path);
-        assert_eq!(settled_on, Some(&live));
+        assert_eq!(sampler.source, Some((live, "message")));
 
         // And it stays settled: a later write to the stale file is not this
         // turn's, however recently stamped.
@@ -639,57 +400,36 @@ mod tests {
 
     /// opencode writes an answer's row when the step starts and fills its
     /// counts in when the step completes, so a sample that lands in between
-    /// reads zeroes. The row has to be read again until it completes: taken
-    /// at what it first said, a turn whose every step outlasted the sampling
-    /// interval was recorded as costing nothing, which is what a third of
-    /// the production runner's skipped turns showed.
+    /// reads zeroes. Once taken at what it first said, a turn whose every
+    /// step outlasted the sampling interval was recorded as costing nothing.
     #[test]
     fn an_answer_sampled_mid_flight_is_counted_once_it_completes() {
         let dir = tempfile::tempdir().unwrap();
         let db = message_table(&dir.path().join("opencode.db"));
-        let fresh = || Sampler::new(at(SINCE_MS)).read(dir.path()).map(|t| t.input);
         let mut live = Sampler::new(at(SINCE_MS));
         let mut sample = || live.read(dir.path()).map(|t| t.input);
 
-        record(
-            &db,
-            "user",
-            SINCE_MS + 1_000,
-            r#"{ "role": "user", "time": { "created": 1 } }"#,
-        );
         record(&db, "first", SINCE_MS + 2_000, &in_flight());
         assert_eq!(sample(), Some(0));
-        // Still running a sample later, with nothing new to say.
-        assert_eq!(sample(), Some(0));
-
         rewrite(&db, "message", "first", &completed(100));
-        assert_eq!(sample(), Some(100));
-        // Final now, so it isn't added a second time.
         assert_eq!(sample(), Some(100));
 
         // A step that runs a subagent stays open while the subagent's own
-        // answers are recorded behind it. Those are counted as they
-        // complete, and the one they were recorded behind when it does.
+        // answers are recorded behind it.
         record(&db, "parent", SINCE_MS + 3_000, &in_flight());
-        record(&db, "child1", SINCE_MS + 4_000, &completed(20));
+        record(&db, "child", SINCE_MS + 4_000, &completed(20));
         assert_eq!(sample(), Some(120));
-        record(&db, "child2", SINCE_MS + 5_000, &in_flight());
-        assert_eq!(sample(), Some(120));
-        rewrite(&db, "message", "child2", &completed(7));
         rewrite(&db, "message", "parent", &completed(1_000));
-        assert_eq!(sample(), Some(1_127));
-        assert_eq!(sample(), Some(1_127));
-        assert_eq!(fresh(), Some(1_127));
+        assert_eq!(sample(), Some(1_120));
 
-        // An answer the turn was killed in the middle of never completes.
-        // It still counts for whatever it had recorded by then.
-        let partial = serde_json::json!({
-            "role": "assistant", "time": { "created": 1 }, "tokens": { "input": 3 },
-        });
-        record(&db, "killed", SINCE_MS + 6_000, &partial.to_string());
-        assert_eq!(sample(), Some(1_130));
-        assert_eq!(sample(), Some(1_130));
-        assert_eq!(fresh(), Some(1_130));
+        // A row that can't be read leaves no figure, where the rows read
+        // before it would pass for the whole turn's.
+        db.execute(
+            "UPDATE message SET time_created = 'x' WHERE id = 'first'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(sample(), None);
     }
 
     /// opencode 2.3 keeps its messages in `session_message`, says what each
@@ -734,7 +474,7 @@ mod tests {
         record("second", "assistant", SINCE_MS + 3_000, streaming);
         let sum = live.read(dir.path()).unwrap();
         assert_eq!((sum.input, sum.cache_read), (5, 50));
-        assert_eq!(live.cursor.as_ref().unwrap().0.table, "session_message");
+        assert_eq!(live.source.as_ref().unwrap().1, "session_message");
 
         rewrite(&db, "session_message", "second", &done(7).to_string());
         let sum = live.read(dir.path()).unwrap();

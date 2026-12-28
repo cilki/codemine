@@ -812,10 +812,8 @@ struct Spent {
 ///
 /// Waited in short hops rather than one long one, resampling what the turn
 /// has spent between them: opencode records each message as it goes, so the
-/// page can watch the cost climb instead of learning it at the end. The
-/// samples come off one [`usage::Sampler`](crate::usage::Sampler), which
-/// carries the sum from hop to hop and so reads only what the agent recorded
-/// since the previous one. rtk's savings are resampled on the same hops.
+/// page can watch the cost climb instead of learning it at the end. rtk's
+/// savings are resampled on the same hops.
 fn supervise(
     cfg: &Config,
     status: &Shared,
@@ -873,9 +871,9 @@ fn supervise(
     }
     // One last sample, after the tree is down and so after opencode has
     // written whatever it had left: the answer the turn is recorded with.
-    // Nothing is lost if this one fails — the sampler still holds what the
-    // hops above counted. Likewise for rtk, whose last command may have
-    // finished recording only as the tree went down.
+    // Should this one fail, the last hop's figures stand. Likewise for rtk,
+    // whose last command may have finished recording only as the tree went
+    // down.
     Ok((exit, canceled, resample(&spent)))
 }
 
