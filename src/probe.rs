@@ -26,7 +26,7 @@ use anyhow::{Context, Result};
 use tracing::warn;
 
 use crate::config::{Forge, ForgeKind};
-use crate::events::{Subject, Thread};
+use crate::events::Thread;
 use crate::precheck::{
     conflicting_prs, head_moved, last_word, open_issues, open_prs, review_requests,
     untriaged_issues,
@@ -197,11 +197,8 @@ impl<'a> Probe<'a> {
                 logged(feed, self.forge.kind.name(), "activity feed")
             })
             .get(repo)
-            .into_iter()
-            .flatten()
-            .filter(|thread| thread.subject != Subject::Other)
             .cloned()
-            .collect()
+            .unwrap_or_default()
     }
 }
 
@@ -216,6 +213,7 @@ fn logged<V: Default>(answer: Result<V>, whose: &str, what: &str) -> V {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::Subject;
 
     fn thread(id: &str, stamp: &str, subject: Subject) -> Thread {
         Thread {
@@ -227,10 +225,9 @@ mod tests {
         }
     }
 
-    /// A repository shows its unread threads about PRs and issues, and none
-    /// of the rest of what the feed carries, nor another repository's.
+    /// A repository shows its own unread threads, and not another's.
     #[test]
-    fn a_repository_shows_its_own_pr_and_issue_threads() {
+    fn a_repository_shows_its_own_threads() {
         let (marks, forge) = (
             Marks::default(),
             Forge::test(ForgeKind::Github, "https://github.com"),
@@ -240,10 +237,8 @@ mod tests {
             thread("1", "t1", Subject::Pr),
             thread("2", "t2", Subject::Issue),
         ];
-        let mut listed = own.to_vec();
-        listed.push(thread("3", "t3", Subject::Other));
         let feed = [
-            ("me/repo".to_owned(), listed),
+            ("me/repo".to_owned(), own.to_vec()),
             ("me/other".to_owned(), vec![thread("4", "t4", Subject::Pr)]),
         ];
         probe.unread.set(feed.into()).unwrap();

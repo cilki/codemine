@@ -194,11 +194,9 @@ fn watch(store: SharedSettings, pending: SharedPending) -> ! {
         let Some(mut forge) = settings.runtime_forge() else {
             continue;
         };
-        // Activity only ever wakes the chooser to pick a turn on one of the
-        // enabled repositories; with no task on for any of them there is
-        // nothing for it to pick.
-        let queue_activity = forge.repos.values().any(|tasks| !tasks.is_empty());
-        if !queue_activity && !settings.forge_commands {
+        // With no task on anywhere the runner takes no turn, so neither a
+        // command nor activity has anything to start.
+        if !forge.repos.keys().any(|repo| swept(&forge, repo)) {
             continue;
         }
         let kind = forge.kind;
@@ -226,9 +224,6 @@ fn watch(store: SharedSettings, pending: SharedPending) -> ! {
         if settings.forge_commands {
             crate::commands::take(&forge, &mut feed, &mut thread_stamps, &pending);
         }
-        if !queue_activity {
-            continue;
-        }
         // Before anything is queued off it: a merge with nothing said is
         // not activity to wake up for.
         drop_settled(&forge, &mut feed);
@@ -237,7 +232,7 @@ fn watch(store: SharedSettings, pending: SharedPending) -> ! {
         // string order is time order; they are never parsed.
         let current: BTreeMap<(ForgeKind, String), String> = threads(kind, &feed)
             .into_iter()
-            .filter(|(repo, _)| forge.repos.contains_key(repo))
+            .filter(|(repo, _)| swept(&forge, repo))
             .filter_map(|(repo, threads)| {
                 let newest = threads.into_iter().map(|thread| thread.stamp).max()?;
                 Some(((kind, repo), newest))
@@ -266,14 +261,12 @@ pub fn fresh<K: Ord + Clone>(seen: &BTreeMap<K, String>, current: &BTreeMap<K, S
         .collect()
 }
 
-/// What an unread thread is about: the chooser is shown the threads about
-/// PRs and issues, and nothing else the feed carries.
+/// What an unread thread is about. The rest of what a feed carries (a commit,
+/// a release, a CI run) is nothing a turn answers; see [`thread`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Subject {
     Pr,
     Issue,
-    /// A commit, a release, the repository itself: nothing a turn answers.
-    Other,
 }
 
 /// One unread thread on the forge's feed.
@@ -290,10 +283,10 @@ pub struct Thread {
     pub title: String,
 }
 
-/// The unread threads on the forge, by repository. One request — every feed
-/// is account-scoped — over notification threads on Gitea and GitHub, todos
-/// on GitLab (which fire on mentions and assignments rather than every
-/// comment; that is all GitLab offers across projects).
+/// The unread threads about PRs and issues on the forge, by repository. One
+/// request — every feed is account-scoped — over notification threads on
+/// Gitea and GitHub, todos on GitLab (which fire on mentions and assignments
+/// rather than every comment; that is all GitLab offers across projects).
 ///
 /// The single reading of "this repository has feedback waiting" in the
 /// runner: the watcher polls the same feed for repositories to queue, and
@@ -311,13 +304,8 @@ pub fn unread(forge: &Forge) -> Result<BTreeMap<String, Vec<Thread>>> {
 /// withdrawn by this — the forge still lists the bot as a reviewer.
 pub fn dismiss(forge: &Forge, repo: &str) -> Result<usize> {
     let unread = unread(forge)?;
-    let threads: Vec<&Thread> = unread
-        .get(repo)
-        .into_iter()
-        .flatten()
-        .filter(|thread| thread.subject != Subject::Other)
-        .collect();
-    for thread in &threads {
+    let threads = unread.get(repo).map(Vec::as_slice).unwrap_or_default();
+    for thread in threads {
         mark_read(forge, repo, &thread.id);
     }
     Ok(threads.len())
@@ -339,51 +327,26 @@ fn drop_settled(forge: &Forge, feed: &mut serde_json::Value) {
         return;
     };
     entries.retain(|entry| {
-        let (Some(repo), Some(id)) = (repo_of(forge.kind, entry), thread_id(entry)) else {
+        let Some((repo, thread)) = thread(forge.kind, entry) else {
             return true;
         };
-        if !answered(forge, repo, subject(forge.kind, entry)) || !settled(forge, repo, entry) {
+        if !swept(forge, repo) || !settled(forge, repo, entry) {
             return true;
         }
         info!(
             "nothing to answer on {repo}'s {} \"{}\"; marking its notification read",
             entry["subject"]["state"].as_str().unwrap_or_default(),
-            entry["subject"]["title"].as_str().unwrap_or_default()
+            thread.title
         );
-        mark_read(forge, repo, &id);
+        mark_read(forge, repo, &thread.id);
         false
     });
 }
 
-/// Whether a thread about `subject` on the repository is one the chooser
-/// would be shown: one about a PR or an issue, on a repository with a task
-/// on.
-fn answered(forge: &Forge, repo: &str, subject: Subject) -> bool {
-    subject != Subject::Other && forge.repos.get(repo).is_some_and(|tasks| !tasks.is_empty())
-}
-
-/// What a feed entry says about its PR or issue being over.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Closing {
-    /// Still open, or the feed doesn't say: only Gitea's names the state of
-    /// what a thread is about. A thread like any other.
-    No,
-    /// Merged or closed, with no comment on it.
-    Silent,
-    /// Merged or closed, and this comment is the newest on it.
-    After(u64),
-}
-
-fn closing(entry: &serde_json::Value) -> Closing {
-    let subject = &entry["subject"];
-    if !matches!(subject["state"].as_str(), Some("closed" | "merged")) {
-        return Closing::No;
-    }
-    match subject["latest_comment_url"].as_str().unwrap_or_default() {
-        "" => Closing::Silent,
-        // Something other than an issue comment is something to read.
-        url => crate::commands::comment_id(url).map_or(Closing::No, Closing::After),
-    }
+/// Whether the repository has a task on, so the chooser can pick a turn
+/// there.
+fn swept(forge: &Forge, repo: &str) -> bool {
+    forge.repos.get(repo).is_some_and(|tasks| !tasks.is_empty())
 }
 
 /// Whether a thread has nothing left to answer: its PR or issue is merged or
@@ -391,20 +354,26 @@ fn closing(entry: &serde_json::Value) -> Closing {
 /// while closing — "merged, but please follow up on X" — is someone else's
 /// last word, and keeps the thread. Costs one request for a thread with
 /// comments, none otherwise; a comment that can't be read keeps the thread
-/// too.
+/// too, and so does a feed that doesn't name the state: only Gitea's does.
 fn settled(forge: &Forge, repo: &str, entry: &serde_json::Value) -> bool {
-    match closing(entry) {
-        Closing::No => false,
-        Closing::Silent => true,
-        Closing::After(id) => {
-            let path = format!("repos/{repo}/issues/comments/{id}");
-            forge_json(forge, &path, &path, "").is_ok_and(|comment| {
-                comment["user"]["login"]
-                    .as_str()
-                    .is_some_and(|author| author.eq_ignore_ascii_case(&forge.login))
-            })
-        }
+    let subject = &entry["subject"];
+    if !matches!(subject["state"].as_str(), Some("closed" | "merged")) {
+        return false;
     }
+    let newest = subject["latest_comment_url"].as_str().unwrap_or_default();
+    if newest.is_empty() {
+        return true;
+    }
+    // Something other than an issue comment is something to read.
+    let Some(id) = crate::commands::comment_id(newest) else {
+        return false;
+    };
+    let path = format!("repos/{repo}/issues/comments/{id}");
+    forge_json(forge, &path, &path, "").is_ok_and(|comment| {
+        comment["user"]["login"]
+            .as_str()
+            .is_some_and(|author| author.eq_ignore_ascii_case(&forge.login))
+    })
 }
 
 /// Mark read the threads a turn was shown, now that it has answered for
@@ -459,59 +428,50 @@ fn feed(forge: &Forge) -> Result<serde_json::Value> {
     crate::precheck::forge_json(forge, "notifications", "notifications", "todos")
 }
 
-/// Sort a feed's entries into unread threads by repository. An entry that
-/// names no repository or no thread is nobody's.
+/// Sort a feed's entries into unread threads by repository.
 fn threads(kind: ForgeKind, feed: &serde_json::Value) -> BTreeMap<String, Vec<Thread>> {
     let mut repos: BTreeMap<String, Vec<Thread>> = BTreeMap::new();
-    for item in feed.as_array().map(Vec::as_slice).unwrap_or_default() {
-        let (Some(repo), Some(id)) = (repo_of(kind, item), thread_id(item)) else {
-            continue;
-        };
-        let (number, title) = about(kind, item);
-        repos.entry(repo.to_owned()).or_default().push(Thread {
-            id,
-            stamp: stamp(kind, item).to_owned(),
-            subject: subject(kind, item),
-            number,
-            title: title.to_owned(),
-        });
+    let entries = feed.as_array().into_iter().flatten();
+    for (repo, thread) in entries.filter_map(|entry| thread(kind, entry)) {
+        repos.entry(repo.to_owned()).or_default().push(thread);
     }
     repos
 }
 
-/// What a feed entry is about, under its forge's spelling: `subject.type`
-/// is `Pull` on Gitea and `PullRequest` on GitHub, and a GitLab todo names
-/// its `target_type`.
-fn subject(kind: ForgeKind, entry: &serde_json::Value) -> Subject {
-    let name = match kind {
-        ForgeKind::Gitlab => &entry["target_type"],
-        _ => &entry["subject"]["type"],
-    };
-    match name.as_str() {
-        Some("Pull" | "PullRequest" | "MergeRequest") => Subject::Pr,
-        Some("Issue") => Subject::Issue,
-        _ => Subject::Other,
-    }
-}
-
-/// The number and title of what a feed entry is about, under its forge's
-/// spelling: a GitLab todo names its `target`, and the others' `subject`
-/// carries its API URL, which ends in the number.
-fn about(kind: ForgeKind, entry: &serde_json::Value) -> (Option<u64>, &str) {
-    match kind {
-        ForgeKind::Gitlab => (
-            entry["target"]["iid"].as_u64(),
-            entry["target"]["title"].as_str().unwrap_or_default(),
-        ),
+/// A feed entry as a thread and the repository it is on. None for one about
+/// neither a PR nor an issue, or that names no repository or no thread.
+///
+/// The forges spell what it is about apart: a GitLab todo names its
+/// `target_type` and `target`, the others a `subject`, whose API URL ends in
+/// the number.
+fn thread(kind: ForgeKind, entry: &serde_json::Value) -> Option<(&str, Thread)> {
+    let (about, name, number) = match kind {
+        ForgeKind::Gitlab => {
+            let target = &entry["target"];
+            (target, &entry["target_type"], target["iid"].as_u64())
+        }
         _ => {
             let subject = &entry["subject"];
-            let number = subject["url"]
+            let last = subject["url"]
                 .as_str()
-                .and_then(|url| url.rsplit('/').next())
-                .and_then(|last| last.parse().ok());
-            (number, subject["title"].as_str().unwrap_or_default())
+                .and_then(|url| url.rsplit('/').next());
+            let number = last.and_then(|last| last.parse().ok());
+            (subject, &subject["type"], number)
         }
-    }
+    };
+    let subject = match name.as_str()? {
+        "Pull" | "PullRequest" | "MergeRequest" => Subject::Pr,
+        "Issue" => Subject::Issue,
+        _ => return None,
+    };
+    let thread = Thread {
+        id: thread_id(entry)?,
+        stamp: stamp(kind, entry).to_owned(),
+        subject,
+        number,
+        title: about["title"].as_str().unwrap_or_default().to_owned(),
+    };
+    Some((repo_of(kind, entry)?, thread))
 }
 
 /// A feed entry's thread id: a number on Gitea and GitLab, a string on
@@ -644,39 +604,17 @@ mod tests {
         assert_eq!(pending.activity(), [(ForgeKind::Github, "me/b".to_owned())]);
     }
 
-    /// Only a feed that names the state of what a thread is about can say
-    /// the thread is over, and a newest event that isn't an issue comment
-    /// (a review, say) is still something to read.
-    #[test]
-    fn a_thread_is_closing_only_when_the_feed_says_so() {
-        let entry = |state: &str, comment: &str| json!({"subject": {"type": "Pull", "state": state, "latest_comment_url": comment}});
-        let comment = "https://git.example.com/api/v1/repos/me/a/issues/comments/41";
-        assert_eq!(closing(&entry("merged", "")), Closing::Silent);
-        assert_eq!(closing(&entry("closed", "")), Closing::Silent);
-        assert_eq!(closing(&entry("closed", comment)), Closing::After(41));
-        assert_eq!(closing(&entry("open", "")), Closing::No);
-        assert_eq!(closing(&entry("open", comment)), Closing::No);
-        let review = "https://git.example.com/api/v1/repos/me/a/pulls/3/reviews/9";
-        assert_eq!(closing(&entry("merged", review)), Closing::No);
-        // GitHub's subject carries no state, and a GitLab todo no subject.
-        assert_eq!(
-            closing(&json!({"subject": {"type": "PullRequest"}})),
-            Closing::No
-        );
-        assert_eq!(
-            closing(&json!({"target_type": "MergeRequest"})),
-            Closing::No
-        );
-    }
-
     /// A merge or a close with nothing said — or nothing since the bot's own
     /// last comment — is marked read off the feed instead of costing a turn.
-    /// Someone else's last word keeps the thread, as does a repository with
-    /// no task on: those threads aren't the runner's.
+    /// Someone else's last word keeps the thread, and so does a newest event
+    /// that isn't an issue comment (a review, say) or a feed that names no
+    /// state. A repository with no task on keeps its threads: those aren't the
+    /// runner's.
     #[test]
     fn a_thread_with_nothing_to_answer_is_marked_read_unasked() {
         let comment =
             |id: u64| format!("https://git.example.com/api/v1/repos/me/a/issues/comments/{id}");
+        let review = "https://git.example.com/api/v1/repos/me/a/pulls/3/reviews/9".to_owned();
         let entry = |id: u64, repo: &str, kind: &str, state: &str, comment: String| {
             json!({"id": id, "repository": {"full_name": repo}, "updated_at": "t1",
                 "subject": {"type": kind, "state": state, "title": "x",
@@ -690,6 +628,10 @@ mod tests {
             entry(5, "me/off", "Pull", "merged", String::new()),
             entry(7, "me/elsewhere", "Pull", "merged", String::new()),
             entry(6, "me/a", "Commit", "closed", String::new()),
+            entry(8, "me/a", "Pull", "open", comment(40)),
+            entry(9, "me/a", "Pull", "merged", review),
+            json!({"id": 10, "repository": {"full_name": "me/a"},
+                "subject": {"type": "Pull"}}),
         ]);
         let (url, requests) = crate::precheck::tests::serve(vec![
             ("200 OK", "{}"),
@@ -714,7 +656,7 @@ mod tests {
             .iter()
             .filter_map(|entry| entry["id"].as_u64())
             .collect();
-        assert_eq!(left, [3, 4, 5, 7, 6]);
+        assert_eq!(left, [3, 4, 5, 7, 6, 8, 9, 10]);
         let requests: Vec<String> = requests
             .join()
             .unwrap()
@@ -733,7 +675,8 @@ mod tests {
     }
 
     /// Each forge names what a thread is about its own way: whether it is a
-    /// PR, an issue or something else, and its number and title.
+    /// PR or an issue, and its number and title. An entry about anything else
+    /// is no thread, so its repository has no activity.
     #[test]
     fn threads_are_sorted_by_repository_and_subject() {
         let feed = json!([
@@ -766,8 +709,7 @@ mod tests {
                 thread("8", "t2", Subject::Issue)
             ]
         );
-        assert_eq!(repos["me/b"], [thread("9", "t3", Subject::Other)]);
-        assert_eq!(repos.len(), 2);
+        assert_eq!(repos.len(), 1);
 
         let github = json!([{"id": "12", "repository": {"full_name": "me/a"},
             "updated_at": "t1", "subject": {"type": "PullRequest"}}]);
@@ -787,7 +729,7 @@ mod tests {
             .iter()
             .map(|thread| thread.subject)
             .collect();
-        assert_eq!(subjects, [Subject::Pr, Subject::Issue, Subject::Other]);
+        assert_eq!(subjects, [Subject::Pr, Subject::Issue]);
         let first = &threads(ForgeKind::Gitlab, &todos)["me/c"][0];
         assert_eq!((first.number, first.title.as_str()), (Some(5), "Port"));
 
