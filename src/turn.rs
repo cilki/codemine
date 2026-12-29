@@ -63,16 +63,10 @@ pub enum Idle {
 /// whatever became of it.
 pub enum Report {
     Idle(Idle),
-    Ran {
-        /// What the turn's log said about it, which the main loop acts on: a
-        /// proxy auth failure briefly gates turns. A turn that died preparing
-        /// its clone never wrote a log to read, and says nothing.
-        verdict: Verdict,
-        /// What the turn amounted to, as its record shows it: a completed
-        /// one counts toward the rate limit, and after a cancelled one the
-        /// main loop skips the between-turn sleep.
-        outcome: Outcome,
-    },
+    /// What the turn amounted to, as its record shows it: a completed one
+    /// counts toward the rate limit, and after a cancelled one the main loop
+    /// skips the between-turn sleep.
+    Ran(Outcome),
 }
 
 /// One turn's identity, as everything that reports on it spells it: the pair
@@ -401,10 +395,7 @@ pub fn run(
         let spent = Spent::default();
         let failed = Outcome::Failed;
         turn.finish(status, ledger, weights, &tail, failed, spent, Vec::new());
-        return Ok(Report::Ran {
-            verdict: Verdict::default(),
-            outcome: Outcome::Failed,
-        });
+        return Ok(Report::Ran(failed));
     }
     // Whether the clone has a codegraph index, which is whether the prompt
     // recommends exploring it.
@@ -477,8 +468,7 @@ pub fn run(
     }
 
     let tail = read_tail(&mut log, 64 * 1024)?;
-    let verdict = Verdict::read(&tail);
-    let outcome = outcome_of(exit, canceled, &verdict, elapsed, &tail);
+    let outcome = outcome_of(exit, canceled, &Verdict::read(&tail), elapsed, &tail);
 
     // A turn that came up empty has passed on everything its repository
     // showed, and the chooser is told so until it moves. A completed turn
@@ -511,7 +501,7 @@ pub fn run(
     );
     turn.post_receipts(model, &spent, &own);
 
-    Ok(Report::Ran { verdict, outcome })
+    Ok(Report::Ran(outcome))
 }
 
 /// What a completed turn delivered: the PRs and issues the bot opened since
@@ -1179,11 +1169,7 @@ mod tests {
     }
 
     fn verdict(completed: bool, died: bool) -> Verdict {
-        Verdict {
-            completed,
-            died,
-            ..Verdict::default()
-        }
+        Verdict { completed, died }
     }
 
     /// How a turn ended outranks what its log says, and the log only gets the

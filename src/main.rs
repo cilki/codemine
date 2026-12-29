@@ -188,28 +188,9 @@ fn main() -> Result<()> {
         // Whether the settings were edited since this pass read them, which
         // cuts every wait below short so the edit applies at once.
         let edited = || store.generation() != generation;
-        let mut problems = settings.problems();
-        // Set after a turn died on proxy auth: a short flat pause, since
-        // refreshing is CLIProxyAPI's continuous job and anything it can't fix
-        // on its own needs a human either way — which the health problem
-        // surfaces independently.
-        let auth_gated = status.lock().oauth_gated_until;
-        if let Some(retry_at) = auth_gated {
-            if status::epoch_now() >= retry_at {
-                info!("retrying after the proxy auth gate expired");
-                Status::update(&status, |s| s.oauth_gated_until = None);
-            } else {
-                problems.push(Problem::new(
-                    "proxy-card",
-                    "the last turn failed to authenticate with CLIProxyAPI; \
-                     retrying shortly",
-                ));
-            }
-        }
         let cfg = match runnable(
             &cli.workspace,
             &settings,
-            problems,
             generation,
             &mut applied_generation,
         ) {
@@ -353,18 +334,10 @@ fn main() -> Result<()> {
                 idle_draws = idle_draws.saturating_add(1);
                 sleep(&cli, &status, &pending, Some(idle_draws), edited);
             }
-            Ok(Report::Ran { verdict, outcome }) => {
+            Ok(Report::Ran(outcome)) => {
                 idle_draws = 0;
                 if blocked.cleared() {
                     info!("taking turns again");
-                }
-                if verdict.auth_error {
-                    let until = status::epoch_now() + AUTH_RETRY;
-                    error!(
-                        "the turn died on proxy auth; holding turns for {} minutes",
-                        AUTH_RETRY / 60
-                    );
-                    Status::update(&status, |s| s.oauth_gated_until = Some(until));
                 }
                 // A model opencode has dropped since it was last asked for its
                 // listing fails every turn on it, so ask again.
@@ -516,20 +489,18 @@ impl Blocked {
 /// of the provider is on offer, the forge token's account is known (its login
 /// and commit email come from the forge, not the settings), and git and tea
 /// have been taught the current token.
-/// `blocking` is what the caller already knows stands in the way — unsound
-/// settings, or the hold after a turn died on proxy auth — and short-circuits
-/// the rest, since every check below costs a round trip. The error side is
-/// what the web UI shows as blocking turns, each problem tied to the field
-/// that fixes it.
+/// Unsound settings short-circuit the rest, since every check below costs a
+/// round trip. The error side is what the web UI shows as blocking turns,
+/// each problem tied to the field that fixes it.
 fn runnable(
     workspace: &Path,
     settings: &Settings,
-    blocking: Vec<Problem>,
     generation: u64,
     applied_generation: &mut Option<u64>,
 ) -> Result<Config, Vec<Problem>> {
-    if !blocking.is_empty() {
-        return Err(blocking);
+    let problems = settings.problems();
+    if !problems.is_empty() {
+        return Err(problems);
     }
     if let Some(problem) = proxy::problem(&settings.proxy, &settings.provider) {
         return Err(vec![problem]);
@@ -580,11 +551,6 @@ fn runnable(
     }
     Ok(cfg)
 }
-
-/// How long turns are held after one died on proxy auth, in seconds. Flat
-/// and short: refreshing is the proxy's continuous job, so either the blip
-/// passes on its own or the health check surfaces what a human must fix.
-const AUTH_RETRY: u64 = 5 * 60;
 
 /// Sleep up to `seconds`, waking every `slice` seconds to ask `interrupt`
 /// whether the wait still applies. Every pause the runner takes was computed

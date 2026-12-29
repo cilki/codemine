@@ -1251,11 +1251,6 @@
       grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
       gap: 10px;
     }
-
-    #proxy-note {
-      font-size: 0.85em;
-      min-height: 1.2em;
-    }
   </style>
 </head>
 
@@ -1430,7 +1425,6 @@
           </div>
         </div>
         <div id="proxy-usage" hidden></div>
-        <div class="muted" id="proxy-note"></div>
       </div>
       <div class="forge" id="forge-card">
         <div class="forge-head">
@@ -1760,9 +1754,6 @@
     function render() {
       const a = state.activity;
       markProblems(a.state === "unconfigured" ? a.problems : []);
-      // The proxy card's notes read the gate and the running turn off the
-      // status, so a status change repaints it too.
-      if (proxyHealth) renderProxy(proxyHealth);
       // The pause is the runner's, not a turn's, so its button is always there
       // and says which way it would go; the note spells out what a pause holds.
       const pause = $("pause");
@@ -2737,8 +2728,6 @@
     // command itself is in the blocking problem the settings button carries,
     // where there is room for it.
 
-    let proxyHealth = null;
-
     // Paint the health dot `id`; what the probe of `service` found is its
     // tooltip.
     function paintHealth(id, service, cls, text) {
@@ -2749,7 +2738,6 @@
     }
 
     function renderProxy(h) {
-      proxyHealth = h;
       let text, cls;
       if (!h || !h.proxy_up) {
         text = "unreachable";
@@ -2778,8 +2766,6 @@
         cls = "ok";
       }
       paintHealth("proxy-health", "proxy", cls, text);
-      $("proxy-note").textContent = h && state?.oauth_gated_until
-        ? "turns held until " + new Date(state.oauth_gated_until * 1000).toLocaleString() : "";
       renderUsage(h);
     }
 

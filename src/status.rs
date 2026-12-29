@@ -348,9 +348,6 @@ pub struct Status {
     /// it on every status event as well sent it again with each token sample.
     #[serde(skip)]
     pub log_tail: String,
-    /// When set, turns are held after one died on proxy auth: the epoch at
-    /// which the main loop will try again even without a fresh login.
-    pub oauth_gated_until: Option<u64>,
     /// Where the turn list, the totals and the window's completions are
     /// written after every finished turn; None keeps them in memory only, as
     /// the tests do. Set by [`Status::restore`].

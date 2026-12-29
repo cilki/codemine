@@ -1,18 +1,16 @@
 //! What the tail of a turn's log says about how the turn went. opencode exits
 //! 0 even when the turn died on an error (missing auth, a provider refusing
 //! the request mid-session), so its exit status settles almost nothing and
-//! the log is the witness: it is scanned for opencode's error reports, the
-//! agent's own task markers, and proxy authentication failures.
+//! the log is the witness: it is scanned for opencode's error reports and the
+//! agent's own task markers.
 //!
 //! opencode colors its output, so the tail has to be read through ANSI
 //! escapes. That stripping — and the slice of closing lines the markers are
 //! looked for in — happens once, in [`Verdict::read`], and every answer below
 //! comes off that one copy.
 
-/// What the turn's log says about how it went: the three things the log is the
-/// only witness to, read together because they are read from one text. The
-/// default is a log that said nothing.
-#[derive(Default)]
+/// What the turn's log says about how it went: the two things the log is the
+/// only witness to, read together because they are read from one text.
 pub struct Verdict {
     /// The agent reported real forge changes with a `TASK COMPLETED` marker;
     /// a turn that also exited cleanly is `Outcome::Completed`, the only
@@ -21,8 +19,6 @@ pub struct Verdict {
     /// The session ended on an opencode error report rather than on the
     /// agent's own marker, which it does while still exiting 0.
     pub died: bool,
-    /// The turn died on proxy authentication.
-    pub auth_error: bool,
 }
 
 /// How much of the tail counts as the agent's last word. A `TASK COMPLETED`
@@ -31,18 +27,16 @@ pub struct Verdict {
 const CLOSING_LINES: usize = 50;
 
 impl Verdict {
-    /// Read the log tail once and answer all three questions off it, rather
+    /// Read the log tail once and answer both questions off it, rather
     /// than scanning it again wherever one of the answers is wanted.
     pub fn read(tail: &str) -> Verdict {
         let tail = strip_ansi(tail);
         // The markers and how the session ended are the agent's last word, so
-        // they are looked for in the closing lines; the auth failure is
-        // whatever went wrong mid-turn and can sit anywhere in the tail.
+        // they are looked for in the closing lines.
         let closing = last_lines(&tail, CLOSING_LINES);
         Verdict {
             completed: reported_completed(closing),
             died: died_on_error(closing),
-            auth_error: auth_error(&tail),
         }
     }
 }
@@ -118,65 +112,6 @@ fn is_marker(line: &str) -> bool {
     let line = line.trim_start();
     line.starts_with(COMPLETED) || line.starts_with(SKIPPED)
 }
-
-/// Whether the turn died on authentication somewhere between opencode and
-/// the model's provider.
-///
-/// What the log holds is not the error body. opencode renders a provider
-/// failure as one `Error:` line carrying the body's `message` field alone
-/// when the body parses as that provider's error shape, and `<HTTP status
-/// text>: <body>` when it doesn't — so the error *type* never reaches the
-/// log, and a dead login upstream reads as nothing but `Error: invalid
-/// x-api-key`. Both
-/// renderings have to be read for, which is why some of what is looked for
-/// here is a plain English word: those only count on a line opencode is
-/// reporting an error on, since `Unauthorized` on its own is also the sort of
-/// thing a repository's own test output says.
-fn auth_error(tail: &str) -> bool {
-    AUTH_BODIES.iter().any(|needle| tail.contains(needle))
-        || tail.lines().any(|line| {
-            is_error_report(line) && AUTH_REFUSALS.iter().any(|needle| line.contains(needle))
-        })
-}
-
-/// Fragments of an error body distinctive enough to mean an auth failure
-/// wherever in the tail they turn up, as CLIProxyAPI reports them (captured
-/// from 7.3.2 and 8.0.4): a rejected client key answers
-/// `{"error":"Invalid API key"}`, a proxy whose login can no longer refresh
-/// answers 503 `auth_unavailable: no auth available (providers=claude, ...)`,
-/// a 7.x proxy holding no credential for a model's provider knows none of
-/// its models and answers `unknown provider for model ...`, and a dead login
-/// upstream passes Anthropic's own `authentication_error` through.
-const AUTH_BODIES: [&str; 5] = [
-    "authentication_error",
-    "Invalid API key",
-    "unknown provider for model",
-    "auth_unavailable",
-    "no auth available",
-];
-
-/// What an opencode error report says when the credential was refused: the
-/// providers' own 401 and 403 messages, whose type is gone by the time the
-/// line is printed — Anthropic's (`invalid x-api-key`, `OAuth token has
-/// expired`), OpenAI's and Codex's (`Incorrect API key provided`,
-/// `invalid_api_key`, `token_expired`), Gemini's (`API key not valid`,
-/// `UNAUTHENTICATED`, `PERMISSION_DENIED`) — and the HTTP status texts
-/// opencode falls back to for a body it can't read as a provider error.
-/// Plain enough to turn up in a repository's own output (a test named
-/// `rejects_invalid_api_key`), so they only count on an error report.
-const AUTH_REFUSALS: [&str; 11] = [
-    "Unauthorized",
-    "Forbidden",
-    "x-api-key",
-    "bearer token",
-    "OAuth token",
-    "Incorrect API key",
-    "invalid_api_key",
-    "token_expired",
-    "API key not valid",
-    "UNAUTHENTICATED",
-    "PERMISSION_DENIED",
-];
 
 /// The text with ANSI escape sequences removed: CSI (colors, cursor moves),
 /// OSC (titles), and the two- and three-byte escapes.
@@ -288,26 +223,21 @@ mod tests {
     fn markers_survive_ansi_styling() {
         assert!(Verdict::read("\x1b[0m \x1b[1mTASK COMPLETED\x1b[0m — opened PR #5\n").completed);
         assert!(Verdict::read("\x1b[91m\x1b[1mError:\x1b[0m the user rejected permission\n").died);
-        assert!(Verdict::read("\x1b[91mauthentication_error\x1b[0m").auth_error);
     }
 
-    /// The log is read once, and where each thing is looked for matters. The
-    /// agent's markers are its last word, so a `TASK COMPLETED` left far
+    /// The agent's markers are its last word, so a `TASK COMPLETED` left far
     /// above the end — by a turn that reported and then ran on for pages — is
-    /// not its answer. An auth failure is whatever went wrong mid-turn, so it
-    /// is looked for in the whole tail.
+    /// not its answer.
     #[test]
-    fn markers_are_read_at_the_end_and_failures_anywhere() {
+    fn markers_are_read_at_the_end() {
         let filler = "filler\n".repeat(CLOSING_LINES + 10);
 
-        let verdict = Verdict::read(&format!("TASK COMPLETED\nauthentication_error\n{filler}"));
-        assert!(verdict.auth_error);
+        let verdict = Verdict::read(&format!("TASK COMPLETED\n{filler}"));
         assert!(!verdict.completed, "a buried marker is not the answer");
 
         let verdict = Verdict::read(&format!("{filler}TASK COMPLETED\n"));
         assert!(verdict.completed);
         assert!(!verdict.died);
-        assert!(!verdict.auth_error);
 
         let verdict = Verdict::read(&format!("{filler}Error: unknown command\n"));
         assert!(verdict.died);
@@ -332,90 +262,5 @@ mod tests {
             "leftright"
         );
         assert_eq!(strip_ansi("a\x1b(Bb\x1b[2Kc\x1b"), "abc");
-    }
-
-    /// The lines opencode actually prints when the proxy refuses the request,
-    /// captured by running a turn against a proxy answering each body. They
-    /// are not the bodies: opencode shows a provider error's `message` field
-    /// alone, so the body's `authentication_error` type is nowhere in the
-    /// log, and for a body it can't read as one it shows the HTTP status text
-    /// followed by what it could read.
-    #[test]
-    fn auth_failures_as_opencode_reports_them() {
-        // 401, Anthropic's own shape, which is how a dead login upstream
-        // arrives: the type is dropped and only the message is printed.
-        assert!(auth_error("Error: invalid x-api-key"));
-        assert!(auth_error("Error: Invalid bearer token"));
-        assert!(auth_error("Error: OAuth token has expired"));
-        // 401 with the proxy's own rejection of a wrong client key, whose
-        // body is not an Anthropic error, so the status text leads.
-        assert!(auth_error("Error: Unauthorized: Invalid API key"));
-        assert!(auth_error("Error: Forbidden: forbidden"));
-        // OpenAI's and Codex's refusals, as the openai provider prints them.
-        assert!(auth_error(
-            "Error: Incorrect API key provided: cliproxyapi."
-        ));
-        assert!(auth_error(
-            "Error: Provided authentication token is expired. (token_expired)"
-        ));
-        // Gemini's, as the google provider prints them.
-        assert!(auth_error(
-            "Error: API key not valid. Please pass a valid API key."
-        ));
-        assert!(auth_error(
-            "Error: Request had invalid authentication credentials. UNAUTHENTICATED"
-        ));
-        assert!(auth_error("Error: PERMISSION_DENIED: caller lacks access"));
-        // A proxy with no credential for the model's provider knows none of
-        // its models, and one whose stored login can no longer refresh
-        // answers 503; both say so in the message, which does reach the log.
-        assert!(auth_error(
-            "Error: unknown provider for model claude-sonnet-5"
-        ));
-        assert!(auth_error(
-            "Error: auth_unavailable: no auth available (providers=claude, \
-             model=claude-sonnet-4-6; last upstream error: token: [REDACTED])"
-        ));
-        // And the bodies themselves, for the places one is logged whole.
-        assert!(auth_error(
-            r#"{"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}"#
-        ));
-
-        assert!(!auth_error("all quiet"));
-        assert!(!auth_error("Error: something else entirely"));
-        // A tool call the agent recovered from is not the proxy refusing it.
-        assert!(!auth_error(
-            "Error: NotFound: FileSystem.access (/w/gitea/me/rep)"
-        ));
-        // The short words only count as a refusal on opencode's own error
-        // line: a repository is free to print them for its own reasons.
-        assert!(!auth_error(
-            "test auth::rejects_unauthorized ... ok\n\
-             running `curl -H x-api-key: ...`\n"
-        ));
-        assert!(!auth_error(
-            "test client::rejects_invalid_api_key ... ok\n\
-             grpc status UNAUTHENTICATED mapped to 401\n\
-             assert_eq!(code, PERMISSION_DENIED)\n"
-        ));
-    }
-
-    /// The tail of a turn whose proxy had no working login, verbatim from the
-    /// turn log: the whole of what the log says about it is one styled line
-    /// holding Anthropic's message, so that line is what has to be read for.
-    /// Missed, the runner retries the dead proxy every turn gap instead of
-    /// holding turns and flagging the proxy.
-    #[test]
-    fn a_refused_credential_is_read_off_the_real_log_tail() {
-        let verdict = Verdict::read(
-            "Database migration complete.\n\
-             \x1b[0m\n\
-             > build · claude-opus-5\n\
-             \x1b[0m\n\
-             \x1b[91m\x1b[1mError: \x1b[0minvalid x-api-key\n",
-        );
-        assert!(verdict.auth_error);
-        assert!(verdict.died);
-        assert!(!verdict.completed);
     }
 }
