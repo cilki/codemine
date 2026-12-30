@@ -154,10 +154,10 @@ the user decide what to do.
 - Read the PR description and its discussion so you know what the change is for,
   then the whole diff against its base branch. Check the branch out and build or
   run the tests when the change warrants it
+- Attempt to exercise the changes in a test environment and report the result
 - Load a code review skill if available. Otherwise look for things that would
-  actually block a merge: bugs, missing or weak tests for what changed, security
-  mistakes, breaking changes to interfaces or formats, departures from the
-  project's conventions. Style nits and personal taste are not worth a comment
+  actually block a merge: bugs or security mistakes. Style nits are not worth a
+  comment
 - For feature branches that target a branch other than master/main, report all
   actionable findings. For merges that target master/main, only report blocking
   findings as lesser findings should be taken care of on feature branches.
@@ -214,17 +214,20 @@ the user decide what to do.
 
 ## "simplify"
 
-- This task is due once each time the default branch moves
 - Search for dead code and remove it
 - Search for implementations that could be simplified
 - Remove useless or trivial tests
 - Look for real complexity to remove — a shorter, clearer implementation, a
-  redundant abstraction collapsed, a duplicated code path unified. Cosmetic
-  tidying is not simplification; skip the turn if that is all you find
+  redundant abstraction collapsed, a duplicated code path unified, a dependency
+  that could eliminate some of the implementation. Cosmetic tidying is not
+  simplification; skip the turn if that is all you find
 - Any part of the codebase is yours to look at, not only what changed lately
-- If you find a feature that's probably not worth the weight of its complexity,
-  then open an issue for the user to decide whether to delete it.
+- If you find a live feature that's probably not worth the weight of its
+  complexity, then open an issue for the user to decide whether to delete it.
 - Always include the non-test lines added/removed in the PR description.
+- Look at git history for recent benchmark turns to avoid simplifying something
+  that got more complicated to improve performance. Or, benchmark your
+  simplifications to make sure performance didn't degrade.
 
 ## "todo"
 
