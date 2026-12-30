@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 /// Stored in config.json as its slug (`name`) — the same word the web UI puts
@@ -251,71 +250,28 @@ pub struct Config {
     pub workspace: PathBuf,
 }
 
-pub const USAGE: &str =
-    "usage: codemine [--listen ADDR] [--workspace DIR] [--once [--task TASK --repo REPO]]
-
-  --listen ADDR     bind address for the web UI (default 0.0.0.0:8080)
-  --workspace DIR   persistent workspace root (default ~/.codemine)
-  --once            run a single turn and exit
-  --task TASK       with --once and --repo: run this task rather than a drawn one
-  --repo REPO       with --once and --task: on this enabled repository (owner/name)
-  --help            show this help";
-
 /// Command-line options; everything else is configured through the web UI
 /// and persisted in the workspace.
+// The container's entrypoint passes a --workspace of its own ahead of the
+// user's arguments, so the last of a repeated flag has to win.
+#[derive(clap::Parser)]
+#[command(args_override_self = true)]
 pub struct Cli {
+    /// Bind address for the web UI
+    #[arg(long, value_name = "ADDR", default_value = "0.0.0.0:8080")]
     pub listen: SocketAddr,
+    /// Persistent workspace root
+    #[arg(long, value_name = "DIR", default_value_os_t = home().join(".codemine"))]
     pub workspace: PathBuf,
+    /// Run a single turn and exit
+    #[arg(long)]
     pub once: bool,
-    /// `--task` and `--repo`: the one (task, repository) pair `--once` runs
-    /// instead of drawing one.
-    pub run: Option<(String, String)>,
-}
-
-/// The value a flag takes from the next argument, or the error naming what
-/// it needs.
-fn operand(args: &mut impl Iterator<Item = String>, flag: &str, what: &str) -> Result<String> {
-    args.next().ok_or_else(|| anyhow!("{flag} needs {what}\n{USAGE}"))
-}
-
-impl Cli {
-    /// Parse argv; None means --help was requested and the caller should
-    /// print `USAGE` instead of running.
-    pub fn parse(args: impl Iterator<Item = String>) -> Result<Option<Self>> {
-        let mut cli = Cli {
-            listen: SocketAddr::from(([0, 0, 0, 0], 8080)),
-            workspace: default_workspace(),
-            once: false,
-            run: None,
-        };
-        let (mut task, mut repo) = (None, None);
-        let mut args = args.skip(1);
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--listen" => {
-                    let value = operand(&mut args, "--listen", "an address")?;
-                    cli.listen = value
-                        .parse()
-                        .with_context(|| format!("--listen is not a socket address: {value}"))?;
-                }
-                "--workspace" => {
-                    cli.workspace = operand(&mut args, "--workspace", "a directory")?.into();
-                }
-                "--once" => cli.once = true,
-                "--task" => task = Some(operand(&mut args, "--task", "a task name")?),
-                "--repo" => repo = Some(operand(&mut args, "--repo", "a repository")?),
-                "--help" | "-h" => return Ok(None),
-                other => bail!("unknown argument: {other}\n{USAGE}"),
-            }
-        }
-        cli.run = match (task, repo) {
-            (None, None) => None,
-            (Some(task), Some(repo)) if cli.once => Some((task, repo)),
-            (Some(_), Some(_)) => bail!("--task and --repo only go with --once\n{USAGE}"),
-            _ => bail!("--task and --repo go together\n{USAGE}"),
-        };
-        Ok(Some(cli))
-    }
+    /// With --once and --repo: run this task rather than a drawn one
+    #[arg(long, requires_all = ["once", "repo"])]
+    pub task: Option<String>,
+    /// With --once and --task: on this enabled repository (owner/name)
+    #[arg(long, requires_all = ["once", "task"])]
+    pub repo: Option<String>,
 }
 
 /// The current user's home directory, falling back to the container's when
@@ -345,63 +301,42 @@ pub fn xdg_dir(var: &str, default: &str) -> PathBuf {
         .unwrap_or_else(|| home().join(default))
 }
 
-fn default_workspace() -> PathBuf {
-    home().join(".codemine")
-}
-
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Option<Cli>> {
-        Cli::parse(std::iter::once("codemine".to_owned()).chain(args.iter().map(|s| s.to_string())))
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(["codemine"].iter().chain(args))
     }
 
     #[test]
     fn parse_defaults() {
-        let cli = parse(&[]).unwrap().unwrap();
+        let cli = parse(&[]).unwrap();
         assert_eq!(cli.listen, "0.0.0.0:8080".parse().unwrap());
         assert!(cli.workspace.ends_with(".codemine"));
         assert!(!cli.once);
     }
 
+    /// The container's entrypoint runs `codemine --workspace /workspace "$@"`,
+    /// so a flag given again has to override the first rather than be refused.
     #[test]
-    fn parse_flags() {
-        let cli = parse(&[
-            "--listen",
-            "127.0.0.1:9000",
-            "--workspace",
-            "/tmp/ws",
-            "--once",
-        ])
-        .unwrap()
-        .unwrap();
-        assert_eq!(cli.listen, "127.0.0.1:9000".parse().unwrap());
+    fn the_last_of_a_repeated_flag_wins() {
+        let cli = parse(&["--workspace", "/workspace", "--workspace", "/tmp/ws"]).unwrap();
         assert_eq!(cli.workspace, PathBuf::from("/tmp/ws"));
-        assert!(cli.once);
-    }
-
-    #[test]
-    fn parse_errors_and_help() {
-        assert!(parse(&["--help"]).unwrap().is_none());
-        assert!(parse(&["--listen"]).is_err());
-        assert!(parse(&["--listen", "nonsense"]).is_err());
-        assert!(parse(&["--bogus"]).is_err());
     }
 
     /// `--task` and `--repo` name one pair for `--once` to run, so each is
     /// refused without the other and both without `--once`.
     #[test]
     fn parse_a_named_turn() {
-        let cli = parse(&["--once", "--task", "docs", "--repo", "me/repo"])
-            .unwrap()
-            .unwrap();
-        assert_eq!(cli.run, Some(("docs".into(), "me/repo".into())));
+        let cli = parse(&["--once", "--task", "docs", "--repo", "me/repo"]).unwrap();
+        assert_eq!(cli.task.as_deref(), Some("docs"));
+        assert_eq!(cli.repo.as_deref(), Some("me/repo"));
         assert!(parse(&["--once", "--task", "docs"]).is_err());
         assert!(parse(&["--once", "--repo", "me/repo"]).is_err());
         assert!(parse(&["--task", "docs", "--repo", "me/repo"]).is_err());
-        assert!(parse(&["--once", "--task"]).is_err());
-        assert_eq!(parse(&["--once"]).unwrap().unwrap().run, None);
     }
 
     /// Everything the runner puts outside the workspace hangs off `home()`,

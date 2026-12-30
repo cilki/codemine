@@ -3,9 +3,8 @@
 //! restart.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -392,19 +391,17 @@ pub fn hold(workspace: &Path) -> Result<File> {
         .mode(0o600)
         .open(&path)
         .with_context(|| format!("failed to open {}", path.display()))?;
-    // SAFETY: flock only takes a lock on the descriptor it is handed, which
-    // `file` owns and keeps open for as long as the returned handle lives.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::WouldBlock {
-            bail!(
-                "another codemine is already holding {}; one runner per \
-                 workspace, because starting one clears the repository clones \
-                 and turn logs the running one is using",
-                workspace.display()
-            );
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => bail!(
+            "another codemine is already holding {}; one runner per \
+             workspace, because starting one clears the repository clones \
+             and turn logs the running one is using",
+            workspace.display()
+        ),
+        Err(TryLockError::Error(err)) => {
+            return Err(err).with_context(|| format!("failed to lock {}", path.display()));
         }
-        return Err(err).with_context(|| format!("failed to lock {}", path.display()));
     }
     Ok(file)
 }

@@ -9,6 +9,8 @@
 //! looked for in — happens once, in [`Verdict::read`], and every answer below
 //! comes off that one copy.
 
+use anstream::adapter::strip_str;
+
 /// What the turn's log says about how it went: the two things the log is the
 /// only witness to, read together because they are read from one text.
 pub struct Verdict {
@@ -30,7 +32,7 @@ impl Verdict {
     /// Read the log tail once and answer both questions off it, rather
     /// than scanning it again wherever one of the answers is wanted.
     pub fn read(tail: &str) -> Verdict {
-        let tail = strip_ansi(tail);
+        let tail = strip_str(tail).to_string();
         // The markers and how the session ended are the agent's last word, so
         // they are looked for in the closing lines.
         let closing = last_lines(&tail, CLOSING_LINES);
@@ -111,46 +113,6 @@ fn reported_completed(closing: &str) -> bool {
 fn is_marker(line: &str) -> bool {
     let line = line.trim_start();
     line.starts_with(COMPLETED) || line.starts_with(SKIPPED)
-}
-
-/// The text with ANSI escape sequences removed: CSI (colors, cursor moves),
-/// OSC (titles), and the two- and three-byte escapes.
-fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            // CSI: parameter and intermediate bytes, then one final byte.
-            Some('[') => {
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            // OSC: runs to a BEL or an `ESC \` terminator.
-            Some(']') => loop {
-                match chars.next() {
-                    Some('\x1b') => {
-                        chars.next();
-                        break;
-                    }
-                    Some('\x07') | None => break,
-                    Some(_) => {}
-                }
-            },
-            // Charset designation carries one more byte.
-            Some('(' | ')') => {
-                chars.next();
-            }
-            _ => {}
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -251,16 +213,5 @@ mod tests {
         assert_eq!(last_lines("a\nb\nc\n", 1), "c\n");
         assert_eq!(last_lines("a\nb", 50), "a\nb");
         assert_eq!(last_lines("", 50), "");
-    }
-
-    #[test]
-    fn ansi_stripping() {
-        assert_eq!(strip_ansi("plain text"), "plain text");
-        assert_eq!(strip_ansi("\x1b[38;5;208morange\x1b[0m"), "orange");
-        assert_eq!(
-            strip_ansi("\x1b]0;title\x07left\x1b]2;t\x1b\\right"),
-            "leftright"
-        );
-        assert_eq!(strip_ansi("a\x1b(Bb\x1b[2Kc\x1b"), "abc");
     }
 }

@@ -45,26 +45,29 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use clap::Parser;
+use clap::error::ErrorKind;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{Cli, Config, Forge, ForgeKind, USAGE};
+use crate::config::{Cli, Config, Forge, ForgeKind};
 use crate::settings::{Problem, Settings, SettingsStore};
 use crate::status::{Activity, Outcome, Shared, Status};
 use crate::turn::{Draw, Idle, Report};
 
 fn main() -> Result<()> {
-    let Some(mut cli) = Cli::parse(std::env::args())? else {
-        // The emblem above the usage text, in block letters in the project
-        // color. Nothing is drawn when the output is a pipe or a file, or when
-        // the user has asked for no color, so `codemine --help | ...` is the
-        // text alone. The `USAGE` that error messages carry is never adorned.
-        if let Some(emblem) = cilki::terminal::banner(&cilki::emblem::CODEMINE, 56, 7) {
+    let mut cli = Cli::try_parse().unwrap_or_else(|err| {
+        // The emblem above the help, in block letters in the project color.
+        // Nothing is drawn when the output is a pipe or a file, or when the
+        // user has asked for no color, so `codemine --help | ...` is the text
+        // alone. An error's usage text is never adorned.
+        if err.kind() == ErrorKind::DisplayHelp
+            && let Some(emblem) = cilki::terminal::banner(&cilki::emblem::CODEMINE, 56, 7)
+        {
             println!("{emblem}");
         }
-        println!("{USAGE}");
-        return Ok(());
-    };
+        err.exit()
+    });
     init_logging();
     // Held, not dropped: the workspace is this process's for as long as it
     // runs, and letting go of the handle would let a second runner in.
@@ -73,7 +76,7 @@ fn main() -> Result<()> {
     prompts::load_custom_tasks(&cli.workspace.join(prompts::CUSTOM_TASKS))?;
     // Checked here, with the pool known, rather than after a turn's worth of
     // setup: a misspelt `--task` should fail at once.
-    let mut run = match cli.run.take() {
+    let mut run = match cli.task.take().zip(cli.repo.take()) {
         Some((task, repo)) => match prompts::task(&task) {
             Some(task) => Some((task.slug.as_str(), repo)),
             None => bail!("--task: no task is called {task}"),
@@ -1215,16 +1218,10 @@ mod tests {
     /// nobody is watching either.
     #[test]
     fn once_refuses_to_wait_out_a_hold() {
-        let cli = |args: &[&str]| {
-            Cli::parse(
-                std::iter::once("codemine".to_owned()).chain(args.iter().map(|s| s.to_string())),
-            )
-            .unwrap()
-            .unwrap()
-        };
-        let err = once_only(&cli(&["--once"]), "provider is not set").unwrap_err();
+        let once = Cli::parse_from(["codemine", "--once"]);
+        let err = once_only(&once, "provider is not set").unwrap_err();
         assert!(err.to_string().contains("provider is not set"), "{err}");
         // The long-running runner keeps going and retries instead.
-        assert!(once_only(&cli(&[]), "provider is not set").is_ok());
+        assert!(once_only(&Cli::parse_from(["codemine"]), "provider is not set").is_ok());
     }
 }
